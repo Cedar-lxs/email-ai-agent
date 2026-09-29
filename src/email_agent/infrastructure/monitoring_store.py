@@ -73,6 +73,7 @@ class MonitoringStore:
 
                 CREATE TABLE IF NOT EXISTS monitor_heartbeats (
                     task_key TEXT PRIMARY KEY,
+                    first_started_at TEXT,
                     started_at TEXT,
                     succeeded_at TEXT,
                     failed_at TEXT,
@@ -130,6 +131,18 @@ class MonitoringStore:
                 CREATE INDEX IF NOT EXISTS ix_alert_notifications_alert
                     ON alert_notifications(alert_id, created_at);
             """)
+            heartbeat_columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(monitor_heartbeats)")
+            }
+            if "first_started_at" not in heartbeat_columns:
+                conn.execute(
+                    "ALTER TABLE monitor_heartbeats ADD COLUMN first_started_at TEXT"
+                )
+                conn.execute("""
+                    UPDATE monitor_heartbeats
+                    SET first_started_at=COALESCE(started_at, updated_at)
+                    WHERE first_started_at IS NULL
+                """)
 
     @classmethod
     def _clean_metadata(cls, metadata: dict | None) -> dict:
@@ -191,13 +204,13 @@ class MonitoringStore:
         with self._connect() as conn:
             conn.execute("""
                 INSERT INTO monitor_heartbeats
-                    (task_key, started_at, last_status, updated_at)
-                VALUES (?, ?, 'running', ?)
+                    (task_key, first_started_at, started_at, last_status, updated_at)
+                VALUES (?, ?, ?, 'running', ?)
                 ON CONFLICT(task_key) DO UPDATE SET
                     started_at=excluded.started_at,
                     last_status='running',
                     updated_at=excluded.updated_at
-            """, (task_key, now, now))
+            """, (task_key, now, now, now))
 
     def finish_heartbeat(self, task_key: str, success: bool, error_code: str = ""):
         now = self._now()
@@ -207,9 +220,9 @@ class MonitoringStore:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("""
                 INSERT INTO monitor_heartbeats
-                    (task_key, started_at, succeeded_at, failed_at, last_status,
-                     last_error_code, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (task_key, first_started_at, started_at, succeeded_at, failed_at,
+                     last_status, last_error_code, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_key) DO UPDATE SET
                     succeeded_at=CASE WHEN excluded.last_status='success'
                         THEN excluded.updated_at ELSE monitor_heartbeats.succeeded_at END,
@@ -219,7 +232,7 @@ class MonitoringStore:
                     last_error_code=excluded.last_error_code,
                     updated_at=excluded.updated_at
             """, (
-                task_key, now, now if success else None, None if success else now,
+                task_key, now, now, now if success else None, None if success else now,
                 status, "" if success else str(error_code)[:100], now,
             ))
 
@@ -447,6 +460,37 @@ class MonitoringStore:
                     payload=json.loads(row["payload_json"] or "{}"),
                 ))
             return claimed
+
+    def claim_notification(self, notification_id: str, worker_id: str,
+                           lease_seconds: int = 60) -> PendingNotification | None:
+        now_value = self._now_value()
+        now = self.timestamp(now_value)
+        lease = self.timestamp(now_value + timedelta(seconds=max(1, int(lease_seconds))))
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("""
+                SELECT * FROM alert_notifications
+                WHERE id=?
+                  AND (
+                    status='pending'
+                    OR (status='failed' AND next_attempt_at IS NOT NULL
+                        AND next_attempt_at<=?)
+                    OR (status='sending' AND lease_expires_at IS NOT NULL
+                        AND lease_expires_at<=?)
+                  )
+                  AND (next_attempt_at IS NULL OR next_attempt_at<=?)
+            """, (notification_id, now, now, now)).fetchone()
+            if row is None:
+                return None
+            conn.execute("""
+                UPDATE alert_notifications SET status='sending', lease_owner=?,
+                    lease_expires_at=?, attempt_count=attempt_count+1, updated_at=?
+                WHERE id=?
+            """, (worker_id, lease, now, notification_id))
+            return PendingNotification(
+                id=row["id"], alert_id=row["alert_id"], kind=row["kind"],
+                payload=json.loads(row["payload_json"] or "{}"),
+            )
 
     def complete_notification(self, notification_id: str, *, ok: bool,
                               response_code: int | None = None, error_code: str = "",

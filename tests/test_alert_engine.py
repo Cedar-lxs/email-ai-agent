@@ -104,13 +104,15 @@ class AlertEngineTests(unittest.TestCase):
         started = self.now - timedelta(minutes=14, seconds=59)
         self.monitoring.heartbeats["monitor"] = {
             "started_at": started.strftime(FORMAT),
+            "first_started_at": started.strftime(FORMAT),
             "succeeded_at": None,
         }
         self.assertFalse(self._evaluations()["mail_poll.stale"].active)
 
-        self.monitoring.heartbeats["monitor"]["started_at"] = (
+        self.monitoring.heartbeats["monitor"]["first_started_at"] = (
             self.now - timedelta(minutes=15)
         ).strftime(FORMAT)
+        self.monitoring.heartbeats["monitor"]["started_at"] = self.now.strftime(FORMAT)
         self.assertTrue(self._evaluations()["mail_poll.stale"].active)
 
         self.monitoring.heartbeats["mail_poll"] = {

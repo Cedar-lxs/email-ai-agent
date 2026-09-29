@@ -97,6 +97,18 @@ class MonitoringStoreLifecycleTests(MonitoringStoreTestCase):
         self.assertTrue(heartbeat["started_at"])
         self.assertTrue(heartbeat["failed_at"])
 
+    def test_heartbeat_preserves_first_start_across_repeated_runs(self):
+        self.store.start_heartbeat("monitor")
+        first = self.store.get_heartbeat("monitor")["first_started_at"]
+        self.clock.value += timedelta(minutes=5)
+        self.store.finish_heartbeat("monitor", success=True)
+        self.clock.value += timedelta(minutes=5)
+        self.store.start_heartbeat("monitor")
+
+        heartbeat = self.store.get_heartbeat("monitor")
+        self.assertEqual(heartbeat["first_started_at"], first)
+        self.assertNotEqual(heartbeat["started_at"], first)
+
     def test_alert_deduplicates_reminds_acknowledges_and_recovers(self):
         created = self.store.apply_evaluation(
             self.evaluation(), recovery_checks=2, reminder_cooldown_minutes=60

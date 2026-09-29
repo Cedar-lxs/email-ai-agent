@@ -97,7 +97,9 @@ class AlertEngine:
         source = "last_success"
         if reference is None:
             monitor = self.monitoring_store.get_heartbeat("monitor") or {}
-            reference = self._parse_time(monitor.get("started_at"))
+            reference = self._parse_time(
+                monitor.get("first_started_at") or monitor.get("started_at")
+            )
             source = "initial_grace"
         if reference is None:
             age_minutes = 0
