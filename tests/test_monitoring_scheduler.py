@@ -1,5 +1,6 @@
 import sys
 import unittest
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -18,7 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 class WindowsTaskManagerTests(unittest.TestCase):
     def test_install_creates_mail_and_monitor_tasks_with_safe_settings(self):
         runner = Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
-        manager = WindowsTaskManager(runner=runner)
+        manager = WindowsTaskManager(
+            runner=runner, clock=lambda: datetime(2026, 9, 29, 12, 0, 0)
+        )
         pythonw = Path(r"D:\Python\pythonw.exe")
         script = Path(r"D:\email-ai-agent\main.py")
 
@@ -32,6 +35,12 @@ class WindowsTaskManagerTests(unittest.TestCase):
         self.assertIn("main.py\" once", rendered)
         self.assertIn("main.py\" monitor", rendered)
         self.assertIn("MINUTE /MO 5", rendered)
+        monitor_create = next(
+            command for command in calls
+            if command[0] == "schtasks" and "EmailAIAgentMonitor" in command
+        )
+        self.assertIn("/ST", monitor_create)
+        self.assertIn("12:02", monitor_create)
         self.assertIn("WorkingDirectory", rendered)
         self.assertIn("StartWhenAvailable=$true", rendered)
         self.assertIn("Hidden=$true", rendered)

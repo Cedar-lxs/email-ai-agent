@@ -1,14 +1,16 @@
 """Windows Task Scheduler integration for mail and independent monitoring."""
 import subprocess
+from datetime import datetime, timedelta
 
 
 class WindowsTaskManager:
     MAIL_TASK = "EmailAIAgentSemiAuto"
     MONITOR_TASK = "EmailAIAgentMonitor"
 
-    def __init__(self, runner=None, interval_minutes=5):
+    def __init__(self, runner=None, interval_minutes=5, clock=None):
         self.runner = runner or subprocess.run
         self.interval_minutes = max(1, int(interval_minutes))
+        self.clock = clock or datetime.now
 
     @staticmethod
     def _kwargs():
@@ -19,12 +21,15 @@ class WindowsTaskManager:
             "errors": "replace",
         }
 
-    def _install_one(self, name, command, pythonw, script):
+    def _install_one(self, name, command, pythonw, script, start_time=None):
         task_command = f'"{pythonw}" "{script}" {command}'
-        created = self.runner([
+        create_command = [
             "schtasks", "/Create", "/TN", name, "/TR", task_command,
             "/SC", "MINUTE", "/MO", str(self.interval_minutes), "/F",
-        ], **self._kwargs())
+        ]
+        if start_time:
+            create_command.extend(["/ST", start_time])
+        created = self.runner(create_command, **self._kwargs())
         if created.returncode != 0:
             raise RuntimeError(created.stderr.strip() or created.stdout.strip())
 
@@ -54,7 +59,11 @@ class WindowsTaskManager:
 
     def install_pair(self, pythonw, script):
         self._install_one(self.MAIL_TASK, "once", pythonw, script)
-        self._install_one(self.MONITOR_TASK, "monitor", pythonw, script)
+        monitor_start = (self.clock() + timedelta(minutes=2)).strftime("%H:%M")
+        self._install_one(
+            self.MONITOR_TASK, "monitor", pythonw, script,
+            start_time=monitor_start,
+        )
         return {
             "ok": True,
             "tasks": [self.MAIL_TASK, self.MONITOR_TASK],
