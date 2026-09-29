@@ -655,6 +655,83 @@ def authorize_delivery_resend(delivery_id):
     return jsonify({**payload, "error": "SMTP 尚未开始发送，可再次人工操作"}), 502
 
 
+def _monitoring():
+    return current_app.extensions["services"].monitoring
+
+
+@bp.get("/monitoring/summary")
+@token_required
+def monitoring_summary():
+    service = _monitoring()
+    if service is None:
+        return jsonify({"error": "运行监控尚未启用"}), 503
+    return jsonify(service.summary())
+
+
+@bp.get("/monitoring/alerts")
+@token_required
+def monitoring_alerts():
+    statuses = [
+        value.strip()
+        for value in request.args.get("status", "open,acknowledged").split(",")
+        if value.strip()
+    ]
+    if not statuses or not set(statuses) <= {"open", "acknowledged", "resolved"}:
+        return jsonify({"error": "告警状态无效"}), 400
+    try:
+        page = max(1, int(request.args.get("page", 1)))
+        page_size = min(100, max(1, int(request.args.get("page_size", 20))))
+    except (TypeError, ValueError):
+        return jsonify({"error": "分页参数必须是整数"}), 400
+    return jsonify(_monitoring().list_alerts(statuses, page, page_size))
+
+
+@bp.get("/monitoring/alerts/<alert_id>")
+@token_required
+def monitoring_alert_detail(alert_id):
+    detail = _monitoring().alert_detail(alert_id)
+    if detail is None:
+        return jsonify({"error": "告警不存在"}), 404
+    return jsonify(detail)
+
+
+@bp.post("/monitoring/alerts/<alert_id>/acknowledge")
+@token_required
+def monitoring_alert_acknowledge(alert_id):
+    data = request.get_json(silent=True)
+    reason = data.get("reason", "") if isinstance(data, dict) else ""
+    if not isinstance(reason, str) or not 3 <= len(reason.strip()) <= 500:
+        return jsonify({"error": "确认原因长度必须为 3-500 个字符"}), 400
+    try:
+        result = _monitoring().acknowledge(
+            alert_id, get_current_user(), reason.strip()
+        )
+    except KeyError:
+        return jsonify({"error": "告警不存在"}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(result)
+
+
+@bp.post("/monitoring/run")
+@token_required
+def monitoring_run():
+    try:
+        return jsonify(_monitoring().run_once())
+    except Exception:
+        return jsonify({"error": "运行监控执行失败"}), 500
+
+
+@bp.post("/monitoring/test-notification")
+@token_required
+def monitoring_test_notification():
+    result = _monitoring().send_test_notification()
+    if result.get("ok"):
+        return jsonify(result)
+    status = 400 if result.get("error_code") == "not_configured" else 502
+    return jsonify(result), status
+
+
 @bp.get("/mails/stats")
 @token_required
 def get_stats():
@@ -665,10 +742,23 @@ def get_stats():
     counts = agent.db.get_status_counts()
     mode = agent.db.get_setting("workflow_mode", agent.config["workflow"]["mode"])
 
+    monitoring_counts = {"open": 0, "critical": 0, "warning": 0}
+    monitoring = current_app.extensions["services"].monitoring
+    if monitoring is not None:
+        try:
+            alerts = monitoring.summary().get("alerts", {})
+            monitoring_counts = {
+                key: int(alerts.get(key, 0))
+                for key in ("open", "critical", "warning")
+            }
+        except Exception:
+            pass
+
     return jsonify({
         "counts": counts,
         "mode": mode,
         "operations": agent.mail_jobs.get_operation_counts(),
+        "monitoring": monitoring_counts,
     })
 
 @bp.get("/customers/<path:sender_email>/history")
