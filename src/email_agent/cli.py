@@ -3,6 +3,7 @@ import json
 import sys
 
 from email_agent.application.email_service import EmailAgent, usage
+from email_agent.application.knowledge_service import KnowledgeService
 from email_agent.application.evaluation_service import RetrievalEvaluator
 from email_agent.domain.models import RetrievalQuery
 from email_agent.paths import get_project_paths
@@ -15,6 +16,14 @@ def main(args=None) -> int:
     try:
         if command == "once": agent.run_once()
         elif command == "forever": agent.run_forever()
+        elif command == "monitor":
+            print(json.dumps(agent.monitoring.run_once(), ensure_ascii=False, indent=2))
+        elif command == "monitor-status":
+            print(json.dumps(agent.monitoring.summary(), ensure_ascii=False, indent=2))
+        elif command == "test-alert":
+            result = agent.monitoring.send_test_notification()
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("ok") else 1
         elif command == "test": agent.test_connection()
         elif command == "drafts": agent.list_drafts()
         elif command == "review" and len(args) == 2: agent.review_draft(args[1])
@@ -28,7 +37,10 @@ def main(args=None) -> int:
         elif command == "install-web-task": agent.install_web_task()
         elif command == "remove-web-task": agent.remove_web_task()
         elif command == "rag-build":
-            stats = agent.retriever.rebuild()
+            stats = KnowledgeService(
+                agent.retriever.knowledge_dir, agent.retriever,
+                health_reporter=agent.health_reporter,
+            ).rebuild()
             print(json.dumps({"entries": stats.entries, "sources": stats.sources,
                               "errors": stats.errors,
                               "index": agent.retriever.get_stats()}, ensure_ascii=False, indent=2))

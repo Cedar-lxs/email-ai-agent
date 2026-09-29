@@ -41,6 +41,7 @@ from email_agent.application.monitoring_service import MonitoringService
 from email_agent.logger import setup_logger, get_logger
 from email_agent.infrastructure.dingtalk import DingTalkNotifier
 from email_agent.infrastructure.monitoring_store import MonitoringStore
+from email_agent.infrastructure.windows_tasks import WindowsTaskManager
 
 
 def _safe_print(*args, **kwargs):
@@ -1229,7 +1230,7 @@ class EmailAgent:
         return self.review.draft_body(row)
 
     def install_task(self):
-        """安装每 5 分钟执行一次的 Windows 计划任务。"""
+        """安装邮件处理和独立监控两个 Windows 计划任务。"""
         if sys.platform != "win32":
             raise RuntimeError("自动安装目前仅支持 Windows")
         python = Path(sys.executable).resolve()
@@ -1237,49 +1238,17 @@ class EmailAgent:
         if not pythonw.is_file():
             raise RuntimeError(f"找不到后台解释器: {pythonw}")
         script = get_project_paths().root / "main.py"
-        task_command = f'"{pythonw}" "{script}" once'
-        result = subprocess.run(
-            ["schtasks", "/Create", "/TN", "EmailAIAgentSemiAuto", "/TR", task_command,
-             "/SC", "MINUTE", "/MO", "5", "/F"],
-            capture_output=True, text=True, encoding="gbk", errors="replace",
-        )
-        if result.returncode != 0:
-            raise RuntimeError(result.stderr.strip() or result.stdout.strip())
-        escaped_pythonw = str(pythonw).replace("'", "''")
-        escaped_script = str(script).replace("'", "''")
-        escaped_workdir = str(script.parent).replace("'", "''")
-        settings_command = (
-            "$action=New-ScheduledTaskAction "
-            f"-Execute '{escaped_pythonw}' "
-            f"-Argument '\"{escaped_script}\" once' "
-            f"-WorkingDirectory '{escaped_workdir}';"
-            "Set-ScheduledTask -TaskName 'EmailAIAgentSemiAuto' -Action $action | Out-Null;"
-            "$task=Get-ScheduledTask -TaskName 'EmailAIAgentSemiAuto';"
-            "$task.Settings.DisallowStartIfOnBatteries=$false;"
-            "$task.Settings.StopIfGoingOnBatteries=$false;"
-            "$task.Settings.StartWhenAvailable=$true;"
-            "$task.Settings.Hidden=$true;"
-            "$task.Settings.MultipleInstances='IgnoreNew';"
-            "Set-ScheduledTask -InputObject $task | Out-Null"
-        )
-        settings_result = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", settings_command],
-            capture_output=True, text=True, encoding="gbk", errors="replace",
-        )
-        if settings_result.returncode != 0:
-            raise RuntimeError(settings_result.stderr.strip() or settings_result.stdout.strip())
-        _safe_print("计划任务已安装：EmailAIAgentSemiAuto，每 5 分钟无窗口后台生成待审核草稿")
+        interval = self.config.get("monitoring", {}).get("interval_minutes", 5)
+        WindowsTaskManager(interval_minutes=interval).install_pair(pythonw, script)
+        _safe_print("计划任务已安装：邮件处理与运行监控均每 5 分钟无窗口执行")
 
     def remove_task(self):
         if sys.platform != "win32":
             raise RuntimeError("自动移除目前仅支持 Windows")
-        result = subprocess.run(
-            ["schtasks", "/Delete", "/TN", "EmailAIAgentSemiAuto", "/F"],
-            capture_output=True, text=True, encoding="gbk", errors="replace",
-        )
-        if result.returncode != 0:
-            raise RuntimeError(result.stderr.strip() or result.stdout.strip())
-        _safe_print("计划任务已移除")
+        result = WindowsTaskManager().remove_pair()
+        if not result["ok"]:
+            self.logger.warning("部分计划任务原本不存在或移除失败")
+        _safe_print("邮件处理与运行监控计划任务已执行移除")
 
     def install_web_task(self):
         """注册当前用户登录启动项，并立即无窗口启动本机 Web 审核界面。"""
@@ -1352,4 +1321,4 @@ class EmailAgent:
 
 
 def usage():
-    _safe_print("用法: python main.py [once|forever|test|drafts|review ID|edit ID 正文文件|approve ID|reject ID [原因]|stats|rag-build|rag-search 查询|rag-eval|install-task|remove-task|install-web-task|remove-web-task]")
+    _safe_print("用法: python main.py [once|forever|monitor|monitor-status|test-alert|test|drafts|review ID|edit ID 正文文件|approve ID|reject ID [原因]|stats|rag-build|rag-search 查询|rag-eval|install-task|remove-task|install-web-task|remove-web-task]")
