@@ -110,6 +110,21 @@ class DingTalkNotifierTests(unittest.TestCase):
         self.assertEqual(result.error_code, "not_configured")
         self.assertEqual(client.calls, [])
 
+    def test_disabled_notifier_ignores_configured_webhook(self):
+        client = FakeClient([])
+        notifier = DingTalkNotifier(
+            "https://oapi.dingtalk.com/robot/send?access_token=fake-disabled",
+            enabled=False,
+            client=client,
+        )
+
+        result = notifier.send({"title": "test", "text": "test"})
+
+        self.assertFalse(notifier.configured)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error_code, "not_configured")
+        self.assertEqual(client.calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

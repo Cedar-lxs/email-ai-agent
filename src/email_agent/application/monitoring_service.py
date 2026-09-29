@@ -20,6 +20,7 @@ class MonitoringService:
         if isinstance(source.get("monitoring"), dict):
             source = source["monitoring"]
         self.config = source
+        self.enabled = bool(source.get("enabled", True))
         self.clock = clock or datetime.now
         self.worker_id = worker_id or f"monitor-{uuid.uuid4().hex[:12]}"
 
@@ -67,6 +68,17 @@ class MonitoringService:
         return result
 
     def run_once(self) -> dict:
+        if not self.enabled:
+            return {
+                "ok": True,
+                "enabled": False,
+                "configured": False,
+                "evaluated": 0,
+                "claimed": 0,
+                "sent": 0,
+                "failed": 0,
+                "cleanup": {"health_events": 0, "notifications": 0},
+            }
         self.store.start_heartbeat("monitor")
         sent = 0
         failed = 0
@@ -93,6 +105,7 @@ class MonitoringService:
             self.store.finish_heartbeat("monitor", success=True)
             return {
                 "ok": True,
+                "enabled": True,
                 "configured": self.notifier.configured,
                 "evaluated": len(evaluation_results),
                 "claimed": len(claimed),
@@ -107,24 +120,15 @@ class MonitoringService:
             raise
 
     def summary(self) -> dict:
-        open_result = self.store.list_alerts(["open"], 1, 100)
-        acknowledged = self.store.list_alerts(["acknowledged"], 1, 1)
-        resolved = self.store.list_alerts(["resolved"], 1, 1)
-        active = open_result["alerts"]
         return {
-            "alerts": {
-                "open": open_result["total"],
-                "acknowledged": acknowledged["total"],
-                "resolved": resolved["total"],
-                "critical": sum(1 for item in active if item["severity"] == "critical"),
-                "warning": sum(1 for item in active if item["severity"] == "warning"),
-            },
+            "enabled": self.enabled,
+            "alerts": self.store.alert_counts(),
             "heartbeats": {
                 "mail_poll": self.store.get_heartbeat("mail_poll"),
                 "monitor": self.store.get_heartbeat("monitor"),
             },
             "dingtalk": {
-                "configured": self.notifier.configured,
+                "configured": self.enabled and self.notifier.configured,
                 "channel": self.store.notification_channel_status(),
             },
         }
@@ -139,6 +143,12 @@ class MonitoringService:
         return self.store.acknowledge_alert(alert_id, actor, reason)
 
     def send_test_notification(self) -> dict:
+        if not self.enabled:
+            return {
+                "ok": False,
+                "error_code": "monitoring_disabled",
+                "safe_summary": "运行监控尚未启用",
+            }
         if not self.notifier.configured:
             return {
                 "ok": False,

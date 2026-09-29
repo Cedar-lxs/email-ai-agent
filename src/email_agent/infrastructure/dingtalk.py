@@ -19,9 +19,10 @@ class DingTalkResult:
 
 class DingTalkNotifier:
     def __init__(self, webhook_url: str, secret: str = "", timeout_seconds: int = 10,
-                 retries: int = 2, clock_ms=None, client=None):
+                 retries: int = 2, clock_ms=None, client=None, enabled: bool = True):
         self.webhook_url = str(webhook_url or "").strip()
         self._secret = str(secret or "")
+        self.enabled = bool(enabled)
         self.timeout_seconds = max(1, int(timeout_seconds))
         self.retries = max(0, int(retries))
         self.clock_ms = clock_ms or (lambda: int(time.time() * 1000))
@@ -29,7 +30,7 @@ class DingTalkNotifier:
 
     @property
     def configured(self) -> bool:
-        return bool(self.webhook_url)
+        return self.enabled and bool(self.webhook_url)
 
     def _signed_url(self) -> str:
         if not self._secret:

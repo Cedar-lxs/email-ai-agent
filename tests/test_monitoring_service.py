@@ -111,6 +111,28 @@ class MonitoringServiceTests(unittest.TestCase):
             "pending",
         )
 
+    def test_disabled_monitoring_does_not_evaluate_or_send(self):
+        self.store.apply_evaluation(self.evaluation(), 2, 60)
+        service = MonitoringService(
+            self.engine, self.store, self.notifier, {"enabled": False},
+            clock=self.clock, worker_id="monitor-disabled",
+        )
+
+        result = service.run_once()
+
+        self.assertEqual(result, {
+            "ok": True,
+            "enabled": False,
+            "configured": False,
+            "evaluated": 0,
+            "claimed": 0,
+            "sent": 0,
+            "failed": 0,
+            "cleanup": {"health_events": 0, "notifications": 0},
+        })
+        self.assertEqual(self.engine.calls, 0)
+        self.assertEqual(self.notifier.messages, [])
+
     def test_trigger_reminder_and_recovery_are_delivered_once(self):
         self.store.apply_evaluation(self.evaluation(), 2, 60)
         self.service.run_once()
@@ -228,6 +250,18 @@ class MonitoringServiceTests(unittest.TestCase):
         self.assertEqual(listed["total"], 1)
         self.assertEqual(detail["alert"]["id"], alert["id"])
         self.assertEqual(acknowledged["status"], "acknowledged")
+
+    def test_acknowledged_alert_remains_in_active_and_severity_counts(self):
+        self.store.apply_evaluation(self.evaluation(), 2, 60)
+        alert = self.store.list_alerts(["open"], 1, 20)["alerts"][0]
+        self.service.acknowledge(alert["id"], "admin", "正在检查邮箱连接")
+
+        summary = self.service.summary()
+
+        self.assertEqual(summary["alerts"]["open"], 0)
+        self.assertEqual(summary["alerts"]["acknowledged"], 1)
+        self.assertEqual(summary["alerts"]["active"], 1)
+        self.assertEqual(summary["alerts"]["critical"], 1)
 
 
 if __name__ == "__main__":

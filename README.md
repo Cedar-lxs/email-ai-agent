@@ -22,6 +22,7 @@
 - 全自动模式下仅允许配置中的低风险技术类型直接回复。
 - SMTP 投递前先写入 SQLite 投递账本；发送前明确失败可重试，发送结果不明时停止自动重发并等待人工确认。
 - 提供异常处理中心，支持查看重试、死信和待确认发送任务，并审计人工重试、转交、确认与授权重发。
+- 提供运行监控中心，持续检测收信、AI 服务、SMTP、死信、知识库重建和 API 额度异常，并通过钉钉机器人发送触发、提醒和恢复通知。
 - 提供本机 Web 审核工作台和 CSRF 防护。
 - 支持知识文件上传、解析校验、失败回滚、删除和索引重建。
 - 支持 Windows 邮件轮询计划任务和 Web 登录自启。
@@ -40,7 +41,7 @@
 - 图片识别出的管理/非管理类型与产品索引冲突时阻止自动发送。
 - Web 服务仅监听 `127.0.0.1:8765`，默认不向局域网或公网开放。
 - Web 首次使用时创建本机管理员，浏览器会话和修改类请求分别受持久化会话、CSRF 校验保护。
-- 邮箱密码、AI API Key、多模态 API Key 和博查 API Key 应存放在 `.env` 或系统环境变量中，不要写入源码或提交到版本库。
+- 邮箱密码、AI API Key、多模态 API Key、博查 API Key、钉钉 Webhook 和加签密钥应存放在 `.env` 或系统环境变量中，不要写入源码或提交到版本库。
 
 ## 运行环境
 
@@ -82,6 +83,8 @@ EMBEDDING_API_KEY=your-dashscope-api-key
 EMBEDDING_MODEL=qwen3.7-text-embedding
 MULTIMODAL_API_KEY=your-deepseek-vision-api-key
 BOCHA_API_KEY=your-bocha-api-key
+DINGTALK_WEBHOOK_URL=
+DINGTALK_SECRET=
 ```
 
 `MAIL_PASSWORD` 应使用邮箱服务商生成的客户端专用密码，而不是网页登录密码。
@@ -110,6 +113,7 @@ $env:AI_API_KEY="your-ai-api-key"
 - `workflow`：半自动或全自动模式、草稿目录和自动回复类型。
 - `database`：SQLite 数据库路径。
 - `processing`：邮件时间范围、批量大小、并发数、最大尝试次数、重试间隔、任务租约、SMTP 超时和原始邮件保留时间。
+- `monitoring`：检查间隔、告警阈值、提醒/恢复策略、事件保留时间和钉钉发送参数。
 
 建议首次运行保持：
 
@@ -236,6 +240,7 @@ Web 工作台支持：
 - 删除无效邮件及其草稿；
 - 上传和删除知识文件；
 - 切换半自动和全自动模式。
+- 查看运行健康状态、当前告警与历史记录，确认正在处理的告警，并测试钉钉通知通道。
 
 ## CLI 命令
 
@@ -250,6 +255,9 @@ Web 工作台支持：
 | `python main.py approve ID` | 批准并发送指定草稿 |
 | `python main.py reject ID [原因]` | 拒绝指定草稿 |
 | `python main.py stats` | 查看各状态邮件数量 |
+| `python main.py monitor` | 立即执行一次监控规则检查并投递待发送通知 |
+| `python main.py monitor-status` | 查看当前告警、任务心跳和钉钉通道状态 |
+| `python main.py test-alert` | 向已配置的钉钉机器人发送一条测试通知 |
 | `python main.py rag-build` | 增量构建知识向量索引 |
 | `python main.py rag-search 查询` | 调试检索命中、来源和置信度 |
 | `python main.py rag-eval` | 计算 Hit@1、Hit@3、MRR 和来源命中率 |
@@ -262,13 +270,18 @@ Web 工作台支持：
 
 ## Windows 后台运行
 
-### 邮件轮询计划任务
+### 邮件轮询与监控计划任务
 
 ```powershell
 python main.py install-task
 ```
 
-该命令安装名为 `EmailAIAgentSemiAuto` 的计划任务，每 5 分钟使用 `pythonw.exe` 调用根目录 `main.py once`。任务会明确设置项目根目录为工作目录，适合无控制台后台运行。
+该命令安装两个相互独立的计划任务，默认均每 5 分钟运行一次：
+
+- `EmailAIAgentSemiAuto`：使用 `pythonw.exe` 调用根目录 `main.py once`，负责收信和处理邮件；
+- `EmailAIAgentMonitor`：使用 `pythonw.exe` 调用根目录 `main.py monitor`，负责规则检查和钉钉通知。
+
+两项任务都会明确设置项目根目录为工作目录，隐藏运行，错过计划后尽快补跑，并忽略同一任务的重叠实例。监控任务独立于邮件轮询，因此一次收信进程异常退出后，后续监控仍能发现长时间未成功轮询。
 
 每次轮询的执行顺序如下：
 
@@ -284,6 +297,8 @@ python main.py install-task
 ```powershell
 Get-ScheduledTask -TaskName "EmailAIAgentSemiAuto"
 Get-ScheduledTaskInfo -TaskName "EmailAIAgentSemiAuto"
+Get-ScheduledTask -TaskName "EmailAIAgentMonitor"
+Get-ScheduledTaskInfo -TaskName "EmailAIAgentMonitor"
 ```
 
 `LastTaskResult` 为 `0` 表示最近一次执行成功。若为非零值，请检查 `logs/email_agent.log`，并确认任务 Action 中：
@@ -298,6 +313,8 @@ Get-ScheduledTaskInfo -TaskName "EmailAIAgentSemiAuto"
 python main.py remove-task
 ```
 
+该命令会同时删除邮件轮询和运行监控任务。
+
 ### Web 工作台登录自启
 
 ```powershell
@@ -311,6 +328,48 @@ python main.py install-web-task
 ```powershell
 python main.py remove-web-task
 ```
+
+## 运行监控与钉钉告警
+
+### 配置钉钉机器人
+
+1. 在需要接收告警的钉钉群中添加“自定义机器人”；
+2. 选择合适的安全设置。建议开启“加签”，并妥善保存机器人提供的 Webhook 和加签密钥；
+3. 将 Webhook 写入本机 `.env` 的 `DINGTALK_WEBHOOK_URL`；开启加签时，再填写 `DINGTALK_SECRET`；
+4. 重启 Web 服务或计划任务进程，使新环境变量生效；
+5. 执行 `python main.py test-alert`，或在 Web 工作台“运行监控”页面点击测试通知。
+
+不要把真实 Webhook 或加签密钥写入 `config.yaml`、日志、截图、工单或版本库。未配置 Webhook 时，监控规则和 Web 页面仍可正常使用，通知会保留在 SQLite 中等待通道配置完成。
+
+### 默认告警规则
+
+默认值位于 `config.yaml` 的 `monitoring` 段：
+
+将 `monitoring.enabled` 设为 `false` 会停止规则评估和通知投递；仅需暂时关闭钉钉时，可将 `monitoring.dingtalk.enabled` 设为 `false`。关闭期间不会删除已有告警和历史记录。
+
+| 规则 | 默认触发条件 |
+| --- | --- |
+| IMAP 连续失败 | 连续失败 3 次 |
+| 邮件轮询停滞 | 15 分钟没有成功轮询 |
+| AI 服务失败率 | 30 分钟内至少 5 次调用，失败率达到 50% |
+| API 鉴权或额度 | 发现鉴权、权限或额度耗尽错误 |
+| SMTP 待确认 | 至少 1 封且最旧记录已等待 10 分钟 |
+| 死信堆积 | 未处置死信达到 3 条 |
+| 知识库重建 | 最近一次重建失败 |
+
+同一问题首次触发时发送一次告警；问题持续且未确认时，默认每 60 分钟最多提醒一次。人工“确认”表示已经有人接手，只会停止重复提醒，不会把问题标记为恢复。规则连续两次检查正常后，系统才会将告警置为“已恢复”并发送一次恢复通知。
+
+运行详情可在 [http://127.0.0.1:8765/monitoring](http://127.0.0.1:8765/monitoring) 查看。该页面沿用 Web 工作台登录和 CSRF 防护，支持立即检查、查看时间线、确认告警和测试通知。命令行也可使用：
+
+```powershell
+python main.py monitor
+python main.py monitor-status
+python main.py test-alert
+```
+
+健康事件和已完成通知的详细记录默认保留 90 天；告警生命周期记录会继续保留用于审计。监控数据库只保存经过筛选的组件、结果、错误分类、HTTP 状态码和计数，不保存客户邮件正文、附件内容、提示词、原始服务响应、Webhook 或密钥。
+
+监控任务与业务任务位于同一台电脑。它能发现单个邮件任务崩溃、服务失败和数据堆积，但电脑断电、网络完全中断、Windows 计划任务服务停止或整机不可用时，同机监控也无法向钉钉发送通知。生产环境如需覆盖整机故障，应再配置一项来自其他主机或云平台的外部存活探测。
 
 ## 知识库
 
@@ -373,7 +432,10 @@ email-ai-agent/
 │  │  ├─ mail_ingestion.py         # UID 增量发现与原始邮件入账
 │  │  ├─ mail_worker.py            # 带租约的持久化任务执行器
 │  │  ├─ review_service.py         # 草稿审核服务
-│  │  └─ knowledge_service.py      # 知识文件管理服务
+│  │  ├─ knowledge_service.py      # 知识文件管理服务
+│  │  ├─ health_reporting.py       # 脱敏运行健康事件上报
+│  │  ├─ alert_engine.py           # 告警规则评估
+│  │  └─ monitoring_service.py     # 告警生命周期与通知编排
 │  ├─ infrastructure/
 │  │  ├─ database.py               # SQLite
 │  │  ├─ mail_fetcher.py           # IMAP
@@ -385,6 +447,9 @@ email-ai-agent/
 │  │  ├─ multimodal.py             # DeepSeek 多模态识别
 │  │  ├─ product_index.py          # 产品型号和结构化事实索引
 │  │  ├─ llm.py                    # AI API
+│  │  ├─ monitoring_store.py       # 监控事件、告警和通知 SQLite 账本
+│  │  ├─ dingtalk.py               # 钉钉机器人通知
+│  │  ├─ windows_tasks.py          # 邮件轮询与监控计划任务
 │  │  └─ knowledge/
 │  │     ├─ loaders.py             # 文档加载
 │  │     ├─ lexical.py             # BM25 与精确检索
@@ -412,6 +477,7 @@ email-ai-agent/
 - 多模态媒体目录：`data/media/`
 - 普通附件目录：`data/attachments/`
 - 原始邮件暂存目录：`data/inbox_spool/`
+- 运行健康事件、任务心跳、告警生命周期和通知投递记录：同一个 `data/emails.db`
 
 常见邮件状态：
 
@@ -477,7 +543,8 @@ python -m compileall -q src main.py web_app.py tests
 - 知识文件上传、删除和失败回滚；
 - 草稿编辑、可靠批准、SMTP 投递账本、结果不明阻断重发和人工处置审计；
 - 临时 SQLite 数据兼容；
-- Web URL、模板和 CSRF 校验。
+- 监控规则边界、告警去重、通知租约、钉钉错误处理、恢复通知和计划任务；
+- Web URL、模板、认证和 CSRF 校验。
 
 测试不会连接真实邮箱、发送真实邮件或删除真实知识文件。
 
@@ -507,6 +574,19 @@ python -m compileall -q src main.py web_app.py tests
 5. 修复配置后，在 Web 工作台“异常处理”中对死信选择“重新分析”。
 
 明确的临时错误会按 `processing.retry_delays_seconds` 自动退避重试；达到 `processing.max_attempts` 后进入死信，避免单封异常邮件无限重试。多模态失败还应单独检查 `MULTIMODAL_API_KEY` 和 `multimodal.model`。
+
+### 没有收到钉钉告警
+
+按以下顺序检查：
+
+1. 执行 `python main.py monitor-status`，确认 `dingtalk.configured` 为 `true`；
+2. 执行 `python main.py test-alert`，查看安全错误分类，不要把真实 Webhook 粘贴到日志或工单；
+3. 如果机器人启用了加签，确认 `.env` 中同时填写了 `DINGTALK_SECRET`；
+4. 在 Web 工作台“运行监控”中查看通知通道最近状态；
+5. 查看 `Get-ScheduledTaskInfo -TaskName "EmailAIAgentMonitor"`，确认最近结果为 `0`；
+6. 修改 `.env` 后重启相关进程，避免旧进程继续使用启动时读取的环境变量。
+
+钉钉返回 HTTP 200 但业务 `errcode` 非零时也会记为发送失败，并按配置退避重试。通知失败不会中断收信、AI 处理、草稿生成、SMTP 投递或知识库操作。
 
 ### 邮箱中存在新邮件，但任务没有发现
 

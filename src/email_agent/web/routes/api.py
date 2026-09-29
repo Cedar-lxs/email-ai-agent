@@ -742,14 +742,14 @@ def get_stats():
     counts = agent.db.get_status_counts()
     mode = agent.db.get_setting("workflow_mode", agent.config["workflow"]["mode"])
 
-    monitoring_counts = {"open": 0, "critical": 0, "warning": 0}
+    monitoring_counts = {"open": 0, "active": 0, "critical": 0, "warning": 0}
     monitoring = current_app.extensions["services"].monitoring
     if monitoring is not None:
         try:
             alerts = monitoring.summary().get("alerts", {})
             monitoring_counts = {
                 key: int(alerts.get(key, 0))
-                for key in ("open", "critical", "warning")
+                for key in ("open", "active", "critical", "warning")
             }
         except Exception:
             pass

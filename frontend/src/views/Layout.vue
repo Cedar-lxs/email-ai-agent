@@ -35,8 +35,8 @@
           <el-icon><Monitor /></el-icon>
           <span>运行监控</span>
           <el-badge
-            v-if="monitoring.open"
-            :value="monitoring.open"
+            v-if="monitoring.active"
+            :value="monitoring.active"
             class="menu-badge"
             type="danger"
           />
@@ -103,7 +103,7 @@ const counts = ref({
 
 const mode = ref('semi_auto')
 const operations = ref({ total_attention: 0 })
-const monitoring = ref({ open: 0, critical: 0, warning: 0 })
+const monitoring = ref({ open: 0, active: 0, critical: 0, warning: 0 })
 
 const activeMenu = computed(() => {
   if (route.path.startsWith('/mails')) return '/mails'
@@ -118,7 +118,7 @@ const loadStats = async () => {
     const data = await mailApi.getStats()
     counts.value = data.counts || {}
     operations.value = data.operations || { total_attention: 0 }
-    monitoring.value = data.monitoring || { open: 0, critical: 0, warning: 0 }
+    monitoring.value = data.monitoring || { open: 0, active: 0, critical: 0, warning: 0 }
     mode.value = data.mode || 'semi_auto'
   } catch (error) {
     console.error('加载统计信息失败:', error)

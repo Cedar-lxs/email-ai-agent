@@ -407,6 +407,33 @@ class MonitoringStore:
             "total": int(total), "page": page, "page_size": page_size,
         }
 
+    def alert_counts(self) -> dict:
+        counts = {
+            "open": 0,
+            "acknowledged": 0,
+            "resolved": 0,
+            "active": 0,
+            "critical": 0,
+            "warning": 0,
+        }
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT status, severity, COUNT(*) AS total
+                FROM monitor_alerts
+                GROUP BY status, severity
+            """).fetchall()
+        for row in rows:
+            status = str(row["status"])
+            severity = str(row["severity"])
+            total = int(row["total"])
+            if status in counts:
+                counts[status] += total
+            if status in {AlertStatus.OPEN.value, AlertStatus.ACKNOWLEDGED.value}:
+                counts["active"] += total
+                if severity in {"critical", "warning"}:
+                    counts[severity] += total
+        return counts
+
     def get_alert_detail(self, alert_id: str):
         with self._connect() as conn:
             alert = conn.execute(

@@ -118,6 +118,7 @@ class EmailAgent:
             secret=os.getenv("DINGTALK_SECRET", ""),
             timeout_seconds=dingtalk_config.get("timeout_seconds", 10),
             retries=dingtalk_config.get("retries", 2),
+            enabled=dingtalk_config.get("enabled", True),
         )
         self.monitoring = MonitoringService(
             self.alert_engine, self.monitoring_store, self.dingtalk_notifier,

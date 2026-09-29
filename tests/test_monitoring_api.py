@@ -18,7 +18,10 @@ class MonitoringApiTests(unittest.TestCase):
         self.db = EmailDB(str(Path(self.temp.name) / "monitoring-api.db"))
         self.monitoring = Mock()
         self.monitoring.summary.return_value = {
-            "alerts": {"open": 1, "critical": 1, "warning": 0},
+            "alerts": {
+                "open": 1, "acknowledged": 1, "active": 2,
+                "critical": 2, "warning": 0,
+            },
             "heartbeats": {},
             "dingtalk": {"configured": True, "channel": {}},
         }
@@ -132,7 +135,7 @@ class MonitoringApiTests(unittest.TestCase):
         response = self.client.get("/api/mails/stats")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["monitoring"], {
-            "open": 1, "critical": 1, "warning": 0,
+            "open": 1, "active": 2, "critical": 2, "warning": 0,
         })
 
 

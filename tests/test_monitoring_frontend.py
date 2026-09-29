@@ -15,7 +15,7 @@ class MonitoringFrontendTests(unittest.TestCase):
         self.assertIn("path: '/monitoring'", router)
         self.assertIn("Monitoring.vue", router)
         self.assertIn("运行监控", layout)
-        self.assertIn("monitoring.open", layout)
+        self.assertIn("monitoring.active", layout)
         for endpoint in (
             "/monitoring/summary", "/monitoring/alerts", "/acknowledge",
             "/monitoring/run", "/monitoring/test-notification",

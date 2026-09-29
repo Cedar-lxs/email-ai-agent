@@ -157,6 +157,34 @@ class MonitoringStoreLifecycleTests(MonitoringStoreTestCase):
             with self.subTest(actor=actor, reason=reason), self.assertRaises(ValueError):
                 self.store.acknowledge_alert(alert_id, actor, reason)
 
+    def test_alert_counts_keep_acknowledged_alerts_active(self):
+        self.store.apply_evaluation(self.evaluation(), 2, 60)
+        critical = self.store.list_alerts(["open"], 1, 20)["alerts"][0]
+        self.store.acknowledge_alert(
+            critical["id"], "admin", "正在检查邮箱连接"
+        )
+        warning = RuleEvaluation(
+            rule_key="knowledge.rebuild_failed",
+            active=True,
+            severity="warning",
+            title="知识库重建失败",
+            summary="最近一次知识库重建失败",
+            current_value={},
+            threshold={},
+        )
+        self.store.apply_evaluation(warning, 2, 60)
+
+        counts = self.store.alert_counts()
+
+        self.assertEqual(counts, {
+            "open": 1,
+            "acknowledged": 1,
+            "resolved": 0,
+            "active": 2,
+            "critical": 1,
+            "warning": 1,
+        })
+
     def test_notification_claim_is_exclusive_and_expired_claim_is_recoverable(self):
         self.store.apply_evaluation(self.evaluation(), 2, 60)
         first = self.store.claim_notifications("worker-1", limit=10, lease_seconds=30)
