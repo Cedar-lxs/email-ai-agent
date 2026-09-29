@@ -185,7 +185,10 @@ Reporter 在记录异常前统一分类错误。HTTP 响应正文只用于内存
 | `alert_id` | 对应告警；测试通知可为空 |
 | `kind` | `triggered`、`reminder`、`recovered` 或 `test` |
 | `status` | `pending`、`sending`、`sent`、`failed` |
+| `payload_json` | 发送所需的脱敏告警快照；不含客户内容或密钥 |
 | `attempt_count` | 尝试次数 |
+| `next_attempt_at` | 失败后的下次重试时间 |
+| `lease_owner` / `lease_expires_at` | 通知领取租约 |
 | `response_code` | HTTP 状态码，可为空 |
 | `error_code` / `error_summary` | 脱敏失败信息 |
 | `created_at` / `sent_at` | 时间 |
