@@ -1,0 +1,503 @@
+"""SQLite persistence for health events, alerts, and notification leases."""
+import json
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+
+from email_agent.domain.monitoring import (
+    AlertStatus,
+    NotificationKind,
+    NotificationStatus,
+    PendingNotification,
+    RuleEvaluation,
+)
+
+
+class MonitoringStore:
+    SAFE_METADATA_KEYS = {"attempts", "duration_ms", "item_count", "error_class"}
+    SENSITIVE_METADATA_KEYS = {
+        "attachment", "body", "content", "email", "prompt", "secret", "token", "webhook"
+    }
+    ALERT_STATUSES = {status.value for status in AlertStatus}
+
+    def __init__(self, db, clock=None):
+        self.db = db
+        self.clock = clock or datetime.now
+        self._init_schema()
+
+    @staticmethod
+    def timestamp(value: datetime) -> str:
+        return value.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+    def _now_value(self) -> datetime:
+        return self.clock()
+
+    def _now(self) -> str:
+        return self.timestamp(self._now_value())
+
+    @contextmanager
+    def _connect(self):
+        conn = sqlite3.connect(self.db.db_path, timeout=15)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_schema(self):
+        with self._connect() as conn:
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS health_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    component TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT '',
+                    error_code TEXT NOT NULL DEFAULT '',
+                    http_status INTEGER,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    occurred_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_health_component_time
+                    ON health_events(component, operation, occurred_at);
+                CREATE INDEX IF NOT EXISTS ix_health_outcome_time
+                    ON health_events(outcome, occurred_at);
+
+                CREATE TABLE IF NOT EXISTS monitor_heartbeats (
+                    task_key TEXT PRIMARY KEY,
+                    started_at TEXT,
+                    succeeded_at TEXT,
+                    failed_at TEXT,
+                    last_status TEXT NOT NULL,
+                    last_error_code TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS monitor_alerts (
+                    id TEXT PRIMARY KEY,
+                    rule_key TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    current_value_json TEXT NOT NULL DEFAULT '{}',
+                    threshold_json TEXT NOT NULL DEFAULT '{}',
+                    healthy_checks INTEGER NOT NULL DEFAULT 0,
+                    first_triggered_at TEXT NOT NULL,
+                    last_triggered_at TEXT NOT NULL,
+                    acknowledged_at TEXT,
+                    acknowledged_by TEXT NOT NULL DEFAULT '',
+                    acknowledgment_reason TEXT NOT NULL DEFAULT '',
+                    resolved_at TEXT,
+                    last_notified_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_monitor_alerts_status_time
+                    ON monitor_alerts(status, updated_at);
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_monitor_active_rule
+                    ON monitor_alerts(rule_key)
+                    WHERE status IN ('open', 'acknowledged');
+
+                CREATE TABLE IF NOT EXISTS alert_notifications (
+                    id TEXT PRIMARY KEY,
+                    alert_id TEXT,
+                    kind TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at TEXT,
+                    lease_owner TEXT,
+                    lease_expires_at TEXT,
+                    response_code INTEGER,
+                    error_code TEXT NOT NULL DEFAULT '',
+                    error_summary TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    sent_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(alert_id) REFERENCES monitor_alerts(id)
+                );
+                CREATE INDEX IF NOT EXISTS ix_alert_notifications_due
+                    ON alert_notifications(status, next_attempt_at, created_at);
+                CREATE INDEX IF NOT EXISTS ix_alert_notifications_alert
+                    ON alert_notifications(alert_id, created_at);
+            """)
+
+    @classmethod
+    def _clean_metadata(cls, metadata: dict | None) -> dict:
+        metadata = metadata or {}
+        lowered = {str(key).lower() for key in metadata}
+        if lowered & cls.SENSITIVE_METADATA_KEYS:
+            raise ValueError("健康事件元数据包含敏感字段")
+        clean = {}
+        for key, value in metadata.items():
+            key = str(key)
+            if key not in cls.SAFE_METADATA_KEYS:
+                continue
+            if isinstance(value, (str, int, float, bool)) or value is None:
+                clean[key] = value[:200] if isinstance(value, str) else value
+        encoded = json.dumps(clean, ensure_ascii=False)
+        if len(encoded.encode("utf-8")) > 2048:
+            raise ValueError("健康事件元数据过长")
+        return clean
+
+    def record_event(self, component: str, operation: str, outcome: str,
+                     provider: str = "", error_code: str = "",
+                     http_status: int | None = None, metadata: dict | None = None) -> int:
+        if outcome not in {"success", "failure"}:
+            raise ValueError("健康事件结果无效")
+        clean = self._clean_metadata(metadata)
+        with self._connect() as conn:
+            cursor = conn.execute("""
+                INSERT INTO health_events
+                    (component, operation, outcome, provider, error_code,
+                     http_status, metadata_json, occurred_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                str(component)[:64], str(operation)[:64], outcome,
+                str(provider or "")[:64], str(error_code or "")[:100],
+                int(http_status) if http_status is not None else None,
+                json.dumps(clean, ensure_ascii=False), self._now(),
+            ))
+            return int(cursor.lastrowid)
+
+    def recent_events(self, component: str | None = None, operation: str | None = None,
+                      since: datetime | None = None, provider: str | None = None):
+        sql = "SELECT * FROM health_events WHERE 1=1"
+        params = []
+        for clause, value in (
+            ("component=?", component), ("operation=?", operation), ("provider=?", provider)
+        ):
+            if value is not None:
+                sql += f" AND {clause}"
+                params.append(value)
+        if since is not None:
+            sql += " AND occurred_at>=?"
+            params.append(self.timestamp(since))
+        sql += " ORDER BY occurred_at, id"
+        with self._connect() as conn:
+            return [dict(row) for row in conn.execute(sql, params).fetchall()]
+
+    def start_heartbeat(self, task_key: str):
+        now = self._now()
+        with self._connect() as conn:
+            conn.execute("""
+                INSERT INTO monitor_heartbeats
+                    (task_key, started_at, last_status, updated_at)
+                VALUES (?, ?, 'running', ?)
+                ON CONFLICT(task_key) DO UPDATE SET
+                    started_at=excluded.started_at,
+                    last_status='running',
+                    updated_at=excluded.updated_at
+            """, (task_key, now, now))
+
+    def finish_heartbeat(self, task_key: str, success: bool, error_code: str = ""):
+        now = self._now()
+        column = "succeeded_at" if success else "failed_at"
+        status = "success" if success else "failure"
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("""
+                INSERT INTO monitor_heartbeats
+                    (task_key, started_at, succeeded_at, failed_at, last_status,
+                     last_error_code, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_key) DO UPDATE SET
+                    succeeded_at=CASE WHEN excluded.last_status='success'
+                        THEN excluded.updated_at ELSE monitor_heartbeats.succeeded_at END,
+                    failed_at=CASE WHEN excluded.last_status='failure'
+                        THEN excluded.updated_at ELSE monitor_heartbeats.failed_at END,
+                    last_status=excluded.last_status,
+                    last_error_code=excluded.last_error_code,
+                    updated_at=excluded.updated_at
+            """, (
+                task_key, now, now if success else None, None if success else now,
+                status, "" if success else str(error_code)[:100], now,
+            ))
+
+    def get_heartbeat(self, task_key: str):
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM monitor_heartbeats WHERE task_key=?", (task_key,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    @staticmethod
+    def _payload(evaluation: RuleEvaluation) -> dict:
+        return {
+            "rule_key": evaluation.rule_key,
+            "severity": evaluation.severity,
+            "title": evaluation.title,
+            "summary": evaluation.summary,
+            "current_value": evaluation.current_value,
+            "threshold": evaluation.threshold,
+        }
+
+    def _queue_notification(self, conn, alert_id: str | None, kind: str,
+                            payload: dict, now: str) -> str:
+        notification_id = str(uuid.uuid4())
+        conn.execute("""
+            INSERT INTO alert_notifications
+                (id, alert_id, kind, status, payload_json, next_attempt_at,
+                 created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            notification_id, alert_id, kind, NotificationStatus.PENDING.value,
+            json.dumps(payload, ensure_ascii=False), now, now, now,
+        ))
+        return notification_id
+
+    def apply_evaluation(self, evaluation: RuleEvaluation, recovery_checks: int,
+                         reminder_cooldown_minutes: int) -> list[str]:
+        now_value = self._now_value()
+        now = self.timestamp(now_value)
+        created = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("""
+                SELECT * FROM monitor_alerts
+                WHERE rule_key=? AND status IN ('open','acknowledged')
+            """, (evaluation.rule_key,)).fetchone()
+            current_json = json.dumps(evaluation.current_value, ensure_ascii=False)
+            threshold_json = json.dumps(evaluation.threshold, ensure_ascii=False)
+            if evaluation.active and row is None:
+                alert_id = str(uuid.uuid4())
+                conn.execute("""
+                    INSERT INTO monitor_alerts
+                        (id, rule_key, severity, status, title, summary,
+                         current_value_json, threshold_json, healthy_checks,
+                         first_triggered_at, last_triggered_at, last_notified_at,
+                         created_at, updated_at)
+                    VALUES (?, ?, ?, 'open', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                """, (
+                    alert_id, evaluation.rule_key, evaluation.severity,
+                    evaluation.title, evaluation.summary, current_json, threshold_json,
+                    now, now, now, now, now,
+                ))
+                created.append(self._queue_notification(
+                    conn, alert_id, NotificationKind.TRIGGERED.value,
+                    self._payload(evaluation), now,
+                ))
+            elif evaluation.active:
+                conn.execute("""
+                    UPDATE monitor_alerts SET severity=?, title=?, summary=?,
+                        current_value_json=?, threshold_json=?, healthy_checks=0,
+                        last_triggered_at=?, updated_at=? WHERE id=?
+                """, (
+                    evaluation.severity, evaluation.title, evaluation.summary,
+                    current_json, threshold_json, now, now, row["id"],
+                ))
+                last_notified = datetime.strptime(
+                    row["last_notified_at"], "%Y-%m-%d %H:%M:%S.%f"
+                ) if row["last_notified_at"] else None
+                due = not last_notified or now_value - last_notified >= timedelta(
+                    minutes=max(1, int(reminder_cooldown_minutes))
+                )
+                if row["status"] == AlertStatus.OPEN.value and due:
+                    created.append(self._queue_notification(
+                        conn, row["id"], NotificationKind.REMINDER.value,
+                        self._payload(evaluation), now,
+                    ))
+                    conn.execute(
+                        "UPDATE monitor_alerts SET last_notified_at=? WHERE id=?",
+                        (now, row["id"]),
+                    )
+            elif row is not None:
+                checks = int(row["healthy_checks"] or 0) + 1
+                if checks >= max(1, int(recovery_checks)):
+                    conn.execute("""
+                        UPDATE monitor_alerts SET status='resolved', summary=?,
+                            current_value_json=?, threshold_json=?, healthy_checks=?,
+                            resolved_at=?, last_notified_at=?, updated_at=? WHERE id=?
+                    """, (
+                        evaluation.summary, current_json, threshold_json, checks,
+                        now, now, now, row["id"],
+                    ))
+                    payload = self._payload(evaluation)
+                    payload["recovered"] = True
+                    created.append(self._queue_notification(
+                        conn, row["id"], NotificationKind.RECOVERED.value, payload, now,
+                    ))
+                else:
+                    conn.execute("""
+                        UPDATE monitor_alerts SET healthy_checks=?, summary=?,
+                            current_value_json=?, threshold_json=?, updated_at=? WHERE id=?
+                    """, (
+                        checks, evaluation.summary, current_json, threshold_json,
+                        now, row["id"],
+                    ))
+        return created
+
+    def acknowledge_alert(self, alert_id: str, actor: str, reason: str):
+        actor = str(actor or "").strip()
+        reason = str(reason or "").strip()
+        if not actor:
+            raise ValueError("操作人不能为空")
+        if not 3 <= len(reason) <= 500:
+            raise ValueError("确认原因长度必须为 3-500 个字符")
+        now = self._now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM monitor_alerts WHERE id=?", (alert_id,)
+            ).fetchone()
+            if not row:
+                raise KeyError(alert_id)
+            if row["status"] == AlertStatus.RESOLVED.value:
+                raise ValueError("已恢复告警不能确认")
+            conn.execute("""
+                UPDATE monitor_alerts SET status='acknowledged', acknowledged_at=?,
+                    acknowledged_by=?, acknowledgment_reason=?, updated_at=? WHERE id=?
+            """, (now, actor, reason, now, alert_id))
+            updated = conn.execute(
+                "SELECT * FROM monitor_alerts WHERE id=?", (alert_id,)
+            ).fetchone()
+            return self._alert_dict(updated)
+
+    @staticmethod
+    def _alert_dict(row) -> dict:
+        item = dict(row)
+        for key in ("current_value_json", "threshold_json"):
+            target = key.removesuffix("_json")
+            try:
+                item[target] = json.loads(item.pop(key) or "{}")
+            except (json.JSONDecodeError, TypeError):
+                item[target] = {}
+        return item
+
+    def list_alerts(self, statuses, page: int = 1, page_size: int = 20):
+        values = tuple(str(status) for status in statuses)
+        if not values or not set(values) <= self.ALERT_STATUSES:
+            raise ValueError("告警状态无效")
+        page = max(1, int(page))
+        page_size = min(100, max(1, int(page_size)))
+        placeholders = ",".join("?" for _ in values)
+        with self._connect() as conn:
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM monitor_alerts WHERE status IN ({placeholders})",
+                values,
+            ).fetchone()[0]
+            rows = conn.execute(f"""
+                SELECT * FROM monitor_alerts WHERE status IN ({placeholders})
+                ORDER BY updated_at DESC, id LIMIT ? OFFSET ?
+            """, (*values, page_size, (page - 1) * page_size)).fetchall()
+        return {
+            "alerts": [self._alert_dict(row) for row in rows],
+            "total": int(total), "page": page, "page_size": page_size,
+        }
+
+    def get_alert_detail(self, alert_id: str):
+        with self._connect() as conn:
+            alert = conn.execute(
+                "SELECT * FROM monitor_alerts WHERE id=?", (alert_id,)
+            ).fetchone()
+            if not alert:
+                return None
+            rows = conn.execute("""
+                SELECT id, alert_id, kind, status, attempt_count, response_code,
+                       error_code, error_summary, created_at, sent_at, updated_at
+                FROM alert_notifications WHERE alert_id=? ORDER BY created_at, id
+            """, (alert_id,)).fetchall()
+        return {
+            "alert": self._alert_dict(alert),
+            "notifications": [dict(row) for row in rows],
+        }
+
+    def queue_test_notification(self, payload: dict) -> str:
+        now = self._now()
+        with self._connect() as conn:
+            return self._queue_notification(
+                conn, None, NotificationKind.TEST.value, payload, now
+            )
+
+    def claim_notifications(self, worker_id: str, limit: int = 20,
+                            lease_seconds: int = 60) -> list[PendingNotification]:
+        now_value = self._now_value()
+        now = self.timestamp(now_value)
+        lease = self.timestamp(now_value + timedelta(seconds=max(1, int(lease_seconds))))
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute("""
+                SELECT * FROM alert_notifications
+                WHERE (
+                    status='pending'
+                    OR (status='failed' AND next_attempt_at IS NOT NULL AND next_attempt_at<=?)
+                    OR (status='sending' AND lease_expires_at IS NOT NULL AND lease_expires_at<=?)
+                )
+                AND (next_attempt_at IS NULL OR next_attempt_at<=?)
+                ORDER BY created_at, id LIMIT ?
+            """, (now, now, now, min(100, max(1, int(limit))))).fetchall()
+            claimed = []
+            for row in rows:
+                conn.execute("""
+                    UPDATE alert_notifications SET status='sending', lease_owner=?,
+                        lease_expires_at=?, attempt_count=attempt_count+1, updated_at=?
+                    WHERE id=?
+                """, (worker_id, lease, now, row["id"]))
+                claimed.append(PendingNotification(
+                    id=row["id"], alert_id=row["alert_id"], kind=row["kind"],
+                    payload=json.loads(row["payload_json"] or "{}"),
+                ))
+            return claimed
+
+    def complete_notification(self, notification_id: str, *, ok: bool,
+                              response_code: int | None = None, error_code: str = "",
+                              safe_summary: str = "", retry_delays_seconds=None):
+        now_value = self._now_value()
+        now = self.timestamp(now_value)
+        retry_delays = [max(1, int(value)) for value in (retry_delays_seconds or [])]
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM alert_notifications WHERE id=?", (notification_id,)
+            ).fetchone()
+            if not row:
+                raise KeyError(notification_id)
+            next_attempt = None
+            status = NotificationStatus.SENT.value if ok else NotificationStatus.FAILED.value
+            attempts = int(row["attempt_count"] or 0)
+            if not ok and attempts <= len(retry_delays):
+                next_attempt = self.timestamp(
+                    now_value + timedelta(seconds=retry_delays[attempts - 1])
+                )
+            conn.execute("""
+                UPDATE alert_notifications SET status=?, next_attempt_at=?,
+                    lease_owner=NULL, lease_expires_at=NULL, response_code=?,
+                    error_code=?, error_summary=?, sent_at=?, updated_at=? WHERE id=?
+            """, (
+                status, next_attempt, response_code,
+                str(error_code or "")[:100], str(safe_summary or "")[:300],
+                now if ok else None, now, notification_id,
+            ))
+
+    def notification_channel_status(self) -> dict:
+        with self._connect() as conn:
+            row = conn.execute("""
+                SELECT status, error_code, error_summary, updated_at
+                FROM alert_notifications ORDER BY updated_at DESC, id DESC LIMIT 1
+            """).fetchone()
+        return dict(row) if row else {}
+
+    def cleanup(self, event_retention_days: int, notification_retention_days: int):
+        now = self._now_value()
+        event_cutoff = self.timestamp(now - timedelta(days=max(1, int(event_retention_days))))
+        notification_cutoff = self.timestamp(
+            now - timedelta(days=max(1, int(notification_retention_days)))
+        )
+        with self._connect() as conn:
+            event_count = conn.execute(
+                "DELETE FROM health_events WHERE occurred_at<?", (event_cutoff,)
+            ).rowcount
+            notification_count = conn.execute("""
+                DELETE FROM alert_notifications
+                WHERE created_at<? AND status IN ('sent','failed')
+            """, (notification_cutoff,)).rowcount
+        return {"health_events": event_count, "notifications": notification_count}
