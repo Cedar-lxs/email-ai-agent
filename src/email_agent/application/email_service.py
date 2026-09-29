@@ -95,12 +95,14 @@ class EmailAgent:
 
         processing = self.config.get("processing", {})
         self.max_concurrent = int(processing.get("max_concurrent", 3))
+        self.mail_lookback_days = int(processing.get("mail_lookback_days", 30))
         self.mail_account = mail["account"]
         self.mail_jobs = MailJobStore(self.db)
         self.raw_spool = RawMailSpool(paths.data / "inbox_spool")
         self.ingestion = MailIngestionService(
             self.mail_jobs, self.raw_spool, self.mail_account, "INBOX",
             batch_size=processing.get("batch_size", 20),
+            lookback_days=self.mail_lookback_days,
         )
         self.delivery = DeliveryService(
             self.mail_jobs, self.sender,
@@ -115,6 +117,7 @@ class EmailAgent:
             max_attempts=processing.get("max_attempts", 3),
             retry_delays=processing.get("retry_delays_seconds", [60, 300, 1800]),
             lease_seconds=processing.get("lease_seconds", 600),
+            lookback_days=self.mail_lookback_days,
         )
         self.spool_retention_days = int(processing.get("spool_retention_days", 30))
         self.review = ReviewService(self.db, self.delivery, draft_path)

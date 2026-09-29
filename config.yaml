@@ -131,6 +131,8 @@ logging:
   level: "INFO"
 
 processing:
+  # 仅拉取和处理最近 30 天内收到的邮件
+  mail_lookback_days: 30
   # 邮件并发处理数量
   max_concurrent: 3
   batch_size: 20

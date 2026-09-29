@@ -14,6 +14,7 @@ class JobStatus(str, Enum):
     SENT = "sent"
     AWAITING_CONFIRMATION = "awaiting_confirmation"
     DEAD_LETTER = "dead_letter"
+    SKIPPED_STALE = "skipped_stale"
 
 
 class DeliveryStatus(str, Enum):
@@ -38,6 +39,7 @@ TERMINAL_JOB_STATUSES = {
     JobStatus.ESCALATED,
     JobStatus.SENT,
     JobStatus.DEAD_LETTER,
+    JobStatus.SKIPPED_STALE,
 }
 
 JOB_TRANSITIONS = {
@@ -49,6 +51,7 @@ JOB_TRANSITIONS = {
         JobStatus.DRAFT_READY,
         JobStatus.ESCALATED,
         JobStatus.DEAD_LETTER,
+        JobStatus.SKIPPED_STALE,
     },
     JobStatus.SEND_PREPARED: {
         JobStatus.SENDING,

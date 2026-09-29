@@ -6,6 +6,7 @@ import imaplib
 import email
 import base64
 import hashlib
+from datetime import date
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
 import re
@@ -70,9 +71,12 @@ class MailFetcher:
             raise RuntimeError("IMAP 未返回有效 UIDVALIDITY")
         return value
 
-    def search_uids(self, after_uid: int) -> list[int]:
+    def search_uids(self, after_uid: int, since_date: date | None = None) -> list[int]:
+        criteria = f"UID {max(1, int(after_uid) + 1)}:*"
+        if since_date is not None:
+            criteria = f"({criteria} SINCE {self._format_imap_date(since_date)})"
         status, data = self._conn.uid(
-            "SEARCH", None, f"UID {max(1, int(after_uid) + 1)}:*"
+            "SEARCH", None, criteria
         )
         if status != "OK":
             raise RuntimeError("IMAP UID 搜索失败")
@@ -247,6 +251,14 @@ class MailFetcher:
             return message_id
         digest = (raw_sha256 or hashlib.sha256(raw_bytes).hexdigest())[:32]
         return f"generated-{digest}@local"
+
+    @staticmethod
+    def _format_imap_date(value: date) -> str:
+        months = (
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        )
+        return f"{value.day:02d}-{months[value.month - 1]}-{value.year:04d}"
 
     # ============================================================
     # 工具方法

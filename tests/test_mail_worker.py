@@ -51,7 +51,7 @@ class MailWorkerTests(unittest.IsolatedAsyncioTestCase):
             self.store, self.spool, parse_raw_email=parser,
             batch_size=10, max_concurrent=2, max_attempts=3,
             retry_delays=[60, 300, 1800], lease_seconds=10,
-            worker_id="test-worker",
+            worker_id="test-worker", lookback_days=30, clock=self.clock,
         )
         self.next_uid = 1
 
@@ -79,6 +79,50 @@ class MailWorkerTests(unittest.IsolatedAsyncioTestCase):
         parsed, job_id = handler.await_args.args
         self.assertEqual(parsed.message_id, "m1@example.com")
         self.assertEqual(job_id, "job-1")
+        self.assertEqual(results[0].status, JobStatus.DRAFT_READY)
+
+    async def test_worker_skips_spooled_mail_older_than_lookback_window(self):
+        old_raw = RAW_EMAIL.replace(
+            b"Tue, 22 Sep 2026 10:00:00 +0800",
+            b"Sat, 22 Aug 2026 10:00:00 +0800",
+        )
+        self._discover_raw("old-job", old_raw)
+        handler = AsyncMock(return_value=JobStatus.DRAFT_READY)
+
+        results = await self.worker.run_available(handler)
+
+        handler.assert_not_awaited()
+        self.assertEqual(results[0].status, JobStatus.SKIPPED_STALE)
+        self.assertEqual(self.store.get_job("old-job")["status"], "skipped_stale")
+        self.assertEqual(
+            [row["id"] for row in self.store.jobs_ready_to_mark_seen()],
+            ["old-job"],
+        )
+
+    async def test_worker_processes_mail_exactly_on_lookback_boundary(self):
+        boundary_raw = RAW_EMAIL.replace(
+            b"Tue, 22 Sep 2026 10:00:00 +0800",
+            b"Sun, 23 Aug 2026 12:00:00 +0800",
+        )
+        self._discover_raw("boundary-job", boundary_raw)
+        handler = AsyncMock(return_value=JobStatus.DRAFT_READY)
+
+        results = await self.worker.run_available(handler)
+
+        handler.assert_awaited_once()
+        self.assertEqual(results[0].status, JobStatus.DRAFT_READY)
+
+    async def test_worker_processes_mail_with_unparseable_date(self):
+        malformed_raw = RAW_EMAIL.replace(
+            b"Tue, 22 Sep 2026 10:00:00 +0800",
+            b"not-a-valid-date",
+        )
+        self._discover_raw("malformed-date-job", malformed_raw)
+        handler = AsyncMock(return_value=JobStatus.DRAFT_READY)
+
+        results = await self.worker.run_available(handler)
+
+        handler.assert_awaited_once()
         self.assertEqual(results[0].status, JobStatus.DRAFT_READY)
 
     async def test_transient_handler_failure_retries_then_dead_letters(self):

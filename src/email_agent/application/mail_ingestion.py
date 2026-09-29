@@ -1,5 +1,6 @@
 """Durably ingest IMAP messages by UID before business processing."""
 import uuid
+from datetime import datetime, timedelta
 
 from email_agent.domain.models import IngestionResult
 from email_agent.infrastructure.mail_fetcher import MailFetcher
@@ -7,12 +8,14 @@ from email_agent.infrastructure.mail_fetcher import MailFetcher
 
 class MailIngestionService:
     def __init__(self, store, spool, account: str, folder: str = "INBOX",
-                 batch_size: int = 20):
+                 batch_size: int = 20, lookback_days: int = 30, clock=None):
         self.store = store
         self.spool = spool
         self.account = account
         self.folder = folder
         self.batch_size = max(1, int(batch_size))
+        self.lookback_days = max(1, int(lookback_days))
+        self.clock = clock or datetime.now
 
     def ingest(self, fetcher) -> IngestionResult:
         uid_validity = str(fetcher.select_folder(self.folder))
@@ -28,7 +31,12 @@ class MailIngestionService:
 
         discovered = []
         scanned = []
-        uids = sorted(int(uid) for uid in fetcher.search_uids(after_uid))
+        cutoff_date = (self.clock() - timedelta(days=self.lookback_days)).date()
+        uids = sorted(
+            int(uid) for uid in fetcher.search_uids(
+                after_uid, since_date=cutoff_date
+            )
+        )
         for uid in uids[:self.batch_size]:
             raw = fetcher.fetch_uid(uid)
             job_id = uuid.uuid4().hex

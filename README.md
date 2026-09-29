@@ -1,8 +1,10 @@
 # 火翼邮件 AI Agent
 
-一个面向技术售后场景的本地邮件智能处理系统。系统通过 IMAP 收取邮件，使用大语言模型完成技术分类和风险判断，从本地知识库检索相关资料，并根据运行模式生成待审核草稿或发送低风险技术回复。
+一个面向技术售后场景的本地邮件智能处理系统。系统通过 IMAP 收取最近 30 天的客户邮件，使用大语言模型完成技术分类和风险判断，从本地知识库检索相关资料，并根据运行模式生成待审核草稿或发送低风险技术回复。
 
-项目提供命令行和本机 Web 审核工作台，支持邮件审核、草稿编辑、批准发送、拒绝、知识文件管理以及 Windows 定时任务。
+项目提供命令行和本机 Vue Web 审核工作台，使用 SQLite 保存邮件、任务、审核和投递记录，支持邮件审核、草稿编辑、批准发送、拒绝、知识文件管理以及 Windows 定时任务。
+
+需要快速上手时也可参阅 [QUICKSTART.md](QUICKSTART.md)。
 
 ## 功能特性
 
@@ -12,7 +14,7 @@
 - AI 意图分类、摘要、关键词、情绪、紧急程度和人工介入判断。
 - 区分技术问题与订单、报价、物流、退款等业务问题。
 - 从本地知识文件中检索型号、中文术语和技术说明。
-- 可选 DeepSeek 多模态识别，结合附件图片、正文内嵌图片和视频关键帧辅助判断售后问题。
+- DeepSeek 多模态识别，结合附件图片、正文内嵌图片和视频关键帧辅助判断售后问题。
 - 保存并提取普通附件内容，支持 PDF、DOCX、XLSX、CSV/TXT 的受限文本提取。
 - 从产品资料建立结构化产品索引，辅助匹配型号、端口、PoE、版本和管理/非管理类型。
 - Web 邮件详情展示处理决策、阻断原因、附件清单、附件提取状态和下载入口。
@@ -23,7 +25,7 @@
 - 提供本机 Web 审核工作台和 CSRF 防护。
 - 支持知识文件上传、解析校验、失败回滚、删除和索引重建。
 - 支持 Windows 邮件轮询计划任务和 Web 登录自启。
-- 内置 BM25、型号精确召回、DashScope 向量召回、RRF 融合和 CPU 本地重排。
+- 内置 BM25、型号精确召回、DashScope 向量召回和 RRF 融合，并支持可选的本地重排模型。
 
 ## 安全边界
 
@@ -34,9 +36,11 @@
 - 多模态识别发现烧毁、进水、裸线、拆机、电源异常等风险信号时转人工处理。
 - 附件处理或提取失败不会丢失邮件，但会阻止全自动发送并生成待审核草稿。
 - 附件提取正文只用于本地知识检索和回复生成，不会直接发送给博查 Web Search。
+- 博查只用于本地知识证据不足的低风险通用技术问题；搜索结果仍需通过风险、置信度和自动发送规则。
 - 图片识别出的管理/非管理类型与产品索引冲突时阻止自动发送。
 - Web 服务仅监听 `127.0.0.1:8765`，默认不向局域网或公网开放。
-- 邮箱密码、AI API Key 和多模态 API Key 应存放在 `.env` 或系统环境变量中，不要写入源码或提交到版本库。
+- Web 首次使用时创建本机管理员，浏览器会话和修改类请求分别受持久化会话、CSRF 校验保护。
+- 邮箱密码、AI API Key、多模态 API Key 和博查 API Key 应存放在 `.env` 或系统环境变量中，不要写入源码或提交到版本库。
 
 ## 运行环境
 
@@ -44,6 +48,7 @@
 - Windows 10/11（Windows 自动任务功能仅支持 Windows）
 - 支持 IMAP 和 SMTP 的邮箱账号
 - OpenAI、Claude 或 DeepSeek API
+- Node.js 18 或更高版本（仅在需要重新构建 Vue 前端时使用）
 
 ## 快速开始
 
@@ -74,11 +79,14 @@ MAIL_PASSWORD=your-client-specific-password
 AI_API_KEY=your-ai-api-key
 EMBEDDING_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 EMBEDDING_API_KEY=your-dashscope-api-key
-EMBEDDING_MODEL=text-embedding-v3
+EMBEDDING_MODEL=qwen3.7-text-embedding
 MULTIMODAL_API_KEY=your-deepseek-vision-api-key
+BOCHA_API_KEY=your-bocha-api-key
 ```
 
 `MAIL_PASSWORD` 应使用邮箱服务商生成的客户端专用密码，而不是网页登录密码。
+
+只有 `MAIL_ACCOUNT`、`MAIL_PASSWORD` 和 `AI_API_KEY` 是启动必需项。`MULTIMODAL_API_KEY` 为空时复用 `AI_API_KEY`；Embedding、博查搜索和外部 API 访问所需变量按实际启用的功能填写。浏览器登录不需要配置 `EMAIL_AGENT_API_TOKEN`，该令牌仅供 MCPilot 等外部程序通过 Bearer Token 调用 API。
 
 系统环境变量的优先级高于 `.env`。也可以在 PowerShell 中临时设置：
 
@@ -95,12 +103,13 @@ $env:AI_API_KEY="your-ai-api-key"
 - `mail`：IMAP/SMTP 地址、端口和轮询间隔。
 - `ai`：模型提供商、API 地址、模型名称和生成参数。
 - `rag`：检索模式、返回数量和切块参数。
+- `web_search`：博查搜索回退、超时、结果数量和允许使用的低风险意图。
 - `multimodal`：DeepSeek 图片识别、媒体数量限制、图片/视频大小限制和视频关键帧数量。
 - `attachments`：普通附件数量、大小和提取文本长度限制。
 - `product_index`：从知识库构建结构化产品事实索引。
 - `workflow`：半自动或全自动模式、草稿目录和自动回复类型。
 - `database`：SQLite 数据库路径。
-- `processing`：批量大小、并发数、最大尝试次数、重试间隔、任务租约、SMTP 超时和原始邮件保留时间。
+- `processing`：邮件时间范围、批量大小、并发数、最大尝试次数、重试间隔、任务租约、SMTP 超时和原始邮件保留时间。
 
 建议首次运行保持：
 
@@ -117,9 +126,10 @@ rag:
   top_k: 5
   chunk_size: 900
   chunk_overlap: 120
-  min_confidence: 0.75
+  min_confidence: 0.65
 
 processing:
+  mail_lookback_days: 30
   max_concurrent: 3
   batch_size: 20
   max_attempts: 3
@@ -129,11 +139,13 @@ processing:
   spool_retention_days: 30
 ```
 
-原始邮件保存在 `data/inbox_spool/`。已生成草稿、已转人工或已发送的任务在超过 `spool_retention_days` 后清理原始文件；待处理、重试、死信和待确认发送任务不会因保留期到期而删除。
+系统只拉取并处理最近 `mail_lookback_days` 天内收到的邮件，默认按滚动 30 天计算。已经进入本地队列但超过期限的邮件会记为 `skipped_stale` 并同步为已读；日期缺失或无法解析时仍继续处理，避免误漏客户邮件。
 
-`hybrid` 已内置 BM25、型号精确召回、DashScope 向量召回、RRF 融合和 CPU 本地重排。Embedding 不可用时自动降级为 BM25，低置信度结果转人工。使用可直接调用百炼 API 的 `EMBEDDING_API_KEY` 后运行 `python main.py rag-build` 构建增量向量索引。
+原始邮件保存在 `data/inbox_spool/`。已生成草稿、已转人工、已发送或因超期跳过的任务，在超过 `spool_retention_days` 后清理原始文件；待处理、重试、死信和待确认发送任务不会因保留期到期而删除。
 
-DeepSeek 多模态默认关闭。确认 API Key、费用和人工审核流程后，可启用：
+`hybrid` 已内置 BM25、型号精确召回、DashScope 向量召回和 RRF 融合，可按需启用本地重排。Embedding 不可用时自动降级为 BM25，低置信度结果转人工。使用可直接调用百炼 API 的 `EMBEDDING_API_KEY` 后运行 `python main.py rag-build` 构建增量向量索引。
+
+当前 `config.yaml` 已启用 DeepSeek 多模态。投入实际邮箱处理前，请确认 API Key、模型权限、费用和人工审核流程：
 
 ```yaml
 multimodal:
@@ -151,6 +163,8 @@ multimodal:
 
 产品索引默认启用，会从 `knowledge/结构化数据/products.json`、`products.vector.json` 以及型号 Markdown 文件中提取型号、端口、PoE、版本和管理类型。它只补充现有 RAG，不替代知识库检索；当图片标签识别结果与产品索引存在管理/非管理冲突时，系统会阻止自动发送并在处理决策里记录 `product_conflict`。
 
+博查搜索当前也已启用，但只有配置了 `BOCHA_API_KEY` 后才可调用。它仅在本地知识证据不足且意图属于允许的低风险技术类型时补充通用参考。`workflow.mode` 为 `full_auto`、`web_search.auto_send_low_risk` 为 `true`，并且附件、多模态、产品冲突、风险与置信度检查全部通过时，带附件的低风险邮件也可以自动发送；任何阻断条件都会改为生成草稿或转人工。
+
 ### 4. 检查邮箱连接
 
 ```powershell
@@ -159,7 +173,44 @@ python main.py test
 
 该命令检查 IMAP 连接，不会自动发送测试邮件。
 
-### 5. 处理一次邮件
+### 5. 启动 Web 审核工作台
+
+Windows 推荐直接双击根目录的 `start.bat`，也可以在 PowerShell 中运行：
+
+```powershell
+.\start.bat
+```
+
+新版启动器会按以下顺序启动当前项目：
+
+1. 优先使用 `EMAIL_AGENT_PYTHON`，其次使用项目 `.venv`，最后使用系统 Python；
+2. 检查 Python 依赖，缺失时按 `requirements.txt` 安装；
+3. 当前端源码比构建产物更新时，自动使用 Vite 重建前端；
+4. 如果目标端口运行的是本项目旧进程，先停止旧进程再启动当前版本；
+5. 输出实际 Web 地址并在前台运行，按 `Ctrl+C` 停止。
+
+`start.bat` 只负责 Web 工作台。持续收取邮件请另行运行 `python main.py forever`，或按“Windows 后台运行”一节安装邮件轮询计划任务。
+
+默认访问地址：
+
+[http://127.0.0.1:8765](http://127.0.0.1:8765)
+
+可通过环境变量更换端口：
+
+```powershell
+$env:WEB_PORT="8877"
+.\start.bat
+```
+
+首次打开页面时，系统会要求创建本机管理员。用户名为 3-64 位字母、数字、点、横线或下划线；密码至少 12 位，并包含大小写字母、数字和符号中的至少三类。连续登录失败 5 次会锁定 15 分钟。
+
+不使用一键启动器时，可手动启动已经构建好的 Web 应用：
+
+```powershell
+python web_app.py
+```
+
+### 6. 处理一次邮件
 
 ```powershell
 python main.py once
@@ -171,15 +222,7 @@ python main.py once
 python main.py
 ```
 
-### 6. 启动 Web 审核工作台
-
-```powershell
-python web_app.py
-```
-
-浏览器访问：
-
-[http://127.0.0.1:8765](http://127.0.0.1:8765)
+### Web 工作台功能
 
 Web 工作台支持：
 
@@ -312,6 +355,8 @@ class KnowledgeRetriever(Protocol):
 email-ai-agent/
 ├─ main.py                         # CLI 兼容启动器
 ├─ web_app.py                      # Web 兼容启动器
+├─ start.bat                       # Windows 推荐 Web 启动入口
+├─ scripts/start_web.ps1           # 环境检查、前端构建和服务替换
 ├─ config.yaml                     # 非敏感业务配置
 ├─ requirements.txt
 ├─ src/email_agent/
@@ -379,8 +424,17 @@ email-ai-agent/
 | `rejected` | 人工拒绝发送 |
 | `failed` | 处理失败 |
 | `skipped_self` | 发件人为自身账号，已跳过 |
+| `skipped_stale` | 邮件超过配置的处理时间范围，已跳过 |
 
 SQLite 使用现有 schema 和数据文件，不需要执行破坏性迁移。
+
+从旧目录升级到新目录时，可在 `.env` 中将 `EMAIL_AGENT_RUNTIME_ROOT` 指向旧项目根目录：
+
+```dotenv
+EMAIL_AGENT_RUNTIME_ROOT=D:\email-ai-agent-old
+```
+
+设置后，新版代码和 `config.yaml` 仍从当前项目加载，但会复用旧目录中的 `data/`、`drafts/`、日志和向量索引，因此旧邮件、附件、审核记录和管理员数据会继续可见。同目录覆盖升级不需要设置该变量；切换前应先停止旧版进程，并备份 SQLite 数据库。
 
 持久化任务的关注状态：
 
@@ -396,10 +450,16 @@ SQLite 使用现有 schema 和数据文件，不需要执行破坏性迁移。
 
 ## 运行测试
 
-项目测试使用 Python 标准库 `unittest`：
+项目测试可直接使用 Python 标准库 `unittest`：
 
 ```powershell
 python -m unittest discover -s tests -v
+```
+
+开发环境安装了 `pytest` 时，也可以使用与持续验证相同的精简输出：
+
+```powershell
+python -m pytest -q -p no:cacheprovider
 ```
 
 编译检查：
@@ -436,6 +496,18 @@ python -m compileall -q src main.py web_app.py tests
 3. 是否使用客户端专用密码；
 4. `config.yaml` 中服务器地址和端口是否与邮箱服务商一致。
 
+### AI 意图分析连续失败
+
+按以下顺序检查：
+
+1. 确认 `.env` 中的 `AI_API_KEY` 有效，且账户余额、模型权限和请求额度正常；
+2. 确认 `config.yaml` 中 `ai.api_base`、`ai.provider` 和 `ai.model` 属于同一个服务；
+3. 在当前机器上确认能够访问对应 API 地址，并检查是否存在代理、证书或 DNS 问题；
+4. 查看 `logs/email_agent.log` 中首次失败的 HTTP 状态码和错误正文，不要只看后续重试提示；
+5. 修复配置后，在 Web 工作台“异常处理”中对死信选择“重新分析”。
+
+明确的临时错误会按 `processing.retry_delays_seconds` 自动退避重试；达到 `processing.max_attempts` 后进入死信，避免单封异常邮件无限重试。多模态失败还应单独检查 `MULTIMODAL_API_KEY` 和 `multimodal.model`。
+
 ### 邮箱中存在新邮件，但任务没有发现
 
 按以下顺序检查：
@@ -446,7 +518,7 @@ python -m compileall -q src main.py web_app.py tests
 4. 查看 `logs/email_agent.log` 是否出现“开始新一轮邮件检查”；
 5. 如果任务配置异常，重新执行 `python main.py install-task`。
 
-计划任务成功执行时 `LastTaskResult` 应为 `0`。系统按 UID/UIDVALIDITY 记住扫描位置，不依赖未读标记去重。已入账任务可在 IMAP 暂时不可用时继续处理；需要人工关注的任务请在 Web 工作台“异常处理”中查看。
+计划任务成功执行时 `LastTaskResult` 应为 `0`。系统按 UID/UIDVALIDITY 记住扫描位置，不依赖未读标记去重。默认只发现最近 30 天的邮件；需要补处理更早邮件时，应先谨慎调大 `processing.mail_lookback_days`。已入账任务可在 IMAP 暂时不可用时继续处理；需要人工关注的任务请在 Web 工作台“异常处理”中查看。
 
 ### 发送结果不明或任务进入死信
 
@@ -472,6 +544,17 @@ python main.py approve MESSAGE_ID
 
 检查文件是否包含客户邮件中的产品型号、错误代码或明确技术术语。当前默认使用 Hybrid 检索，融合 BM25、型号精确召回和向量召回；Embedding 不可用时会降级为 BM25。还应检查 `rag.min_confidence`，低于阈值的结果不会作为回复依据。
 
+### `start.bat` 启动的不是最新页面
+
+当前启动器会比较 `frontend/src/`、`package.json`、锁文件和 Vite 配置与 `src/email_agent/web/dist/index.html` 的更新时间。如果检测到前端变更，会自动重新构建并替换运行在目标端口上的本项目旧进程。
+
+如果仍看到旧页面：
+
+1. 确认根目录同时存在 `start.bat` 和 `scripts/start_web.ps1`；
+2. 查看启动窗口是否出现前端构建错误，必要时进入 `frontend/` 执行 `npm ci` 和 `npm run build`；
+3. 浏览器执行强制刷新，或清除该地址的缓存后重新登录；
+4. 确认访问的是启动窗口显示的实际地址和端口，而不是旧书签。
+
 ### 端口 8765 被占用
 
 检查正在运行的 Web 进程：
@@ -488,7 +571,7 @@ Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" |
 python main.py remove-web-task
 ```
 
-再重新启动或重新安装登录自启。
+新版 `start.bat` 会自动停止占用目标端口的本项目旧服务；如果端口属于其他程序，则会拒绝强行停止并显示进程号。此时可关闭对应程序，或设置其他 `WEB_PORT` 后重新启动。
 
 ## 开发说明
 

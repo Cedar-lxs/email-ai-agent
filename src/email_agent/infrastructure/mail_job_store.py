@@ -458,7 +458,7 @@ class MailJobStore:
         with self._connect() as conn:
             return conn.execute("""
                 SELECT * FROM mail_jobs
-                WHERE status IN ('draft_ready','escalated','sent','dead_letter')
+                WHERE status IN ('draft_ready','escalated','sent','dead_letter','skipped_stale')
                   AND seen_at IS NULL
                 ORDER BY created_at, imap_uid
             """).fetchall()
@@ -492,7 +492,7 @@ class MailJobStore:
         with self._connect() as conn:
             return conn.execute("""
                 SELECT * FROM mail_jobs
-                WHERE status IN ('draft_ready','escalated','sent')
+                WHERE status IN ('draft_ready','escalated','sent','skipped_stale')
                   AND raw_path != '' AND updated_at<=?
                 ORDER BY updated_at
             """, (cutoff,)).fetchall()
@@ -564,6 +564,7 @@ class MailJobStore:
             finished_at = now if target_value in {
                 JobStatus.DRAFT_READY.value, JobStatus.ESCALATED.value,
                 JobStatus.SENT.value, JobStatus.DEAD_LETTER.value,
+                JobStatus.SKIPPED_STALE.value,
             } else None
             conn.execute("""
                 UPDATE mail_jobs SET status=?, lease_owner=NULL, lease_expires_at=NULL,

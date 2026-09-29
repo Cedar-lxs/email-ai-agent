@@ -48,7 +48,7 @@ class FakeUIDFetcher:
     def select_folder(self, folder):
         return self.uid_validity
 
-    def search_uids(self, after_uid):
+    def search_uids(self, after_uid, since_date=None):
         return sorted(uid for uid in self.messages if uid > after_uid)
 
     def fetch_uid(self, uid):
@@ -63,8 +63,9 @@ class ReliableMailFlowTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.db = EmailDB(str(self.root / "emails.db"))
-        self.store = MailJobStore(self.db)
-        self.spool = RawMailSpool(self.root / "spool")
+        self.clock = lambda: datetime(2026, 9, 22, 12, 0, 0)
+        self.store = MailJobStore(self.db, clock=self.clock)
+        self.spool = RawMailSpool(self.root / "spool", clock=self.clock)
         parser = MailFetcher(
             "imap.example.com", 993, "support@example.com", "secret"
         ).parse_raw_email
@@ -74,13 +75,14 @@ class ReliableMailFlowTests(unittest.IsolatedAsyncioTestCase):
         self.agent.mail_jobs = self.store
         self.agent.raw_spool = self.spool
         self.agent.ingestion = MailIngestionService(
-            self.store, self.spool, self.agent.mail_account, "INBOX", batch_size=20
+            self.store, self.spool, self.agent.mail_account, "INBOX", batch_size=20,
+            lookback_days=30, clock=self.clock,
         )
         self.agent.worker = MailJobWorker(
             self.store, self.spool, parse_raw_email=parser,
             batch_size=20, max_concurrent=2, max_attempts=3,
             retry_delays=[60, 300, 1800], lease_seconds=60,
-            worker_id="flow-worker",
+            worker_id="flow-worker", lookback_days=30, clock=self.clock,
         )
         self.agent.spool_retention_days = 30
         self.agent.logger = Mock()
@@ -172,6 +174,23 @@ class ReliableMailFlowTests(unittest.IsolatedAsyncioTestCase):
                 )
         self.agent._cleanup_expired_spool()
         self.assertTrue(all(path.exists() for path in paths))
+
+    def test_cleanup_removes_expired_skipped_stale_raw_mail(self):
+        stored = self._discover("stale-job", 99)
+        with self.store._connect() as conn:
+            conn.execute(
+                "UPDATE mail_jobs SET status=?, updated_at=? WHERE id=?",
+                (
+                    JobStatus.SKIPPED_STALE.value,
+                    "2026-01-01 00:00:00.000000",
+                    "stale-job",
+                ),
+            )
+
+        self.agent._cleanup_expired_spool()
+
+        self.assertFalse(Path(stored.path).exists())
+        self.assertEqual(self.store.get_job("stale-job")["raw_path"], "")
 
 
 if __name__ == "__main__":
