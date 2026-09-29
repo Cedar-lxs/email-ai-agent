@@ -1,6 +1,7 @@
 """邮件 Agent：收件、技术分类、知识检索、草稿审核与发送。"""
 import asyncio
 from dataclasses import asdict
+import os
 import re
 import subprocess
 import sys
@@ -34,7 +35,12 @@ from email_agent.infrastructure.product_index import (
 from email_agent.infrastructure.web_search import BochaWebSearchClient
 from email_agent.paths import get_project_paths, resolve_from_root
 from email_agent.application.review_service import ReviewService
+from email_agent.application.alert_engine import AlertEngine
+from email_agent.application.health_reporting import HealthReporter
+from email_agent.application.monitoring_service import MonitoringService
 from email_agent.logger import setup_logger, get_logger
+from email_agent.infrastructure.dingtalk import DingTalkNotifier
+from email_agent.infrastructure.monitoring_store import MonitoringStore
 
 
 def _safe_print(*args, **kwargs):
@@ -98,6 +104,24 @@ class EmailAgent:
         self.mail_lookback_days = int(processing.get("mail_lookback_days", 30))
         self.mail_account = mail["account"]
         self.mail_jobs = MailJobStore(self.db)
+        self.monitoring_store = MonitoringStore(self.db)
+        self.health_reporter = HealthReporter(self.monitoring_store, self.logger)
+        monitoring_config = self.config.get("monitoring", {})
+        self.alert_engine = AlertEngine(
+            self.monitoring_store, self.mail_jobs, monitoring_config,
+            logger=self.logger,
+        )
+        dingtalk_config = monitoring_config.get("dingtalk", {})
+        self.dingtalk_notifier = DingTalkNotifier(
+            os.getenv("DINGTALK_WEBHOOK_URL", ""),
+            secret=os.getenv("DINGTALK_SECRET", ""),
+            timeout_seconds=dingtalk_config.get("timeout_seconds", 10),
+            retries=dingtalk_config.get("retries", 2),
+        )
+        self.monitoring = MonitoringService(
+            self.alert_engine, self.monitoring_store, self.dingtalk_notifier,
+            monitoring_config,
+        )
         self.raw_spool = RawMailSpool(paths.data / "inbox_spool")
         self.ingestion = MailIngestionService(
             self.mail_jobs, self.raw_spool, self.mail_account, "INBOX",
@@ -137,6 +161,16 @@ class EmailAgent:
     async def run_once_async(self):
         _safe_print(f"\n{'=' * 50}\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] 开始检查新邮件")
         self.logger.info("开始新一轮邮件检查")
+        monitoring_store = getattr(self, "monitoring_store", None)
+        if monitoring_store:
+            try:
+                monitoring_store.start_heartbeat("mail_poll")
+            except Exception as exc:
+                self.logger.warning(
+                    "Mail poll heartbeat start failed: %s", exc.__class__.__name__
+                )
+        poll_success = False
+        poll_error_code = ""
         self.mail_jobs.recover_expired()
         self._cleanup_expired_spool()
         fetcher = self._fetcher()
@@ -148,7 +182,10 @@ class EmailAgent:
                 result.uid_validity, len(result.scanned_uids),
                 len(result.discovered_job_ids),
             )
+            poll_success = True
+            self._health_success("imap", "ingest")
         except Exception as exc:
+            poll_error_code = self._health_failure("imap", "ingest", exc)
             _safe_print(f"邮箱收件失败，本地任务继续处理: {exc}")
             self.logger.error("IMAP ingest failed; durable jobs will still run: %s", exc)
         finally:
@@ -173,6 +210,15 @@ class EmailAgent:
                 self.logger.warning("IMAP seen sync deferred: %s", exc)
             finally:
                 await marker.disconnect_async()
+        if monitoring_store:
+            try:
+                monitoring_store.finish_heartbeat(
+                    "mail_poll", success=poll_success, error_code=poll_error_code
+                )
+            except Exception as exc:
+                self.logger.warning(
+                    "Mail poll heartbeat finish failed: %s", exc.__class__.__name__
+                )
         return results
 
     def _cleanup_expired_spool(self):
@@ -249,7 +295,7 @@ class EmailAgent:
         # 异步意图分析
         intent = await self._retry_async(
             lambda: self.ai.analyze_intent_async(email.subject, email.body_text),
-            "AI 意图分析"
+            "AI 意图分析", health_operation="intent"
         )
         intent = self._normalize_intent(intent, f"{email.subject}\n{email.body_text}")
         _safe_print(f"意图: {intent.intent} | 情绪: {intent.sentiment} | 紧急: {intent.urgency}")
@@ -299,6 +345,7 @@ class EmailAgent:
             translated = await self._retry_async(
                 lambda: self.ai.translate_for_retrieval_async(email.subject, email.body_text),
                 "客户邮件中文翻译",
+                health_operation="translation",
             )
         except Exception as exc:
             self._save_decision_trace(
@@ -393,7 +440,9 @@ class EmailAgent:
                     email.subject, email.body_text, intent, knowledge,
                     history=history, multimodal_context="\n".join(filter(None, (multimodal_context, product_context))),
                     attachment_context=attachment_context,
-                ), "AI 回复生成"
+                ),
+                "AI 回复生成",
+                health_operation="reply",
             )
         except Exception as exc:
             self._save_decision_trace(
@@ -490,7 +539,8 @@ class EmailAgent:
             return True
 
         intent = self._retry(
-            lambda: self.ai.analyze_intent(email.subject, email.body_text), "AI 意图分析"
+            lambda: self.ai.analyze_intent(email.subject, email.body_text), "AI 意图分析",
+            health_operation="intent",
         )
         intent = self._normalize_intent(intent, f"{email.subject}\n{email.body_text}")
         _safe_print(f"意图: {intent.intent} | 情绪: {intent.sentiment} | 紧急: {intent.urgency}")
@@ -538,6 +588,7 @@ class EmailAgent:
             translated = self._retry(
                 lambda: self.ai.translate_for_retrieval(email.subject, email.body_text),
                 "客户邮件中文翻译",
+                health_operation="translation",
             )
         except Exception as exc:
             self._save_decision_trace(
@@ -629,7 +680,9 @@ class EmailAgent:
                     email.subject, email.body_text, intent, knowledge,
                     history=history, multimodal_context="\n".join(filter(None, (multimodal_context, product_context))),
                     attachment_context=attachment_context,
-                ), "AI 回复生成"
+                ),
+                "AI 回复生成",
+                health_operation="reply",
             )
         except Exception as exc:
             self._save_decision_trace(
@@ -766,13 +819,38 @@ class EmailAgent:
             reasons.extend(product_conflicts)
         return reasons
 
-    @staticmethod
-    def _retry(operation, name: str, attempts: int = 3):
+    def _health_success(self, component, operation, *, provider="", metadata=None):
+        reporter = getattr(self, "health_reporter", None)
+        if reporter:
+            reporter.success(
+                component, operation, provider=provider, metadata=metadata
+            )
+
+    def _health_failure(self, component, operation, exc, *, provider="", metadata=None):
+        reporter = getattr(self, "health_reporter", None)
+        if not reporter:
+            return "unexpected_error"
+        classified = reporter.failure(
+            component, operation, exc, provider=provider, metadata=metadata
+        )
+        return classified.code
+
+    def _ai_provider(self):
+        return str(getattr(self, "config", {}).get("ai", {}).get("provider", ""))
+
+    def _retry(self, operation, name: str, attempts: int = 3,
+               health_operation: str | None = None):
         last_error = None
         logger = get_logger("email_agent")
         for attempt in range(1, attempts + 1):
             try:
-                return operation()
+                result = operation()
+                if health_operation:
+                    self._health_success(
+                        "llm", health_operation, provider=self._ai_provider(),
+                        metadata={"attempts": attempt},
+                    )
+                return result
             except Exception as exc:
                 last_error = exc
                 if attempt < attempts:
@@ -780,17 +858,28 @@ class EmailAgent:
                     _safe_print(f"{name}失败，第 {attempt} 次重试将在 {delay} 秒后进行")
                     logger.warning(f"{name}失败，第 {attempt} 次重试将在 {delay} 秒后进行: {exc}")
                     time.sleep(delay)
+        if health_operation:
+            self._health_failure(
+                "llm", health_operation, last_error, provider=self._ai_provider(),
+                metadata={"attempts": attempts},
+            )
         logger.error(f"{name}连续失败: {last_error}")
         raise RuntimeError(f"{name}连续失败: {last_error}") from last_error
 
-    @staticmethod
-    async def _retry_async(operation, name: str, attempts: int = 3):
+    async def _retry_async(self, operation, name: str, attempts: int = 3,
+                           health_operation: str | None = None):
         """异步重试装饰器"""
         last_error = None
         logger = get_logger("email_agent")
         for attempt in range(1, attempts + 1):
             try:
-                return await operation()
+                result = await operation()
+                if health_operation:
+                    self._health_success(
+                        "llm", health_operation, provider=self._ai_provider(),
+                        metadata={"attempts": attempt},
+                    )
+                return result
             except Exception as exc:
                 last_error = exc
                 if attempt < attempts:
@@ -798,6 +887,11 @@ class EmailAgent:
                     _safe_print(f"{name}失败，第 {attempt} 次重试将在 {delay} 秒后进行")
                     logger.warning(f"{name}失败，第 {attempt} 次重试将在 {delay} 秒后进行: {exc}")
                     await asyncio.sleep(delay)
+        if health_operation:
+            self._health_failure(
+                "llm", health_operation, last_error, provider=self._ai_provider(),
+                metadata={"attempts": attempts},
+            )
         logger.error(f"{name}连续失败: {last_error}")
         raise RuntimeError(f"{name}连续失败: {last_error}") from last_error
 
@@ -887,11 +981,19 @@ class EmailAgent:
         stored, storage_errors = self.media_storage.save(email.message_id, email.media)
         manifest = self.media_storage.manifest(stored)
         self.db.save_media_manifest(email.message_id, manifest)
-        observation = await self.multimodal_analyzer.analyze_async(
-            email.subject, email.body_text, stored
-        )
+        try:
+            observation = await self.multimodal_analyzer.analyze_async(
+                email.subject, email.body_text, stored
+            )
+        except Exception as exc:
+            self._health_failure(
+                "multimodal", "analysis", exc,
+                provider=str(self.config.get("multimodal", {}).get("provider", "")),
+            )
+            raise
         if storage_errors:
             observation.errors.extend(storage_errors)
+        self._report_multimodal_health(observation)
         trace = self._multimodal_trace(observation)
         self.db.save_multimodal_trace(email.message_id, trace)
         return observation, format_multimodal_context(observation), len(stored)
@@ -902,14 +1004,32 @@ class EmailAgent:
         stored, storage_errors = self.media_storage.save(email.message_id, email.media)
         manifest = self.media_storage.manifest(stored)
         self.db.save_media_manifest(email.message_id, manifest)
-        observation = self.multimodal_analyzer.analyze(
-            email.subject, email.body_text, stored
-        )
+        try:
+            observation = self.multimodal_analyzer.analyze(
+                email.subject, email.body_text, stored
+            )
+        except Exception as exc:
+            self._health_failure(
+                "multimodal", "analysis", exc,
+                provider=str(self.config.get("multimodal", {}).get("provider", "")),
+            )
+            raise
         if storage_errors:
             observation.errors.extend(storage_errors)
+        self._report_multimodal_health(observation)
         trace = self._multimodal_trace(observation)
         self.db.save_multimodal_trace(email.message_id, trace)
         return observation, format_multimodal_context(observation), len(stored)
+
+    def _report_multimodal_health(self, observation):
+        provider = str(self.config.get("multimodal", {}).get("provider", ""))
+        if getattr(observation, "errors", []):
+            self._health_failure(
+                "multimodal", "analysis", RuntimeError("multimodal_analysis_failed"),
+                provider=provider,
+            )
+        else:
+            self._health_success("multimodal", "analysis", provider=provider)
 
     async def _prepare_attachments_async(self, email):
         return await asyncio.to_thread(self._prepare_attachments, email)

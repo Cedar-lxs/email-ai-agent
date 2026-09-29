@@ -169,6 +169,15 @@ class AlertEngineTests(unittest.TestCase):
         )
         self.assertFalse(self._evaluations()[key].active)
 
+    def test_provider_alert_includes_multimodal_api_events(self):
+        self.monitoring.add_event(
+            self.now, "multimodal", "analysis", "failure",
+            provider="deepseek-vision", error_code="authentication_failed",
+            http_status=401,
+        )
+        result = self._evaluations()["api.access_or_quota.deepseek-vision"]
+        self.assertTrue(result.active)
+
     def test_mail_queue_thresholds_are_inclusive(self):
         self.mail.counts.update({
             "awaiting_confirmation_count": 1,

@@ -156,7 +156,7 @@ class AlertEngine:
         )
 
     def _api_access_or_quota(self, now):
-        events = self._events(now=now, component="llm")
+        events = self._events(now=now)
         providers = sorted({event.get("provider", "") for event in events if event.get("provider")})
         evaluations = []
         for provider in providers:

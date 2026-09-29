@@ -467,7 +467,7 @@ def rebuild_knowledge():
     """手动重建知识索引。"""
     service = current_app.extensions["services"].knowledge
     try:
-        result = service.retriever.rebuild()
+        result = service.rebuild()
         stats = service.retriever.get_stats()
         if result.errors:
             return jsonify({"error": "索引重建存在错误：" + "；".join(result.errors),

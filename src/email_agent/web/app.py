@@ -13,6 +13,7 @@ class WebServices:
     agent: object
     review: object
     knowledge: object
+    monitoring: object = None
 
 
 def create_app(agent=None, review=None, knowledge_service=None, testing=False):
@@ -21,7 +22,9 @@ def create_app(agent=None, review=None, knowledge_service=None, testing=False):
 
     if agent is None:
         agent, review, knowledge_service = create_services()
-    app.extensions["services"] = WebServices(agent, review, knowledge_service)
+    app.extensions["services"] = WebServices(
+        agent, review, knowledge_service, getattr(agent, "monitoring", None)
+    )
     app.extensions["auth"] = AuthManager(agent.db)
     app.register_blueprint(api.bp)
 

@@ -27,10 +27,33 @@ class KnowledgeService:
     )
 
     def __init__(self, knowledge_dir: Path, retriever,
-                 max_file_bytes: int = DEFAULT_MAX_FILE_BYTES):
+                 max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+                 health_reporter=None):
         self.knowledge_dir = Path(knowledge_dir)
         self.retriever = retriever
         self.max_file_bytes = int(max_file_bytes)
+        self.health_reporter = health_reporter
+
+    def _raw_rebuild(self):
+        return self.retriever.rebuild()
+
+    def _monitored_rebuild(self, validator=None):
+        try:
+            result = self._raw_rebuild()
+            if getattr(result, "errors", None):
+                raise ValueError("文档解析失败：" + "；".join(result.errors))
+            if validator:
+                validator(result)
+        except Exception as exc:
+            if self.health_reporter:
+                self.health_reporter.failure("knowledge", "rebuild", exc)
+            raise
+        if self.health_reporter:
+            self.health_reporter.success("knowledge", "rebuild")
+        return result
+
+    def rebuild(self):
+        return self._monitored_rebuild()
 
     def list_files(self):
         return sorted(
@@ -86,19 +109,23 @@ class KnowledgeService:
                     raise ValueError(f"文件内容为空：{target.name}")
                 if size > self.max_file_bytes:
                     raise ValueError(f"单个文件不能超过 20MB：{target.name}")
-            stats = self.retriever.rebuild()
-            if stats.errors:
-                raise ValueError("文档解析失败：" + "；".join(stats.errors))
-            indexed_sources = {entry["source"] for entry in self.retriever.entries}
-            missing_sources = [target.name for _, target in prepared
-                               if target.name not in indexed_sources]
-            if missing_sources:
-                raise ValueError("以下文件没有可索引的有效内容：" + "、".join(missing_sources))
+            def validate_sources(_result):
+                indexed_sources = {entry["source"] for entry in self.retriever.entries}
+                missing_sources = [
+                    target.name for _, target in prepared
+                    if target.name not in indexed_sources
+                ]
+                if missing_sources:
+                    raise ValueError(
+                        "以下文件没有可索引的有效内容：" + "、".join(missing_sources)
+                    )
+
+            self._monitored_rebuild(validate_sources)
             return len(saved)
         except Exception:
             for path in saved:
                 path.unlink(missing_ok=True)
-            self.retriever.rebuild()
+            self._raw_rebuild()
             raise
 
     def is_editable_article(self, path: Path) -> bool:
@@ -269,11 +296,13 @@ class KnowledgeService:
             os.replace(temporary, target)
             if original and original != target:
                 original.unlink()
-            result = self.retriever.rebuild()
-            if result.errors:
-                raise ValueError("文档解析失败：" + "；".join(result.errors))
-            if target.name not in {entry["source"] for entry in self.retriever.entries}:
-                raise ValueError("生成的文档没有可索引的有效内容")
+            def validate_source(_result):
+                if target.name not in {
+                    entry["source"] for entry in self.retriever.entries
+                }:
+                    raise ValueError("生成的文档没有可索引的有效内容")
+
+            self._monitored_rebuild(validate_source)
             return {"filename": target.name, "article": article, "markdown": markdown,
                     "index": self.retriever.get_stats()}
         except Exception:
@@ -282,7 +311,7 @@ class KnowledgeService:
             target.unlink(missing_ok=True)
             if original and old_content is not None:
                 original.write_bytes(old_content)
-            self.retriever.rebuild()
+            self._raw_rebuild()
             raise
 
     def delete(self, names: list[str]) -> int:
@@ -295,5 +324,5 @@ class KnowledgeService:
             if path.is_file() and path.suffix.lower() in KnowledgeBase.SUPPORTED_SUFFIXES:
                 path.unlink()
                 deleted += 1
-        self.retriever.rebuild()
+        self._monitored_rebuild()
         return deleted
