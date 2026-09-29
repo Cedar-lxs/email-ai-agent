@@ -30,6 +30,17 @@
             type="danger"
           />
         </el-menu-item>
+
+        <el-menu-item index="/monitoring">
+          <el-icon><Monitor /></el-icon>
+          <span>运行监控</span>
+          <el-badge
+            v-if="monitoring.open"
+            :value="monitoring.open"
+            class="menu-badge"
+            type="danger"
+          />
+        </el-menu-item>
         
         <el-menu-item index="/knowledge">
           <el-icon><Document /></el-icon>
@@ -76,7 +87,7 @@
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
-import { Message, Document, Setting, User, SwitchButton, Warning } from '@element-plus/icons-vue'
+import { Message, Document, Setting, User, SwitchButton, Warning, Monitor } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/store/auth'
 import { mailApi } from '@/api/mail'
 
@@ -92,10 +103,12 @@ const counts = ref({
 
 const mode = ref('semi_auto')
 const operations = ref({ total_attention: 0 })
+const monitoring = ref({ open: 0, critical: 0, warning: 0 })
 
 const activeMenu = computed(() => {
   if (route.path.startsWith('/mails')) return '/mails'
   if (route.path.startsWith('/operations')) return '/operations'
+  if (route.path.startsWith('/monitoring')) return '/monitoring'
   if (route.path.startsWith('/knowledge')) return '/knowledge'
   return route.path
 })
@@ -105,6 +118,7 @@ const loadStats = async () => {
     const data = await mailApi.getStats()
     counts.value = data.counts || {}
     operations.value = data.operations || { total_attention: 0 }
+    monitoring.value = data.monitoring || { open: 0, critical: 0, warning: 0 }
     mode.value = data.mode || 'semi_auto'
   } catch (error) {
     console.error('加载统计信息失败:', error)

@@ -30,6 +30,11 @@ const routes = [
         component: () => import('@/views/Operations.vue')
       },
       {
+        path: '/monitoring',
+        name: 'Monitoring',
+        component: () => import('@/views/Monitoring.vue')
+      },
+      {
         path: '/knowledge/new',
         name: 'KnowledgeCreate',
         component: () => import('@/views/KnowledgeEditor.vue')
