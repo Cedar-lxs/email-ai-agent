@@ -200,6 +200,31 @@ class MailJobStoreTests(unittest.TestCase):
         legacy.conn.close()
         self.assertEqual(after, before)
 
+    def test_monitoring_counts_include_boundary_ages(self):
+        for uid in range(1, 5):
+            self._discover(f"monitor-{uid}", uid)
+        ten_minutes_ago = self.store.timestamp(
+            self.clock.value - timedelta(minutes=10)
+        )
+        with self.store._connect() as conn:
+            conn.execute(
+                "UPDATE mail_jobs SET status='dead_letter' WHERE id IN (?,?,?)",
+                ("monitor-1", "monitor-2", "monitor-3"),
+            )
+            conn.execute(
+                """
+                UPDATE mail_jobs SET status='awaiting_confirmation', updated_at=?
+                WHERE id='monitor-4'
+                """,
+                (ten_minutes_ago,),
+            )
+
+        counts = self.store.get_monitoring_counts(now=self.clock.value)
+
+        self.assertEqual(counts["dead_letter_count"], 3)
+        self.assertEqual(counts["awaiting_confirmation_count"], 1)
+        self.assertEqual(counts["oldest_awaiting_minutes"], 10)
+
 
 if __name__ == "__main__":
     unittest.main()

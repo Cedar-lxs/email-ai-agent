@@ -328,6 +328,33 @@ class MailJobStore:
         result["oldest_attention_at"] = oldest
         return result
 
+    def get_monitoring_counts(self, now=None):
+        now_value = now or self.clock()
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT status, COUNT(*) AS count FROM mail_jobs
+                WHERE status IN ('dead_letter','awaiting_confirmation')
+                GROUP BY status
+            """).fetchall()
+            oldest = conn.execute("""
+                SELECT MIN(updated_at) FROM mail_jobs
+                WHERE status='awaiting_confirmation'
+            """).fetchone()[0]
+        counts = {row["status"]: int(row["count"]) for row in rows}
+        oldest_minutes = None
+        if oldest:
+            oldest_value = datetime.strptime(oldest, "%Y-%m-%d %H:%M:%S.%f")
+            oldest_minutes = max(
+                0, int((now_value - oldest_value).total_seconds() // 60)
+            )
+        return {
+            "dead_letter_count": counts.get(JobStatus.DEAD_LETTER.value, 0),
+            "awaiting_confirmation_count": counts.get(
+                JobStatus.AWAITING_CONFIRMATION.value, 0
+            ),
+            "oldest_awaiting_minutes": oldest_minutes,
+        }
+
     @staticmethod
     def _require_operator(actor: str, reason: str):
         if not str(actor).strip():
