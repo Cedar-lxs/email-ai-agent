@@ -15,12 +15,14 @@ class MediaStorageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             temp_root = Path(root)
             media = EmailMedia(
-                "m1", "..\\bad:name.jpg", "image/jpeg", "attachment",
-                size_bytes=4, data=b"data",
+                "m1",
+                "..\\bad:name.jpg",
+                "image/jpeg",
+                "attachment",
+                size_bytes=4,
+                data=b"data",
             )
-            storage = MediaStorage(
-                temp_root, {"max_media_per_email": 8, "max_image_bytes": 100}
-            )
+            storage = MediaStorage(temp_root, {"max_media_per_email": 8, "max_image_bytes": 100})
 
             stored, errors = storage.save("message/1@example.com", [media])
 
@@ -37,8 +39,12 @@ class MediaStorageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             media = [
                 EmailMedia("m1", "ok.jpg", "image/jpeg", "attachment", size_bytes=4, data=b"data"),
-                EmailMedia("m2", "big.jpg", "image/jpeg", "attachment", size_bytes=6, data=b"123456"),
-                EmailMedia("m3", "extra.jpg", "image/jpeg", "attachment", size_bytes=4, data=b"more"),
+                EmailMedia(
+                    "m2", "big.jpg", "image/jpeg", "attachment", size_bytes=6, data=b"123456"
+                ),
+                EmailMedia(
+                    "m3", "extra.jpg", "image/jpeg", "attachment", size_bytes=4, data=b"more"
+                ),
             ]
             storage = MediaStorage(
                 Path(root),
@@ -55,15 +61,23 @@ class MediaStorageTests(unittest.TestCase):
     def test_video_decode_failure_keeps_original_and_records_error(self):
         with tempfile.TemporaryDirectory() as root:
             media = EmailMedia(
-                "v1", "fault.mp4", "video/mp4", "attachment",
-                size_bytes=10, data=b"not-a-video",
+                "v1",
+                "fault.mp4",
+                "video/mp4",
+                "attachment",
+                size_bytes=10,
+                data=b"not-a-video",
             )
             storage = MediaStorage(
                 Path(root),
                 {"max_media_per_email": 8, "max_video_bytes": 100, "video_frame_count": 3},
             )
 
-            with patch.object(storage, "_extract_video_frames", return_value=([], ["视频关键帧提取失败：无法解码视频"])):
+            with patch.object(
+                storage,
+                "_extract_video_frames",
+                return_value=([], ["视频关键帧提取失败：无法解码视频"]),
+            ):
                 stored, errors = storage.save("msg@example.com", [media])
 
             self.assertEqual(len(stored), 1)
@@ -74,8 +88,13 @@ class MediaStorageTests(unittest.TestCase):
     def test_manifest_returns_json_safe_records(self):
         with tempfile.TemporaryDirectory() as root:
             media = EmailMedia(
-                "m1", "fault.jpg", "image/jpeg", "inline_cid",
-                content_id="photo1", size_bytes=4, data=b"data",
+                "m1",
+                "fault.jpg",
+                "image/jpeg",
+                "inline_cid",
+                content_id="photo1",
+                size_bytes=4,
+                data=b"data",
             )
             storage = MediaStorage(Path(root), {"max_image_bytes": 100})
             stored, _errors = storage.save("msg@example.com", [media])

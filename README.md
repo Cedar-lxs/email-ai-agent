@@ -4,7 +4,7 @@
 
 项目提供命令行和本机 Vue Web 审核工作台，使用 SQLite 保存邮件、任务、审核和投递记录，支持邮件审核、草稿编辑、批准发送、拒绝、知识文件管理以及 Windows 定时任务。
 
-需要快速上手时也可参阅 [QUICKSTART.md](QUICKSTART.md)。
+[快速启动](docs/QUICKSTART.md) · [项目结构](#项目结构) · [前端开发](frontend/README.md) · [售后知识库模板](docs/templates/售后问题问答知识库模板.md)
 
 ## 功能特性
 
@@ -30,16 +30,18 @@
 
 ## 安全边界
 
-- 默认使用 `semi_auto` 半自动模式，不会直接发送 AI 草稿。
-- 业务问题、高风险操作、信息不足和无法确定的问题转人工处理。
-- 系统不会自动承诺退款、赔偿、费用或未经确认的处理时效。
+- 默认使用 `semi_auto` 半自动模式，AI 生成的草稿需人工批准。工作台保存的模式优先于配置文件。常驻收件进程在每轮轮询和生成回复后重新读取模式，读取失败或值无效时按半自动处理。
+- 自动投递在提交 SMTP 前再次核对工作台设置。切回半自动会拦截尚未登记为 `sending` 的自动回复，正文保留为待审核草稿。此时仍可人工批准发送。已进入发送阶段的邮件无法通过切换模式撤回。
+- 主题或正文同时包含技术问题和退款、订单、固件升级等诉求时，命中规则后整封邮件转人工。无法解析意图时也转人工。
+- 低风险技术问题可继续检索和起草。只有模型明确返回布尔值 `needs_human=false` 才有资格自动发送。译文、附件提取文本、图片识别内容或生成的回复命中风险规则时，草稿需人工审核。中英文规则无法覆盖所有语言和表述。
+- 不得自动承诺退款、赔偿、费用或未经确认的处理时效。
 - 涉及升级、重置、清除数据、断电拆机或安全风险时应由人工复核。
 - 多模态识别发现烧毁、进水、裸线、拆机、电源异常等风险信号时转人工处理。
 - 附件处理或提取失败不会丢失邮件，但会阻止全自动发送并生成待审核草稿。
 - 附件提取正文只用于本地知识检索和回复生成，不会直接发送给博查 Web Search。
 - 博查只用于本地知识证据不足的低风险通用技术问题；搜索结果仍需通过风险、置信度和自动发送规则。
 - 图片识别出的管理/非管理类型与产品索引冲突时阻止自动发送。
-- Web 服务仅监听 `127.0.0.1:8765`，默认不向局域网或公网开放。
+- Web 服务监听所有本机 IPv4 接口（`0.0.0.0:8765`）；仅在可信局域网放行防火墙，不配置公网端口映射，调试模式保持关闭。
 - Web 首次使用时创建本机管理员，浏览器会话和修改类请求分别受持久化会话、CSRF 校验保护。
 - 邮箱密码、AI API Key、多模态 API Key、博查 API Key、钉钉 Webhook 和加签密钥应存放在 `.env` 或系统环境变量中，不要写入源码或提交到版本库。
 
@@ -49,7 +51,7 @@
 - Windows 10/11（Windows 自动任务功能仅支持 Windows）
 - 支持 IMAP 和 SMTP 的邮箱账号
 - OpenAI、Claude 或 DeepSeek API
-- Node.js 18 或更高版本（仅在需要重新构建 Vue 前端时使用）
+- Node.js 18 或 20 及以上版本（用于前端开发和构建）
 
 ## 快速开始
 
@@ -214,6 +216,29 @@ $env:WEB_PORT="8877"
 python web_app.py
 ```
 
+### 局域网设备访问
+
+Web 启动入口已监听 `0.0.0.0`，其他设备应访问运行主机的实际 IPv4 地址，例如 `http://192.168.1.100:8765`。`0.0.0.0` 是监听设置，不能作为客户端访问地址；`EMAIL_AGENT_BASE_URL` 不控制监听地址。
+
+1. 先在本机打开 `http://127.0.0.1:8765` 完成管理员初始化，再向局域网开放。当前系统只有一个管理员，不包含多用户权限隔离。
+2. 在运行主机用 `ipconfig` 查看正在使用的网卡 IPv4 地址，建议在路由器中保留该地址。
+3. 仅当办公网络可信时，将 Windows 网络类型设为“专用/私人”或使用公司“域网络”。在管理员 PowerShell 中添加限定来源的规则：
+
+```powershell
+New-NetFirewallRule `
+  -DisplayName "Email AI Agent LAN 8765" `
+  -Direction Inbound -Action Allow `
+  -Protocol TCP -LocalPort 8765 `
+  -Profile Private,Domain -RemoteAddress LocalSubnet
+```
+
+该规则不会放行“公用网络”。不要关闭整台电脑的防火墙；如果使用自定义端口，规则和访问地址都要使用实际端口。多网卡主机可进一步用 `-InterfaceAlias` 或指定远端网段缩小范围。已存在同名规则时先检查其端口、来源和网络类型，不要重复创建。
+
+4. 重启 Web 工作台后，其他设备打开 `http://主机IPv4:8765`，使用已有管理员账号登录；不要在其他设备输入 `127.0.0.1`。
+5. 若无法访问，在另一台 Windows 电脑运行 `Test-NetConnection 主机IPv4 -Port 8765`，检查网络互通、防火墙和 Wi-Fi 设备隔离。只做端口连通检查不需要邮箱凭据。
+
+短期内网联调可使用现有启动器；长期部署应使用适合 Windows 的 WSGI 服务（例如 Waitress），并配置 HTTPS。HTTP 不加密密码、会话和邮件内容。不要把当前开发服务器直接映射到公网。需要恢复仅本机访问时，把 `web_app.py` 中的 `host` 改回 `127.0.0.1`，重启服务并停用对应防火墙规则。
+
 ### 6. 处理一次邮件
 
 ```powershell
@@ -285,12 +310,14 @@ python main.py install-task
 
 每次轮询的执行顺序如下：
 
-1. 读取邮箱 `UIDVALIDITY` 和上次扫描 UID，增量发现尚未入账的邮件；
-2. 将原始邮件原子保存到 `data/inbox_spool/`，并在 SQLite 中创建待处理任务；
-3. 恢复租约过期的任务，再按 `processing.max_concurrent` 从本地暂存区并发处理；
-4. 明确的临时错误按配置退避重试，超过最大尝试次数后进入死信；
-5. 草稿、转人工、已发送或死信任务才同步 IMAP 已读状态；邮箱暂时不可用时，本地已入账任务仍可继续处理；
+1. 读取工作台保存的模式并恢复租约过期的任务。
+2. 根据邮箱 `UIDVALIDITY` 和上次扫描 UID 增量发现新邮件，原文原子保存到 `data/inbox_spool/` 后在 SQLite 中登记任务。
+3. 按 `processing.max_concurrent` 从本地暂存区并发处理任务。邮箱暂时不可用时，本地已入账任务仍可继续处理。
+4. 明确的临时错误按配置退避重试，超过最大尝试次数后进入死信。
+5. 草稿、转人工、已发送或死信任务才同步 IMAP 已读状态。
 6. SMTP 进入发送阶段后若结果不明，任务进入“待确认发送”，系统不会自动再次发送。
+
+准备投递（`send_prepared`）时独立计时，时限取自 `processing.lease_seconds`，默认 600 秒。准备超时且尚未提交 SMTP 的邮件，会在提交前检查或超时后的下一轮轮询中恢复为待审核草稿。若已记录登录失败但程序在安排重试前退出，系统从失败时间再等待一个完整时限后恢复。恢复时保留已保存的人工编辑内容，不自动补发。若原邮件已删除或已办结，关联任务转入死信，供人工核对。
 
 查看状态：
 
@@ -415,7 +442,9 @@ email-ai-agent/
 ├─ main.py                         # CLI 兼容启动器
 ├─ web_app.py                      # Web 兼容启动器
 ├─ start.bat                       # Windows 推荐 Web 启动入口
-├─ scripts/start_web.ps1           # 环境检查、前端构建和服务替换
+├─ scripts/
+│  ├─ start_web.ps1                # 环境检查、前端构建和服务替换
+│  └─ frontend.bat                 # 两个前端批处理入口共用的安装与构建流程
 ├─ config.yaml                     # 非敏感业务配置
 ├─ requirements.txt
 ├─ src/email_agent/
@@ -424,11 +453,14 @@ email-ai-agent/
 │  ├─ config.py                    # 配置与环境变量加载
 │  ├─ paths.py                     # 项目路径解析
 │  ├─ domain/
+│  │  ├─ mail_jobs.py              # 收件任务和投递记录的状态转换
+│  │  ├─ mail_routing.py           # 业务诉求、高风险操作与回复审核规则
 │  │  ├─ models.py                 # 领域数据模型
 │  │  └─ repositories.py           # 检索协议和上下文格式化
 │  ├─ application/
 │  │  ├─ delivery_service.py       # 持久化 SMTP 投递与人工确认
 │  │  ├─ email_service.py          # 邮件处理编排
+│  │  ├─ mail_retrieval.py         # 本地证据筛选、产品冲突和外部查询构造
 │  │  ├─ mail_ingestion.py         # UID 增量发现与原始邮件入账
 │  │  ├─ mail_worker.py            # 带租约的持久化任务执行器
 │  │  ├─ review_service.py         # 草稿审核服务
@@ -458,14 +490,33 @@ email-ai-agent/
 │  │     └─ factory.py             # 检索器工厂
 │  └─ web/
 │     ├─ app.py                    # Flask 应用工厂
-│     ├─ routes/                   # 邮件、知识、设置 Blueprint
+│     ├─ auth.py                   # 会话、密码和 CSRF 校验
+│     ├─ routes/                   # 分业务维护的 API 路由
 │     └─ dist/                     # Vue 构建产物
 ├─ frontend/                       # Vue 3 + Vite 前端源码
-├─ tests/                          # 隔离测试和 Web 兼容测试
+├─ tests/                          # Python 单元测试和集成测试
+├─ docs/                           # 启动说明、模板和设计记录
 ├─ knowledge/                      # 本地知识文件
 ├─ data/                           # SQLite 运行数据，不提交
 └─ drafts/                         # 待审核草稿，不提交
 ```
+
+### 如何定位业务代码
+
+收信入口是 `main.py`。`mail_ingestion.py` 先落盘原始邮件，再登记任务并推进邮箱游标。`mail_worker.py` 领取任务后调用 `email_service.py`。同步和异步处理共用 `mail_retrieval.py`，由它根据邮件、附件和产品资料筛选本地证据。自动回复规则仍由 `email_service.py` 判断。人工审批经过 `review_service.py`，最终投递由 `delivery_service.py` 记录和执行。
+
+Web 入口是 `web_app.py`。应用工厂 `web/app.py` 注册一个以 `/api` 为前缀的蓝图。新增接口时，先在对应业务文件中定义视图，再在 `frontend/src/api/` 补充客户端调用。若新增业务文件，还要在 `web/routes/api.py` 中导入，确保装载路由。
+
+| 业务 | 后端路由文件 | 主要页面 |
+| --- | --- | --- |
+| 初始化、登录与密码 | [auth.py](src/email_agent/web/routes/auth.py) | Login、Settings |
+| 邮件、附件与审批 | [mail.py](src/email_agent/web/routes/mail.py) | MailList、MailDetail |
+| 知识库与文章编辑 | [knowledge.py](src/email_agent/web/routes/knowledge.py) | Knowledge、KnowledgeEditor |
+| 运行模式与连接测试 | [settings.py](src/email_agent/web/routes/settings.py) | Settings |
+| 任务异常与投递确认 | [operations.py](src/email_agent/web/routes/operations.py) | Operations |
+| 监控、告警与通知 | [monitoring.py](src/email_agent/web/routes/monitoring.py) | Monitoring |
+
+`data/`、`drafts/` 和 `logs/` 存放运行数据。`output/`、`outputs/` 和 `docs/contracts/` 存放本机交付资料。`switch-tester/` 是独立的交换机测试项目。修改邮件系统时，请将格式化和测试限制在下方列出的目录内。
 
 ## 数据与状态
 
@@ -612,7 +663,7 @@ python -m compileall -q src main.py web_app.py tests
 
 ### 邮件生成草稿但没有自动发送
 
-这是 `semi_auto` 模式的正常行为。请进入 Web 工作台审核，或者使用：
+在 `semi_auto` 模式下，生成草稿后必须人工批准。全自动模式下请查看邮件详情里的阻断原因和备注，检查是否触发了人工审核规则，或发生投递准备超时。核对收件人和正文后，可在 Web 工作台批准，也可以执行以下命令。
 
 ```powershell
 python main.py approve MESSAGE_ID
@@ -652,6 +703,24 @@ python main.py remove-web-task
 ```
 
 新版 `start.bat` 会自动停止占用目标端口的本项目旧服务；如果端口属于其他程序，则会拒绝强行停止并显示进程号。此时可关闭对应程序，或设置其他 `WEB_PORT` 后重新启动。
+
+## 代码格式
+
+Python 采用 4 空格缩进，前端采用 2 空格缩进，建议行宽均为 100。项目根目录的 `.editorconfig`、`ruff.toml` 与 `frontend/.prettierrc.json` 定义具体规则。注释优先说明业务限制、异常处理和设计原因。
+
+在项目根目录运行以下命令。开发工具 Ruff 单独安装，前端工具由 `frontend/package-lock.json` 锁定。
+
+```powershell
+python -m pip install ruff==0.14.10
+python -m ruff check main.py web_app.py src/email_agent tests
+python -m ruff format --check main.py web_app.py src/email_agent tests
+npm --prefix frontend ci
+npm --prefix frontend run format:check
+npm --prefix frontend test
+npm --prefix frontend run build
+```
+
+需要自动排版时，去掉 `ruff format` 命令中的 `--check`，前端执行 `npm --prefix frontend run format`。`src/email_agent/web/dist/` 由构建命令生成，Flask 直接读取该目录。
 
 ## 开发说明
 

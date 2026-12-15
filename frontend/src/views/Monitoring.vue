@@ -34,32 +34,52 @@
     <section class="health-strip" aria-label="组件运行状态">
       <div class="health-item">
         <span class="status-dot" :class="heartbeatClass(summary.heartbeats?.mail_poll)" />
-        <div><small>邮件轮询</small><strong>{{ heartbeatLabel(summary.heartbeats?.mail_poll) }}</strong></div>
+        <div>
+          <small>邮件轮询</small>
+          <strong>{{ heartbeatLabel(summary.heartbeats?.mail_poll) }}</strong>
+        </div>
         <time>{{ formatTime(summary.heartbeats?.mail_poll?.updated_at) }}</time>
       </div>
       <div class="health-item">
         <span class="status-dot" :class="heartbeatClass(summary.heartbeats?.monitor)" />
-        <div><small>监控任务</small><strong>{{ heartbeatLabel(summary.heartbeats?.monitor) }}</strong></div>
+        <div>
+          <small>监控任务</small>
+          <strong>{{ heartbeatLabel(summary.heartbeats?.monitor) }}</strong>
+        </div>
         <time>{{ formatTime(summary.heartbeats?.monitor?.updated_at) }}</time>
       </div>
       <div class="health-item">
         <span class="status-dot" :class="channelClass" />
-        <div><small>钉钉通道</small><strong>{{ channelLabel }}</strong></div>
+        <div>
+          <small>钉钉通道</small>
+          <strong>{{ channelLabel }}</strong>
+        </div>
         <time>{{ formatTime(summary.dingtalk?.channel?.updated_at) }}</time>
       </div>
       <div class="health-item alert-total">
         <span class="status-dot" :class="summary.alerts?.open ? 'danger' : 'success'" />
-        <div><small>当前告警</small><strong>{{ summary.alerts?.open || 0 }} 项</strong></div>
-        <time>严重 {{ summary.alerts?.critical || 0 }} / 警告 {{ summary.alerts?.warning || 0 }}</time>
+        <div>
+          <small>当前告警</small>
+          <strong>{{ summary.alerts?.open || 0 }} 项</strong>
+        </div>
+        <time>
+          严重 {{ summary.alerts?.critical || 0 }} / 警告 {{ summary.alerts?.warning || 0 }}
+        </time>
       </div>
     </section>
 
     <div class="view-switch" role="tablist" aria-label="告警视图">
       <button :class="{ active: view === 'current' }" type="button" @click="changeView('current')">
-        当前告警 <strong>{{ currentCount }}</strong>
+        当前告警
+        <strong>{{ currentCount }}</strong>
       </button>
-      <button :class="{ active: view === 'resolved' }" type="button" @click="changeView('resolved')">
-        恢复历史 <strong>{{ summary.alerts?.resolved || 0 }}</strong>
+      <button
+        :class="{ active: view === 'resolved' }"
+        type="button"
+        @click="changeView('resolved')"
+      >
+        恢复历史
+        <strong>{{ summary.alerts?.resolved || 0 }}</strong>
       </button>
     </div>
 
@@ -82,7 +102,10 @@
           </el-table-column>
           <el-table-column label="告警" min-width="230">
             <template #default="{ row }">
-              <div class="alert-title"><strong>{{ row.title }}</strong><span>{{ row.summary }}</span></div>
+              <div class="alert-title">
+                <strong>{{ row.title }}</strong>
+                <span>{{ row.summary }}</span>
+              </div>
             </template>
           </el-table-column>
           <el-table-column label="当前值 / 阈值" min-width="220">
@@ -92,24 +115,41 @@
             </template>
           </el-table-column>
           <el-table-column label="状态" width="104">
-            <template #default="{ row }"><el-tag :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></template>
+            <template #default="{ row }">
+              <el-tag :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag>
+            </template>
           </el-table-column>
           <el-table-column label="持续时间" width="106">
-            <template #default="{ row }">{{ duration(row.first_triggered_at, row.resolved_at) }}</template>
+            <template #default="{ row }">
+              {{ duration(row.first_triggered_at, row.resolved_at) }}
+            </template>
           </el-table-column>
           <el-table-column label="最近通知" width="152">
             <template #default="{ row }">{{ formatTime(row.last_notified_at) }}</template>
           </el-table-column>
           <el-table-column v-if="view === 'current'" label="操作" width="96">
             <template #default="{ row }">
-              <el-button v-if="row.status === 'open'" link type="primary" @click.stop="requestAcknowledge(row)">确认</el-button>
+              <el-button
+                v-if="row.status === 'open'"
+                link
+                type="primary"
+                @click.stop="requestAcknowledge(row)"
+              >
+                确认
+              </el-button>
               <span v-else class="muted">已确认</span>
             </template>
           </el-table-column>
         </el-table>
       </div>
       <footer class="pagination-row">
-        <el-pagination v-model:current-page="page" :page-size="pageSize" :total="total" layout="total, prev, pager, next" @current-change="loadAlerts" />
+        <el-pagination
+          v-model:current-page="page"
+          :page-size="pageSize"
+          :total="total"
+          layout="total, prev, pager, next"
+          @current-change="loadAlerts"
+        />
       </footer>
     </section>
 
@@ -119,24 +159,62 @@
           <section class="detail-section">
             <div class="detail-heading">
               <h2>{{ detail.alert.title }}</h2>
-              <el-tag :type="statusType(detail.alert.status)">{{ statusLabel(detail.alert.status) }}</el-tag>
+              <el-tag :type="statusType(detail.alert.status)">
+                {{ statusLabel(detail.alert.status) }}
+              </el-tag>
             </div>
             <p>{{ detail.alert.summary }}</p>
             <dl class="detail-grid">
-              <div><dt>规则</dt><dd>{{ detail.alert.rule_key }}</dd></div>
-              <div><dt>首次触发</dt><dd>{{ formatTime(detail.alert.first_triggered_at) }}</dd></div>
-              <div><dt>当前值</dt><dd>{{ compact(detail.alert.current_value) }}</dd></div>
-              <div><dt>触发阈值</dt><dd>{{ compact(detail.alert.threshold) }}</dd></div>
-              <div v-if="detail.alert.acknowledged_by"><dt>确认人</dt><dd>{{ detail.alert.acknowledged_by }}</dd></div>
-              <div v-if="detail.alert.acknowledgment_reason" class="wide"><dt>确认原因</dt><dd>{{ detail.alert.acknowledgment_reason }}</dd></div>
+              <div>
+                <dt>规则</dt>
+                <dd>{{ detail.alert.rule_key }}</dd>
+              </div>
+              <div>
+                <dt>首次触发</dt>
+                <dd>{{ formatTime(detail.alert.first_triggered_at) }}</dd>
+              </div>
+              <div>
+                <dt>当前值</dt>
+                <dd>{{ compact(detail.alert.current_value) }}</dd>
+              </div>
+              <div>
+                <dt>触发阈值</dt>
+                <dd>{{ compact(detail.alert.threshold) }}</dd>
+              </div>
+              <div v-if="detail.alert.acknowledged_by">
+                <dt>确认人</dt>
+                <dd>{{ detail.alert.acknowledged_by }}</dd>
+              </div>
+              <div v-if="detail.alert.acknowledgment_reason" class="wide">
+                <dt>确认原因</dt>
+                <dd>{{ detail.alert.acknowledgment_reason }}</dd>
+              </div>
             </dl>
-            <el-button v-if="detail.alert.status === 'open'" type="primary" @click="requestAcknowledge(detail.alert)">确认告警</el-button>
-            <el-button v-if="detail.alert.rule_key.startsWith('smtp.') || detail.alert.rule_key.startsWith('mail_jobs.')" @click="$router.push('/operations')">前往异常处理</el-button>
+            <el-button
+              v-if="detail.alert.status === 'open'"
+              type="primary"
+              @click="requestAcknowledge(detail.alert)"
+            >
+              确认告警
+            </el-button>
+            <el-button
+              v-if="
+                detail.alert.rule_key.startsWith('smtp.') ||
+                detail.alert.rule_key.startsWith('mail_jobs.')
+              "
+              @click="$router.push('/operations')"
+            >
+              前往异常处理
+            </el-button>
           </section>
           <section class="detail-section">
             <h2>通知记录</h2>
             <el-timeline v-if="detail.notifications.length">
-              <el-timeline-item v-for="item in detail.notifications" :key="item.id" :timestamp="formatTime(item.updated_at)">
+              <el-timeline-item
+                v-for="item in detail.notifications"
+                :key="item.id"
+                :timestamp="formatTime(item.updated_at)"
+              >
                 <strong>{{ kindLabel(item.kind) }}</strong>
                 <span class="timeline-status">{{ notificationLabel(item.status) }}</span>
                 <p v-if="item.error_summary">{{ item.error_summary }}</p>
@@ -148,12 +226,32 @@
       </div>
     </el-drawer>
 
-    <el-dialog v-model="ackVisible" title="确认告警" width="min(480px, calc(100% - 28px))" :close-on-click-modal="!acknowledging">
+    <el-dialog
+      v-model="ackVisible"
+      title="确认告警"
+      width="min(480px, calc(100% - 28px))"
+      :close-on-click-modal="!acknowledging"
+    >
       <label class="reason-label" for="ack-reason">确认原因</label>
-      <el-input id="ack-reason" v-model="ackReason" type="textarea" :rows="4" maxlength="500" show-word-limit placeholder="请填写核查进展或处置依据（至少 3 个字符）" />
+      <el-input
+        id="ack-reason"
+        v-model="ackReason"
+        type="textarea"
+        :rows="4"
+        maxlength="500"
+        show-word-limit
+        placeholder="请填写核查进展或处置依据（至少 3 个字符）"
+      />
       <template #footer>
         <el-button :disabled="acknowledging" @click="ackVisible = false">取消</el-button>
-        <el-button type="primary" :loading="acknowledging" :disabled="ackReason.trim().length < 3" @click="acknowledge">确认</el-button>
+        <el-button
+          type="primary"
+          :loading="acknowledging"
+          :disabled="ackReason.trim().length < 3"
+          @click="acknowledge"
+        >
+          确认
+        </el-button>
       </template>
     </el-dialog>
   </div>
@@ -183,7 +281,10 @@ const ackReason = ref('')
 const selectedAlert = ref(null)
 const acknowledging = ref(false)
 
-const currentCount = computed(() => (summary.value.alerts?.open || 0) + (summary.value.alerts?.acknowledged || 0))
+// 确认表示已有人员跟进。告警恢复前仍计入当前数量，与列表的筛选范围一致。
+const currentCount = computed(
+  () => (summary.value.alerts?.open || 0) + (summary.value.alerts?.acknowledged || 0)
+)
 const channelLabel = computed(() => {
   if (!summary.value.dingtalk?.configured) return '未配置'
   return summary.value.dingtalk?.channel?.status === 'failed' ? '发送异常' : '可用'
@@ -192,18 +293,33 @@ const channelClass = computed(() => {
   if (!summary.value.dingtalk?.configured) return 'warning'
   return summary.value.dingtalk?.channel?.status === 'failed' ? 'danger' : 'success'
 })
-const heartbeatLabel = item => ({ success: '正常', failure: '失败', running: '运行中' }[item?.last_status] || '暂无记录')
-const heartbeatClass = item => ({ success: 'success', failure: 'danger', running: 'running' }[item?.last_status] || 'neutral')
-const statusLabel = status => ({ open: '未确认', acknowledged: '已确认', resolved: '已恢复' }[status] || status)
-const statusType = status => ({ open: 'danger', acknowledged: 'warning', resolved: 'success' }[status] || 'info')
-const kindLabel = kind => ({ triggered: '首次通知', reminder: '重复提醒', recovered: '恢复通知', test: '测试通知' }[kind] || kind)
-const notificationLabel = status => ({ pending: '待发送', sending: '发送中', sent: '已发送', failed: '发送失败' }[status] || status)
-const compact = value => JSON.stringify(value || {})
-const parseTime = value => new Date(String(value || '').replace(' ', 'T'))
-const formatTime = value => {
+const heartbeatLabel = (item) =>
+  ({ success: '正常', failure: '失败', running: '运行中' })[item?.last_status] || '暂无记录'
+const heartbeatClass = (item) =>
+  ({ success: 'success', failure: 'danger', running: 'running' })[item?.last_status] || 'neutral'
+const statusLabel = (status) =>
+  ({ open: '未确认', acknowledged: '已确认', resolved: '已恢复' })[status] || status
+const statusType = (status) =>
+  ({ open: 'danger', acknowledged: 'warning', resolved: 'success' })[status] || 'info'
+const kindLabel = (kind) =>
+  ({ triggered: '首次通知', reminder: '重复提醒', recovered: '恢复通知', test: '测试通知' })[
+    kind
+  ] || kind
+const notificationLabel = (status) =>
+  ({ pending: '待发送', sending: '发送中', sent: '已发送', failed: '发送失败' })[status] || status
+const compact = (value) => JSON.stringify(value || {})
+const parseTime = (value) => new Date(String(value || '').replace(' ', 'T'))
+const formatTime = (value) => {
   if (!value) return '—'
   const parsed = parseTime(value)
-  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+  return Number.isNaN(parsed.getTime())
+    ? value
+    : parsed.toLocaleString('zh-CN', {
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit'
+      })
 }
 const duration = (start, end) => {
   const from = parseTime(start)
@@ -215,28 +331,50 @@ const duration = (start, end) => {
   return `${Math.floor(minutes / 1440)} 天`
 }
 
-const loadSummary = async () => { summary.value = await monitoringApi.summary() }
+const loadSummary = async () => {
+  summary.value = await monitoringApi.summary()
+}
 const loadAlerts = async () => {
-  const data = await monitoringApi.alerts({ status: view.value === 'current' ? 'open,acknowledged' : 'resolved', page: page.value, page_size: pageSize })
+  const data = await monitoringApi.alerts({
+    status: view.value === 'current' ? 'open,acknowledged' : 'resolved',
+    page: page.value,
+    page_size: pageSize
+  })
   alerts.value = data.alerts || []
   total.value = data.total || 0
 }
 const refreshAll = async () => {
   loading.value = true
   loadError.value = ''
-  try { await Promise.all([loadSummary(), loadAlerts()]) }
-  catch (error) { loadError.value = error.response?.data?.error || '运行监控数据加载失败' }
-  finally { loading.value = false }
+  try {
+    await Promise.all([loadSummary(), loadAlerts()])
+  } catch (error) {
+    loadError.value = error.response?.data?.error || '运行监控数据加载失败'
+  } finally {
+    loading.value = false
+  }
 }
-const changeView = value => { view.value = value; page.value = 1; loadAlerts() }
-const openDetail = async row => {
+const changeView = (value) => {
+  view.value = value
+  page.value = 1
+  loadAlerts()
+}
+const openDetail = async (row) => {
   drawerVisible.value = true
   detailLoading.value = true
+  // 先清空上一条告警的详情，防止新请求等待或失败时展示旧记录。
   detail.value = null
-  try { detail.value = await monitoringApi.detail(row.id) }
-  finally { detailLoading.value = false }
+  try {
+    detail.value = await monitoringApi.detail(row.id)
+  } finally {
+    detailLoading.value = false
+  }
 }
-const requestAcknowledge = row => { selectedAlert.value = row; ackReason.value = ''; ackVisible.value = true }
+const requestAcknowledge = (row) => {
+  selectedAlert.value = row
+  ackReason.value = ''
+  ackVisible.value = true
+}
 const acknowledge = async () => {
   if (ackReason.value.trim().length < 3) return
   acknowledging.value = true
@@ -246,53 +384,301 @@ const acknowledge = async () => {
     ackVisible.value = false
     drawerVisible.value = false
     await refreshAll()
+    // 通知工作台布局重新获取侧栏计数，无需等待下一次定时刷新。
     window.dispatchEvent(new CustomEvent('operations-updated'))
-  } finally { acknowledging.value = false }
+  } finally {
+    acknowledging.value = false
+  }
 }
 const runNow = async () => {
   running.value = true
-  try { await monitoringApi.run(); ElMessage.success('运行检查已完成'); await refreshAll() }
-  finally { running.value = false }
+  try {
+    await monitoringApi.run()
+    ElMessage.success('运行检查已完成')
+    await refreshAll()
+  } finally {
+    running.value = false
+  }
 }
 const sendTest = async () => {
   testing.value = true
-  try { await monitoringApi.testNotification(); ElMessage.success('测试通知已发送'); await loadSummary() }
-  finally { testing.value = false }
+  try {
+    await monitoringApi.testNotification()
+    ElMessage.success('测试通知已发送')
+    await loadSummary()
+  } finally {
+    testing.value = false
+  }
 }
 
 onMounted(refreshAll)
 </script>
 
 <style scoped>
-.monitoring-page { max-width: 1600px; }
-.page-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 20px; }
-.eyebrow { display: block; margin-bottom: 6px; color: #176b55; font-size: 11px; font-weight: 800; letter-spacing: .14em; }
-.page-header h1 { margin: 0; color: #182230; font-size: 28px; line-height: 1.25; }
-.header-actions { display: flex; gap: 8px; }
-.channel-alert { margin-bottom: 14px; }
-.health-strip { display: grid; grid-template-columns: repeat(4, minmax(190px, 1fr)); margin-bottom: 18px; border: 1px solid #dfe5ed; border-radius: 8px; background: #fff; }
-.health-item { display: grid; grid-template-columns: 10px 1fr; gap: 5px 10px; align-items: center; min-width: 0; padding: 16px; border-right: 1px solid #e7ebf1; }
-.health-item:last-child { border-right: 0; }
-.health-item div { min-width: 0; }
-.health-item small, .health-item strong { display: block; }
-.health-item small { color: #78869a; font-size: 12px; }
-.health-item strong { margin-top: 3px; color: #223248; }
-.health-item time { grid-column: 2; color: #8a97a8; font-size: 11px; overflow-wrap: anywhere; }
-.status-dot { width: 9px; height: 9px; border-radius: 50%; background: #a6b0bd; }
-.status-dot.success { background: #238569; }.status-dot.warning { background: #c8891c; }.status-dot.danger { background: #c74757; }.status-dot.running { background: #2774c9; }
-.view-switch { display: inline-flex; gap: 2px; padding: 3px; margin-bottom: 14px; border: 1px solid #dfe5ed; border-radius: 8px; background: #eef2f7; }
-.view-switch button { min-width: 132px; height: 38px; border: 0; border-radius: 6px; background: transparent; color: #59687c; cursor: pointer; }
-.view-switch button.active { background: #fff; color: #176b55; box-shadow: 0 1px 4px rgba(25, 38, 58, .12); }
-.view-switch strong { margin-left: 8px; }
-.alerts-panel { overflow: hidden; border: 1px solid #dfe5ed; border-radius: 8px; background: #fff; }
-.table-scroll { width: 100%; overflow-x: auto; }.alerts-table { min-width: 1050px; cursor: pointer; }
-.alert-title strong, .alert-title span { display: block; }.alert-title span { margin-top: 4px; color: #718096; font-size: 12px; }
-code { display: block; color: #334155; white-space: normal; overflow-wrap: anywhere; }.threshold { display: block; margin-top: 4px; color: #7b899c; overflow-wrap: anywhere; }
-.muted { color: #8a98aa; }.pagination-row { display: flex; justify-content: flex-end; padding: 14px 16px; border-top: 1px solid #e7ebf1; }
-.detail-content { min-height: 220px; }.detail-section { padding-bottom: 22px; margin-bottom: 22px; border-bottom: 1px solid #e7ebf1; }.detail-section:last-child { border-bottom: 0; }
-.detail-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }.detail-heading h2, .detail-section h2 { margin: 0 0 14px; color: #26364a; font-size: 17px; }
-.detail-section p { color: #59687c; }.detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 20px; margin: 18px 0; }.detail-grid .wide { grid-column: 1 / -1; }.detail-grid dt { margin-bottom: 4px; color: #7b899c; font-size: 12px; }.detail-grid dd { margin: 0; color: #253348; overflow-wrap: anywhere; }
-.timeline-status { margin-left: 8px; color: #66758a; }.reason-label { display: block; margin-bottom: 8px; color: #344257; font-weight: 650; }
-@media (max-width: 900px) { .health-strip { grid-template-columns: 1fr 1fr; }.health-item:nth-child(2) { border-right: 0; }.health-item:nth-child(-n+2) { border-bottom: 1px solid #e7ebf1; } }
-@media (max-width: 760px) { .page-header { align-items: flex-start; flex-direction: column; }.page-header h1 { font-size: 24px; }.header-actions { width: 100%; overflow-x: auto; }.health-strip { grid-template-columns: 1fr; }.health-item { border-right: 0; border-bottom: 1px solid #e7ebf1; }.health-item:last-child { border-bottom: 0; }.view-switch { width: 100%; }.view-switch button { flex: 1; min-width: 0; }.pagination-row { justify-content: center; overflow-x: auto; }.detail-grid { grid-template-columns: 1fr; }.detail-grid .wide { grid-column: auto; } }
+.monitoring-page {
+  max-width: 1600px;
+}
+.page-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  margin-bottom: 20px;
+}
+.eyebrow {
+  display: block;
+  margin-bottom: 6px;
+  color: #176b55;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+}
+.page-header h1 {
+  margin: 0;
+  color: #182230;
+  font-size: 28px;
+  line-height: 1.25;
+}
+.header-actions {
+  display: flex;
+  gap: 8px;
+}
+.channel-alert {
+  margin-bottom: 14px;
+}
+.health-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(190px, 1fr));
+  margin-bottom: 18px;
+  border: 1px solid #dfe5ed;
+  border-radius: 8px;
+  background: #fff;
+}
+.health-item {
+  display: grid;
+  grid-template-columns: 10px 1fr;
+  gap: 5px 10px;
+  align-items: center;
+  min-width: 0;
+  padding: 16px;
+  border-right: 1px solid #e7ebf1;
+}
+.health-item:last-child {
+  border-right: 0;
+}
+.health-item div {
+  min-width: 0;
+}
+.health-item small,
+.health-item strong {
+  display: block;
+}
+.health-item small {
+  color: #78869a;
+  font-size: 12px;
+}
+.health-item strong {
+  margin-top: 3px;
+  color: #223248;
+}
+.health-item time {
+  grid-column: 2;
+  color: #8a97a8;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.status-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #a6b0bd;
+}
+.status-dot.success {
+  background: #238569;
+}
+.status-dot.warning {
+  background: #c8891c;
+}
+.status-dot.danger {
+  background: #c74757;
+}
+.status-dot.running {
+  background: #2774c9;
+}
+.view-switch {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  margin-bottom: 14px;
+  border: 1px solid #dfe5ed;
+  border-radius: 8px;
+  background: #eef2f7;
+}
+.view-switch button {
+  min-width: 132px;
+  height: 38px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #59687c;
+  cursor: pointer;
+}
+.view-switch button.active {
+  background: #fff;
+  color: #176b55;
+  box-shadow: 0 1px 4px rgba(25, 38, 58, 0.12);
+}
+.view-switch strong {
+  margin-left: 8px;
+}
+.alerts-panel {
+  overflow: hidden;
+  border: 1px solid #dfe5ed;
+  border-radius: 8px;
+  background: #fff;
+}
+.table-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+.alerts-table {
+  min-width: 1050px;
+  cursor: pointer;
+}
+.alert-title strong,
+.alert-title span {
+  display: block;
+}
+.alert-title span {
+  margin-top: 4px;
+  color: #718096;
+  font-size: 12px;
+}
+code {
+  display: block;
+  color: #334155;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.threshold {
+  display: block;
+  margin-top: 4px;
+  color: #7b899c;
+  overflow-wrap: anywhere;
+}
+.muted {
+  color: #8a98aa;
+}
+.pagination-row {
+  display: flex;
+  justify-content: flex-end;
+  padding: 14px 16px;
+  border-top: 1px solid #e7ebf1;
+}
+.detail-content {
+  min-height: 220px;
+}
+.detail-section {
+  padding-bottom: 22px;
+  margin-bottom: 22px;
+  border-bottom: 1px solid #e7ebf1;
+}
+.detail-section:last-child {
+  border-bottom: 0;
+}
+.detail-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.detail-heading h2,
+.detail-section h2 {
+  margin: 0 0 14px;
+  color: #26364a;
+  font-size: 17px;
+}
+.detail-section p {
+  color: #59687c;
+}
+.detail-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px 20px;
+  margin: 18px 0;
+}
+.detail-grid .wide {
+  grid-column: 1 / -1;
+}
+.detail-grid dt {
+  margin-bottom: 4px;
+  color: #7b899c;
+  font-size: 12px;
+}
+.detail-grid dd {
+  margin: 0;
+  color: #253348;
+  overflow-wrap: anywhere;
+}
+.timeline-status {
+  margin-left: 8px;
+  color: #66758a;
+}
+.reason-label {
+  display: block;
+  margin-bottom: 8px;
+  color: #344257;
+  font-weight: 650;
+}
+@media (max-width: 900px) {
+  .health-strip {
+    grid-template-columns: 1fr 1fr;
+  }
+  .health-item:nth-child(2) {
+    border-right: 0;
+  }
+  .health-item:nth-child(-n + 2) {
+    border-bottom: 1px solid #e7ebf1;
+  }
+}
+@media (max-width: 760px) {
+  .page-header {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .page-header h1 {
+    font-size: 24px;
+  }
+  .header-actions {
+    width: 100%;
+    overflow-x: auto;
+  }
+  .health-strip {
+    grid-template-columns: 1fr;
+  }
+  .health-item {
+    border-right: 0;
+    border-bottom: 1px solid #e7ebf1;
+  }
+  .health-item:last-child {
+    border-bottom: 0;
+  }
+  .view-switch {
+    width: 100%;
+  }
+  .view-switch button {
+    flex: 1;
+    min-width: 0;
+  }
+  .pagination-row {
+    justify-content: center;
+    overflow-x: auto;
+  }
+  .detail-grid {
+    grid-template-columns: 1fr;
+  }
+  .detail-grid .wide {
+    grid-column: auto;
+  }
+}
 </style>

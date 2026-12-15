@@ -52,9 +52,7 @@ class RawMailSpoolTests(unittest.TestCase):
         old_orphan = self._write_with_age("old.eml", days=2)
         old_referenced = self._write_with_age("kept.eml", days=2)
         fresh_orphan = self._write_with_age("fresh.eml", minutes=1)
-        deleted = self.spool.cleanup_orphans(
-            {str(old_referenced)}, grace_seconds=3600
-        )
+        deleted = self.spool.cleanup_orphans({str(old_referenced)}, grace_seconds=3600)
         self.assertEqual(deleted, [str(old_orphan)])
         self.assertTrue(old_referenced.exists())
         self.assertTrue(fresh_orphan.exists())

@@ -5,7 +5,6 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from email_agent.domain.monitoring import RuleEvaluation
@@ -51,38 +50,44 @@ class MonitoringStoreSchemaTests(MonitoringStoreTestCase):
 
         tables = {
             row[0]
-            for row in self.db.conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
+            for row in self.db.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
-        self.assertTrue({
-            "health_events", "monitor_heartbeats", "monitor_alerts",
-            "alert_notifications",
-        }.issubset(tables))
+        self.assertTrue(
+            {
+                "health_events",
+                "monitor_heartbeats",
+                "monitor_alerts",
+                "alert_notifications",
+            }.issubset(tables)
+        )
         self.assertEqual(self.db.get_email("m1")["subject"], "subject")
 
     def test_record_event_persists_only_allowed_bounded_metadata(self):
         event_id = self.store.record_event(
-            "llm", "intent", "failure", provider="deepseek",
-            error_code="timeout", http_status=504,
+            "llm",
+            "intent",
+            "failure",
+            provider="deepseek",
+            error_code="timeout",
+            http_status=504,
             metadata={"attempts": 3, "duration_ms": 1200, "ignored": "value"},
         )
 
-        row = self.db.conn.execute(
-            "SELECT * FROM health_events WHERE id=?", (event_id,)
-        ).fetchone()
+        row = self.db.conn.execute("SELECT * FROM health_events WHERE id=?", (event_id,)).fetchone()
         self.assertEqual(row["provider"], "deepseek")
         self.assertEqual(row["http_status"], 504)
-        self.assertEqual(json.loads(row["metadata_json"]), {
-            "attempts": 3, "duration_ms": 1200,
-        })
+        self.assertEqual(
+            json.loads(row["metadata_json"]),
+            {
+                "attempts": 3,
+                "duration_ms": 1200,
+            },
+        )
 
     def test_record_event_rejects_sensitive_metadata_keys(self):
         for key in ("body", "prompt", "secret", "webhook", "attachment"):
             with self.subTest(key=key), self.assertRaises(ValueError):
-                self.store.record_event(
-                    "llm", "reply", "failure", metadata={key: "private"}
-                )
+                self.store.record_event("llm", "reply", "failure", metadata={key: "private"})
 
 
 class MonitoringStoreLifecycleTests(MonitoringStoreTestCase):
@@ -132,13 +137,19 @@ class MonitoringStoreLifecycleTests(MonitoringStoreTestCase):
         )
         self.assertEqual(acknowledged["status"], "acknowledged")
         self.clock.value += timedelta(minutes=61)
-        self.assertEqual(self.store.apply_evaluation(
-            self.evaluation(), recovery_checks=2, reminder_cooldown_minutes=60
-        ), [])
+        self.assertEqual(
+            self.store.apply_evaluation(
+                self.evaluation(), recovery_checks=2, reminder_cooldown_minutes=60
+            ),
+            [],
+        )
 
-        self.assertEqual(self.store.apply_evaluation(
-            self.evaluation(False), recovery_checks=2, reminder_cooldown_minutes=60
-        ), [])
+        self.assertEqual(
+            self.store.apply_evaluation(
+                self.evaluation(False), recovery_checks=2, reminder_cooldown_minutes=60
+            ),
+            [],
+        )
         recovered = self.store.apply_evaluation(
             self.evaluation(False), recovery_checks=2, reminder_cooldown_minutes=60
         )
@@ -160,9 +171,7 @@ class MonitoringStoreLifecycleTests(MonitoringStoreTestCase):
     def test_alert_counts_keep_acknowledged_alerts_active(self):
         self.store.apply_evaluation(self.evaluation(), 2, 60)
         critical = self.store.list_alerts(["open"], 1, 20)["alerts"][0]
-        self.store.acknowledge_alert(
-            critical["id"], "admin", "正在检查邮箱连接"
-        )
+        self.store.acknowledge_alert(critical["id"], "admin", "正在检查邮箱连接")
         warning = RuleEvaluation(
             rule_key="knowledge.rebuild_failed",
             active=True,
@@ -176,14 +185,17 @@ class MonitoringStoreLifecycleTests(MonitoringStoreTestCase):
 
         counts = self.store.alert_counts()
 
-        self.assertEqual(counts, {
-            "open": 1,
-            "acknowledged": 1,
-            "resolved": 0,
-            "active": 2,
-            "critical": 1,
-            "warning": 1,
-        })
+        self.assertEqual(
+            counts,
+            {
+                "open": 1,
+                "acknowledged": 1,
+                "resolved": 0,
+                "active": 2,
+                "critical": 1,
+                "warning": 1,
+            },
+        )
 
     def test_notification_claim_is_exclusive_and_expired_claim_is_recoverable(self):
         self.store.apply_evaluation(self.evaluation(), 2, 60)

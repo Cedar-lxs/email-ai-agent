@@ -1,0 +1,11 @@
+target-version = "py310"
+line-length = 100
+src = ["src"]
+include = ["main.py", "web_app.py", "src/email_agent/**/*.py", "tests/**/*.py"]
+extend-exclude = [".tools", ".worktrees", ".pnpm-store", "switch-tester", "output", "outputs"]
+
+[lint]
+extend-select = ["I"]
+
+[format]
+line-ending = "lf"

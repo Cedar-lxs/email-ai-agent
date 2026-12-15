@@ -4,7 +4,6 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -18,7 +17,6 @@ from email_agent.infrastructure.database import EmailDB
 from email_agent.infrastructure.mail_fetcher import MailFetcher
 from email_agent.infrastructure.mail_job_store import MailJobStore
 from email_agent.infrastructure.raw_mail_spool import RawMailSpool
-
 
 RAW_EMAIL = (
     b"From: Customer <customer@example.com>\r\n"
@@ -75,14 +73,26 @@ class ReliableMailFlowTests(unittest.IsolatedAsyncioTestCase):
         self.agent.mail_jobs = self.store
         self.agent.raw_spool = self.spool
         self.agent.ingestion = MailIngestionService(
-            self.store, self.spool, self.agent.mail_account, "INBOX", batch_size=20,
-            lookback_days=30, clock=self.clock,
+            self.store,
+            self.spool,
+            self.agent.mail_account,
+            "INBOX",
+            batch_size=20,
+            lookback_days=30,
+            clock=self.clock,
         )
         self.agent.worker = MailJobWorker(
-            self.store, self.spool, parse_raw_email=parser,
-            batch_size=20, max_concurrent=2, max_attempts=3,
-            retry_delays=[60, 300, 1800], lease_seconds=60,
-            worker_id="flow-worker", lookback_days=30, clock=self.clock,
+            self.store,
+            self.spool,
+            parse_raw_email=parser,
+            batch_size=20,
+            max_concurrent=2,
+            max_attempts=3,
+            retry_delays=[60, 300, 1800],
+            lease_seconds=60,
+            worker_id="flow-worker",
+            lookback_days=30,
+            clock=self.clock,
         )
         self.agent.spool_retention_days = 30
         self.agent.logger = Mock()
@@ -94,9 +104,13 @@ class ReliableMailFlowTests(unittest.IsolatedAsyncioTestCase):
     def _discover(self, job_id, uid, uid_validity="7", raw=RAW_EMAIL):
         stored = self.spool.store(job_id, raw)
         self.store.record_discovery(
-            job_id=job_id, account="support@example.com", folder="INBOX",
-            uid_validity=uid_validity, imap_uid=uid,
-            message_id=f"m-{job_id}@example.com", raw_path=stored.path,
+            job_id=job_id,
+            account="support@example.com",
+            folder="INBOX",
+            uid_validity=uid_validity,
+            imap_uid=uid,
+            message_id=f"m-{job_id}@example.com",
+            raw_path=stored.path,
             raw_sha256=stored.sha256,
         )
         return stored
@@ -104,9 +118,7 @@ class ReliableMailFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_run_once_ingests_processes_and_marks_terminal_uid_seen(self):
         fetcher = FakeUIDFetcher(messages={42: RAW_EMAIL})
         self.agent._fetcher = Mock(return_value=fetcher)
-        self.agent.process_job_email_async = AsyncMock(
-            return_value=JobStatus.DRAFT_READY
-        )
+        self.agent.process_job_email_async = AsyncMock(return_value=JobStatus.DRAFT_READY)
         results = await self.agent.run_once_async()
         self.assertEqual(results[0].status, JobStatus.DRAFT_READY)
         self.assertEqual(fetcher.seen_uids, [42])
@@ -119,9 +131,7 @@ class ReliableMailFlowTests(unittest.IsolatedAsyncioTestCase):
         self._discover("job-1", 1)
         fetcher = FakeUIDFetcher(connect_error=OSError("offline"))
         self.agent._fetcher = Mock(return_value=fetcher)
-        self.agent.process_job_email_async = AsyncMock(
-            return_value=JobStatus.DRAFT_READY
-        )
+        self.agent.process_job_email_async = AsyncMock(return_value=JobStatus.DRAFT_READY)
         results = await self.agent.run_once_async()
         self.assertEqual(results[0].status, JobStatus.DRAFT_READY)
         self.agent.process_job_email_async.assert_awaited_once()
@@ -135,18 +145,20 @@ class ReliableMailFlowTests(unittest.IsolatedAsyncioTestCase):
         self.agent.process_job_email_async = AsyncMock()
         await self.agent.run_once_async()
         self.assertEqual(fetcher.seen_uids, [])
-        self.assertEqual(
-            self.store.get_job("old-job")["seen_result"], "uidvalidity_expired"
-        )
+        self.assertEqual(self.store.get_job("old-job")["seen_result"], "uidvalidity_expired")
 
     async def test_processed_duplicate_maps_result_without_invoking_ai_flow(self):
         self.db.mark_processed(
             "same@example.com", "Question", "customer@example.com", status="replied"
         )
         email = ParsedEmail(
-            message_id="same@example.com", subject="Question",
-            sender="customer@example.com", sender_name="Customer",
-            body_text="question", body_html="", received_at="2026-09-22",
+            message_id="same@example.com",
+            subject="Question",
+            sender="customer@example.com",
+            sender_name="Customer",
+            body_text="question",
+            body_html="",
+            received_at="2026-09-22",
         )
         self.agent._process_email_async = AsyncMock()
         result = await self.agent.process_job_email_async(email, "job-new")

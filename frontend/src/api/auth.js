@@ -1,6 +1,7 @@
 import request from '@/utils/request'
 
 export const authApi = {
+  // 登录页可在未登录时查询此接口，借此判断是否需要首次创建管理员。
   status() {
     return request.get('/auth/status')
   },
@@ -17,12 +18,12 @@ export const authApi = {
   login(username, password) {
     return request.post('/auth/login', { username, password })
   },
-  
-  // 验证 token
+
+  // 校验当前浏览器会话
   verify() {
     return request.get('/auth/verify')
   },
-  
+
   // 登出
   logout() {
     return request.post('/auth/logout')

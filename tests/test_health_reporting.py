@@ -6,7 +6,6 @@ from pathlib import Path
 
 import httpx
 
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from email_agent.application.health_reporting import HealthReporter, classify_error
@@ -29,8 +28,12 @@ class ErrorClassifierTests(unittest.TestCase):
             (http_error(402), "quota_exhausted", 402, True),
             (http_error(403), "access_denied", 403, True),
             (http_error(429, "rate limit exceeded"), "rate_limited", 429, False),
-            (http_error(429, "insufficient balance / quota exhausted"),
-             "quota_exhausted", 429, True),
+            (
+                http_error(429, "insufficient balance / quota exhausted"),
+                "quota_exhausted",
+                429,
+                True,
+            ),
             (http_error(503), "provider_unavailable", 503, False),
             (ValueError("invalid JSON object"), "invalid_response", None, False),
             (RuntimeError("unknown"), "unexpected_error", None, False),
@@ -46,7 +49,7 @@ class ErrorClassifierTests(unittest.TestCase):
         secret = "sk-secret-value"
         webhook = "https://oapi.dingtalk.com/robot/send?access_token=private"
         email = "customer@example.com"
-        body = (f"quota {secret} {webhook} {email} customer complaint " * 3000)
+        body = f"quota {secret} {webhook} {email} customer complaint " * 3000
 
         result = classify_error(http_error(429, body))
 
@@ -77,9 +80,7 @@ class HealthReporterTests(unittest.TestCase):
         return self.store.recent_events(component="llm", operation="intent")
 
     def test_track_records_one_logical_success(self):
-        result = self.reporter.track(
-            "llm", "intent", lambda: "ok", provider="deepseek"
-        )
+        result = self.reporter.track("llm", "intent", lambda: "ok", provider="deepseek")
 
         self.assertEqual(result, "ok")
         self.assertEqual(len(self.events()), 1)
@@ -90,7 +91,9 @@ class HealthReporterTests(unittest.TestCase):
 
         with self.assertRaises(httpx.TimeoutException) as raised:
             self.reporter.track(
-                "llm", "intent", lambda: (_ for _ in ()).throw(original),
+                "llm",
+                "intent",
+                lambda: (_ for _ in ()).throw(original),
                 provider="deepseek",
             )
 
@@ -104,9 +107,9 @@ class HealthReporterTests(unittest.TestCase):
         async def success():
             return "ok"
 
-        result = asyncio.run(self.reporter.track_async(
-            "llm", "intent", success, provider="deepseek"
-        ))
+        result = asyncio.run(
+            self.reporter.track_async("llm", "intent", success, provider="deepseek")
+        )
 
         self.assertEqual(result, "ok")
         self.assertEqual(len(self.events()), 1)

@@ -22,15 +22,22 @@ class ProductIndexTests(unittest.TestCase):
         structured_dir = self.knowledge_dir / "结构化数据"
         structured_dir.mkdir()
         (structured_dir / "products.vector.json").write_text(
-            json.dumps({"documents": [{
-                "question": "产品参数：GPS208",
-                "answer": (
-                    "产品型号: GPS208\n分类: 云网管系列\nports: 8\n"
-                    "poe_ports: 8\nmanagement: 云管理"
-                ),
-                "section": "产品 > switch > 云网管系列 > GPS208",
-                "metadata": {"kind": "product", "model": "GPS208"},
-            }]}, ensure_ascii=False),
+            json.dumps(
+                {
+                    "documents": [
+                        {
+                            "question": "产品参数：GPS208",
+                            "answer": (
+                                "产品型号: GPS208\n分类: 云网管系列\nports: 8\n"
+                                "poe_ports: 8\nmanagement: 云管理"
+                            ),
+                            "section": "产品 > switch > 云网管系列 > GPS208",
+                            "metadata": {"kind": "product", "model": "GPS208"},
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            ),
             encoding="utf-8",
         )
         markdown_dir = self.knowledge_dir / "03-云网管交换机"
@@ -60,13 +67,18 @@ class ProductIndexTests(unittest.TestCase):
         self.assertIn("V3.0", record.versions)
 
     def test_context_includes_structured_product_facts(self):
-        context = format_product_context([
-            ProductRecord(
-                model="GPS208", management_type="managed",
-                ports=["8 PoE RJ45", "2 Gigabit uplink"], poe="802.3af/at",
-                versions=["V3.0"], source="products.vector.json",
-            )
-        ])
+        context = format_product_context(
+            [
+                ProductRecord(
+                    model="GPS208",
+                    management_type="managed",
+                    ports=["8 PoE RJ45", "2 Gigabit uplink"],
+                    poe="802.3af/at",
+                    versions=["V3.0"],
+                    source="products.vector.json",
+                )
+            ]
+        )
 
         self.assertIn("GPS208", context)
         self.assertIn("managed", context)
@@ -75,9 +87,7 @@ class ProductIndexTests(unittest.TestCase):
     def test_managed_type_disagreement_with_visual_observation_is_a_conflict(self):
         conflicts = detect_product_conflicts(
             [ProductRecord(model="GPS208", management_type="managed")],
-            MultimodalObservation(
-                model_numbers=["GPS208"], switch_management_type="unmanaged"
-            ),
+            MultimodalObservation(model_numbers=["GPS208"], switch_management_type="unmanaged"),
         )
 
         self.assertEqual(conflicts, ["product_conflict"])
@@ -85,9 +95,7 @@ class ProductIndexTests(unittest.TestCase):
     def test_chinese_unmanaged_value_remains_unmanaged_for_conflict_detection(self):
         conflicts = detect_product_conflicts(
             [ProductRecord(model="GS105", management_type="unmanaged")],
-            MultimodalObservation(
-                model_numbers=["GS105"], switch_management_type="非管理型"
-            ),
+            MultimodalObservation(model_numbers=["GS105"], switch_management_type="非管理型"),
         )
 
         self.assertEqual(conflicts, [])

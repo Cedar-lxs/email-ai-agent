@@ -6,13 +6,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from email_agent.infrastructure.database import EmailDB
 from email_agent.paths import get_project_paths
 from email_agent.web.app import create_app
-
 
 STRONG_PASSWORD = "MigratedAdmin!2026"
 
@@ -21,9 +19,7 @@ class RuntimeDataMigrationTests(unittest.TestCase):
     def test_runtime_root_reuses_legacy_mail_while_adding_authentication(self):
         with tempfile.TemporaryDirectory() as directory:
             runtime_root = Path(directory).resolve()
-            with mock.patch.dict(
-                os.environ, {"EMAIL_AGENT_RUNTIME_ROOT": str(runtime_root)}
-            ):
+            with mock.patch.dict(os.environ, {"EMAIL_AGENT_RUNTIME_ROOT": str(runtime_root)}):
                 paths = get_project_paths()
 
                 self.assertEqual(paths.data, runtime_root / "data")

@@ -49,14 +49,22 @@ class DeliveryServiceTests(unittest.TestCase):
         job_id = f"job-{label}"
         message_id = f"{label}@example.com"
         self.store.record_discovery(
-            job_id=job_id, account="support@example.com", folder="INBOX",
-            uid_validity="7", imap_uid=len(label) + ord(label[0]),
-            message_id=message_id, raw_path=f"{job_id}.eml", raw_sha256="hash",
+            job_id=job_id,
+            account="support@example.com",
+            folder="INBOX",
+            uid_validity="7",
+            imap_uid=len(label) + ord(label[0]),
+            message_id=message_id,
+            raw_path=f"{job_id}.eml",
+            raw_sha256="hash",
         )
         self.store.claim_next("worker", lease_seconds=60)
         self.db.mark_processed(
-            message_id, f"Question {label}", "customer@example.com",
-            status="pending", original_body="question",
+            message_id,
+            f"Question {label}",
+            "customer@example.com",
+            status="pending",
+            original_body="question",
         )
         return job_id, message_id
 
@@ -77,14 +85,19 @@ class DeliveryServiceTests(unittest.TestCase):
         def deliver(message, timeout, before_send):
             before_send()
             return SmtpDeliveryResult(outcome, detail)
+
         return deliver
 
     def test_prepare_persists_fixed_message_id_before_smtp(self):
         job_id, message_id = self._job("prepare")
         delivery_id = self.service.prepare_reply(
-            job_id=job_id, business_message_id=message_id,
-            recipient="customer@example.com", subject="Question", body="Answer",
-            in_reply_to=message_id, created_by="auto",
+            job_id=job_id,
+            business_message_id=message_id,
+            recipient="customer@example.com",
+            subject="Question",
+            body="Answer",
+            in_reply_to=message_id,
+            created_by="auto",
         )
         row = self.store.get_delivery(delivery_id)
         self.assertEqual(row["status"], "prepared")
@@ -108,9 +121,7 @@ class DeliveryServiceTests(unittest.TestCase):
         result = self.service.send_prepared(uncertain_id)
         self.assertEqual(result.outcome, SmtpOutcome.UNCERTAIN)
         self.assertEqual(self.store.get_delivery(uncertain_id)["status"], "uncertain")
-        self.assertEqual(
-            self.store.get_job("job-uncertain")["status"], "awaiting_confirmation"
-        )
+        self.assertEqual(self.store.get_job("job-uncertain")["status"], "awaiting_confirmation")
 
     def test_stale_sending_is_never_called_again_automatically(self):
         delivery_id = self._prepared("crash")
@@ -141,9 +152,14 @@ class DeliveryServiceTests(unittest.TestCase):
 
         second_job_id = "job-duplicate-copy"
         self.store.record_discovery(
-            job_id=second_job_id, account="support@example.com", folder="INBOX",
-            uid_validity="8", imap_uid=999,
-            message_id="duplicate@example.com", raw_path="copy.eml", raw_sha256="hash",
+            job_id=second_job_id,
+            account="support@example.com",
+            folder="INBOX",
+            uid_validity="8",
+            imap_uid=999,
+            message_id="duplicate@example.com",
+            raw_path="copy.eml",
+            raw_sha256="hash",
         )
         self.store.claim_next("worker-2", lease_seconds=60)
         with self.assertRaisesRegex(ValueError, "已经发送"):
@@ -164,9 +180,7 @@ class DeliveryServiceTests(unittest.TestCase):
         )
         self.service.send_prepared(delivery_id)
         self.sender.reset_mock()
-        self.service.confirm_sent(
-            delivery_id, actor="admin", reason="已在已发送目录中核对"
-        )
+        self.service.confirm_sent(delivery_id, actor="admin", reason="已在已发送目录中核对")
         self.sender.deliver_message.assert_not_called()
         self.assertEqual(self.store.get_delivery(delivery_id)["status"], "accepted")
         self.assertEqual(self.store.get_job("job-confirm")["status"], "sent")
@@ -216,14 +230,15 @@ class DeliveryServiceTests(unittest.TestCase):
 
 class MailSenderTransportTests(unittest.TestCase):
     def setUp(self):
-        self.sender = MailSender(
-            "smtp.example.com", 465, "support@example.com", "secret"
-        )
+        self.sender = MailSender("smtp.example.com", 465, "support@example.com", "secret")
 
     def test_build_reply_message_sets_persisted_id_and_normalizes_terms(self):
         message = self.sender.build_reply_message(
-            "customer@example.com", "Question", "Use the WeChat Mini Program.",
-            "inbound@example.com", "<fixed@example.com>",
+            "customer@example.com",
+            "Question",
+            "Use the WeChat Mini Program.",
+            "inbound@example.com",
+            "<fixed@example.com>",
         )
         self.assertEqual(message["Message-ID"], "<fixed@example.com>")
         body = message.get_payload(decode=True).decode(message.get_content_charset())

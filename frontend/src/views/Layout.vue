@@ -8,12 +8,8 @@
           <small>Technical Support</small>
         </div>
       </div>
-      
-      <el-menu
-        :default-active="activeMenu"
-        router
-        class="sidebar-menu"
-      >
+
+      <el-menu :default-active="activeMenu" router class="sidebar-menu">
         <el-menu-item index="/mails">
           <el-icon><Message /></el-icon>
           <span>邮件列表</span>
@@ -41,18 +37,18 @@
             type="danger"
           />
         </el-menu-item>
-        
+
         <el-menu-item index="/knowledge">
           <el-icon><Document /></el-icon>
           <span>知识库</span>
         </el-menu-item>
-        
+
         <el-menu-item index="/settings">
           <el-icon><Setting /></el-icon>
           <span>设置</span>
         </el-menu-item>
       </el-menu>
-      
+
       <div class="sidebar-footer">
         <div class="mode-info">
           <h6>运行模式</h6>
@@ -62,7 +58,7 @@
             </el-tag>
           </div>
         </div>
-        
+
         <div class="user-info">
           <el-icon><User /></el-icon>
           <span>{{ authStore.username }}</span>
@@ -72,7 +68,7 @@
         </div>
       </div>
     </el-aside>
-    
+
     <el-main class="main-content">
       <router-view v-slot="{ Component }">
         <transition name="fade" mode="out-in">
@@ -87,7 +83,15 @@
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
-import { Message, Document, Setting, User, SwitchButton, Warning, Monitor } from '@element-plus/icons-vue'
+import {
+  Message,
+  Document,
+  Setting,
+  User,
+  SwitchButton,
+  Warning,
+  Monitor
+} from '@element-plus/icons-vue'
 import { useAuthStore } from '@/store/auth'
 import { mailApi } from '@/api/mail'
 
@@ -105,6 +109,7 @@ const mode = ref('semi_auto')
 const operations = ref({ total_attention: 0 })
 const monitoring = ref({ open: 0, active: 0, critical: 0, warning: 0 })
 
+// 详情页和编辑页没有独立菜单项，按所属模块高亮侧栏入口。
 const activeMenu = computed(() => {
   if (route.path.startsWith('/mails')) return '/mails'
   if (route.path.startsWith('/operations')) return '/operations'
@@ -132,7 +137,7 @@ const handleLogout = async () => {
       cancelButtonText: '取消',
       type: 'warning'
     })
-    
+
     await authStore.logout()
     router.push('/login')
   } catch (error) {
@@ -140,10 +145,15 @@ const handleLogout = async () => {
   }
 }
 
-const handleModeChange = event => { mode.value = event.detail || 'semi_auto' }
-const handleOperationsUpdate = () => { loadStats() }
+const handleModeChange = (event) => {
+  mode.value = event.detail || 'semi_auto'
+}
+const handleOperationsUpdate = () => {
+  loadStats()
+}
 let statsTimer
 
+// 设置和异常处理页面通过事件即时同步状态，定时刷新补充其他窗口及后台任务的变化。
 onMounted(() => {
   loadStats()
   // 每30秒刷新一次统计
@@ -277,13 +287,38 @@ onBeforeUnmount(() => {
   opacity: 0;
 }
 @media (max-width: 760px) {
-  .layout-container { display: block; }
-  .sidebar { width: 100% !important; height: auto; position: static; overflow: visible; }
-  .brand { padding: 16px 18px; }
-  .sidebar-menu { display: flex; margin: 0; padding: 10px 12px; overflow-x: auto; }
-  .sidebar-menu .el-menu-item { flex: 1; min-width: 100px; justify-content: center; margin: 0 4px; }
-  .sidebar-footer { display: none; }
-  .main-content { padding: 20px 14px; }
-  .menu-badge { right: 4px; }
+  .layout-container {
+    display: block;
+  }
+  .sidebar {
+    width: 100% !important;
+    height: auto;
+    position: static;
+    overflow: visible;
+  }
+  .brand {
+    padding: 16px 18px;
+  }
+  .sidebar-menu {
+    display: flex;
+    margin: 0;
+    padding: 10px 12px;
+    overflow-x: auto;
+  }
+  .sidebar-menu .el-menu-item {
+    flex: 1;
+    min-width: 100px;
+    justify-content: center;
+    margin: 0 4px;
+  }
+  .sidebar-footer {
+    display: none;
+  }
+  .main-content {
+    padding: 20px 14px;
+  }
+  .menu-badge {
+    right: 4px;
+  }
 }
 </style>

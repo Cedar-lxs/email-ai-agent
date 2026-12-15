@@ -7,7 +7,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from email_agent.application.alert_engine import AlertEngine
 
-
 FORMAT = "%Y-%m-%d %H:%M:%S.%f"
 
 
@@ -17,18 +16,21 @@ class FakeMonitoringStore:
         self.heartbeats = {}
         self.applied = []
 
-    def add_event(self, at, component, operation, outcome, provider="",
-                  error_code="", http_status=None):
-        self.events.append({
-            "id": len(self.events) + 1,
-            "occurred_at": at.strftime(FORMAT),
-            "component": component,
-            "operation": operation,
-            "outcome": outcome,
-            "provider": provider,
-            "error_code": error_code,
-            "http_status": http_status,
-        })
+    def add_event(
+        self, at, component, operation, outcome, provider="", error_code="", http_status=None
+    ):
+        self.events.append(
+            {
+                "id": len(self.events) + 1,
+                "occurred_at": at.strftime(FORMAT),
+                "component": component,
+                "operation": operation,
+                "outcome": outcome,
+                "provider": provider,
+                "error_code": error_code,
+                "http_status": http_status,
+            }
+        )
 
     def recent_events(self, component=None, operation=None, since=None, provider=None):
         result = []
@@ -71,27 +73,28 @@ class AlertEngineTests(unittest.TestCase):
         self.now = datetime(2026, 9, 29, 12, 0, 0)
         self.monitoring = FakeMonitoringStore()
         self.mail = FakeMailJobStore()
-        self.engine = AlertEngine(
-            self.monitoring, self.mail, {}, clock=lambda: self.now
-        )
+        self.engine = AlertEngine(self.monitoring, self.mail, {}, clock=lambda: self.now)
 
     def _evaluations(self, now=None):
-        return {
-            item.rule_key: item
-            for item in self.engine.evaluate_all(now=now or self.now)
-        }
+        return {item.rule_key: item for item in self.engine.evaluate_all(now=now or self.now)}
 
     def test_imap_requires_three_consecutive_failures_and_success_resets(self):
         for minutes in (3, 2):
             self.monitoring.add_event(
                 self.now - timedelta(minutes=minutes),
-                "imap", "ingest", "failure", error_code="connection_error",
+                "imap",
+                "ingest",
+                "failure",
+                error_code="connection_error",
             )
         self.assertFalse(self._evaluations()["imap.consecutive_failures"].active)
 
         self.monitoring.add_event(
             self.now - timedelta(minutes=1),
-            "imap", "ingest", "failure", error_code="timeout",
+            "imap",
+            "ingest",
+            "failure",
+            error_code="timeout",
         )
         result = self._evaluations()["imap.consecutive_failures"]
         self.assertTrue(result.active)
@@ -125,12 +128,13 @@ class AlertEngineTests(unittest.TestCase):
 
     def test_llm_window_enforces_minimum_sample_rate_and_open_boundary(self):
         cutoff = self.now - timedelta(minutes=30)
-        self.monitoring.add_event(
-            cutoff, "llm", "reply", "failure", error_code="rate_limited"
-        )
+        self.monitoring.add_event(cutoff, "llm", "reply", "failure", error_code="rate_limited")
         for index, outcome in enumerate(("failure", "failure", "success", "success")):
             self.monitoring.add_event(
-                cutoff + timedelta(seconds=index + 1), "llm", "reply", outcome,
+                cutoff + timedelta(seconds=index + 1),
+                "llm",
+                "reply",
+                outcome,
                 error_code="timeout" if outcome == "failure" else "",
             )
         first = self._evaluations()["llm.failure_rate"]
@@ -146,51 +150,73 @@ class AlertEngineTests(unittest.TestCase):
 
     def test_provider_access_or_quota_is_immediate_but_plain_429_is_not(self):
         self.monitoring.add_event(
-            self.now - timedelta(minutes=2), "llm", "reply", "failure",
-            provider="deepseek", error_code="rate_limited", http_status=429,
+            self.now - timedelta(minutes=2),
+            "llm",
+            "reply",
+            "failure",
+            provider="deepseek",
+            error_code="rate_limited",
+            http_status=429,
         )
         key = "api.access_or_quota.deepseek"
         self.assertFalse(self._evaluations()[key].active)
 
         self.monitoring.add_event(
-            self.now - timedelta(minutes=1), "llm", "reply", "failure",
-            provider="deepseek", error_code="quota_exhausted", http_status=429,
+            self.now - timedelta(minutes=1),
+            "llm",
+            "reply",
+            "failure",
+            provider="deepseek",
+            error_code="quota_exhausted",
+            http_status=429,
         )
         self.assertTrue(self._evaluations()[key].active)
 
         self.monitoring.add_event(
-            self.now - timedelta(seconds=30), "llm", "reply", "failure",
-            provider="deepseek", error_code="rate_limited", http_status=429,
+            self.now - timedelta(seconds=30),
+            "llm",
+            "reply",
+            "failure",
+            provider="deepseek",
+            error_code="rate_limited",
+            http_status=429,
         )
         self.assertTrue(self._evaluations()[key].active)
 
-        self.monitoring.add_event(
-            self.now, "llm", "reply", "success", provider="deepseek"
-        )
+        self.monitoring.add_event(self.now, "llm", "reply", "success", provider="deepseek")
         self.assertFalse(self._evaluations()[key].active)
 
     def test_provider_alert_includes_multimodal_api_events(self):
         self.monitoring.add_event(
-            self.now, "multimodal", "analysis", "failure",
-            provider="deepseek-vision", error_code="authentication_failed",
+            self.now,
+            "multimodal",
+            "analysis",
+            "failure",
+            provider="deepseek-vision",
+            error_code="authentication_failed",
             http_status=401,
         )
         result = self._evaluations()["api.access_or_quota.deepseek-vision"]
         self.assertTrue(result.active)
 
     def test_mail_queue_thresholds_are_inclusive(self):
-        self.mail.counts.update({
-            "awaiting_confirmation_count": 1,
-            "oldest_awaiting_minutes": 10,
-            "dead_letter_count": 3,
-        })
+        self.mail.counts.update(
+            {
+                "awaiting_confirmation_count": 1,
+                "oldest_awaiting_minutes": 10,
+                "dead_letter_count": 3,
+            }
+        )
         results = self._evaluations()
         self.assertTrue(results["smtp.awaiting_confirmation"].active)
         self.assertTrue(results["mail_jobs.dead_letter_count"].active)
 
     def test_latest_knowledge_rebuild_event_controls_rule(self):
         self.monitoring.add_event(
-            self.now - timedelta(minutes=1), "knowledge", "rebuild", "failure",
+            self.now - timedelta(minutes=1),
+            "knowledge",
+            "rebuild",
+            "failure",
             error_code="unexpected_error",
         )
         self.assertTrue(self._evaluations()["knowledge.rebuild_failed"].active)

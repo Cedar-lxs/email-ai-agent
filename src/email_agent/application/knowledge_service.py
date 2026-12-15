@@ -1,4 +1,5 @@
 """知识文件管理应用服务。"""
+
 import base64
 import json
 import os
@@ -13,22 +14,44 @@ class KnowledgeService:
     DEFAULT_MAX_FILE_BYTES = 20 * 1024 * 1024
     ARTICLE_MARKER = "<!-- email-ai-agent:structured-knowledge:v1 "
     ARTICLE_CATEGORIES = {
-        "技术参数咨询", "安装配置", "使用指导", "故障排查", "网络连接", "软件固件", "兼容性问题"
+        "技术参数咨询",
+        "安装配置",
+        "使用指导",
+        "故障排查",
+        "网络连接",
+        "软件固件",
+        "兼容性问题",
     }
     ARTICLE_REQUIRED = {
-        "question_id": "问题编号", "title": "问题标题", "category": "问题分类",
-        "product_type": "适用产品类型", "standard_question": "中文标准问题",
-        "keywords": "检索关键词", "risk": "操作风险", "english_reply": "标准英文回复参考",
+        "question_id": "问题编号",
+        "title": "问题标题",
+        "category": "问题分类",
+        "product_type": "适用产品类型",
+        "standard_question": "中文标准问题",
+        "keywords": "检索关键词",
+        "risk": "操作风险",
+        "english_reply": "标准英文回复参考",
     }
     ARTICLE_LIST_FIELDS = (
-        "applicable_models", "excluded_models", "english_expressions", "chinese_expressions",
-        "conditions", "causes", "general_steps", "required_information",
-        "escalation_conditions", "reply_restrictions",
+        "applicable_models",
+        "excluded_models",
+        "english_expressions",
+        "chinese_expressions",
+        "conditions",
+        "causes",
+        "general_steps",
+        "required_information",
+        "escalation_conditions",
+        "reply_restrictions",
     )
 
-    def __init__(self, knowledge_dir: Path, retriever,
-                 max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
-                 health_reporter=None):
+    def __init__(
+        self,
+        knowledge_dir: Path,
+        retriever,
+        max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+        health_reporter=None,
+    ):
         self.knowledge_dir = Path(knowledge_dir)
         self.retriever = retriever
         self.max_file_bytes = int(max_file_bytes)
@@ -57,8 +80,11 @@ class KnowledgeService:
 
     def list_files(self):
         return sorted(
-            [path for path in self.knowledge_dir.rglob("*")
-             if path.is_file() and path.suffix.lower() in KnowledgeBase.SUPPORTED_SUFFIXES],
+            [
+                path
+                for path in self.knowledge_dir.rglob("*")
+                if path.is_file() and path.suffix.lower() in KnowledgeBase.SUPPORTED_SUFFIXES
+            ],
             key=lambda path: path.relative_to(self.knowledge_dir).as_posix().casefold(),
         )
 
@@ -69,6 +95,7 @@ class KnowledgeService:
         relative = Path(str(relative_name or ""))
         if relative.is_absolute() or ".." in relative.parts or not relative.parts:
             raise ValueError("Invalid knowledge file path")
+        # 解析符号链接后再检查实际归属，防止通过目录内的链接访问知识库之外的文件。
         path = (self.knowledge_dir / relative).resolve()
         if self.knowledge_dir.resolve() not in path.parents:
             raise ValueError("Invalid knowledge file path")
@@ -80,11 +107,11 @@ class KnowledgeService:
         return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw).rstrip(". ")
 
     def upload(self, uploads) -> int:
-        uploads = [upload for upload in uploads
-                   if self.safe_name(getattr(upload, "filename", ""))]
+        uploads = [upload for upload in uploads if self.safe_name(getattr(upload, "filename", ""))]
         if not uploads:
             raise ValueError("请选择至少一个知识文件")
 
+        # 整批文件先完成名称与格式检查，忽略大小写比较，避免同名文件相互覆盖。
         prepared, batch_names = [], set()
         for upload in uploads:
             name = self.safe_name(upload.filename)
@@ -109,20 +136,20 @@ class KnowledgeService:
                     raise ValueError(f"文件内容为空：{target.name}")
                 if size > self.max_file_bytes:
                     raise ValueError(f"单个文件不能超过 20MB：{target.name}")
+
+            # 文件可读取也可能没有有效内容，需确认每个来源都至少生成一个索引条目。
             def validate_sources(_result):
                 indexed_sources = {entry["source"] for entry in self.retriever.entries}
                 missing_sources = [
-                    target.name for _, target in prepared
-                    if target.name not in indexed_sources
+                    target.name for _, target in prepared if target.name not in indexed_sources
                 ]
                 if missing_sources:
-                    raise ValueError(
-                        "以下文件没有可索引的有效内容：" + "、".join(missing_sources)
-                    )
+                    raise ValueError("以下文件没有可索引的有效内容：" + "、".join(missing_sources))
 
             self._monitored_rebuild(validate_sources)
             return len(saved)
         except Exception:
+            # 撤回本次已保存的文件并重建原索引，回滚结果不覆盖此前上报的重建失败。
             for path in saved:
                 path.unlink(missing_ok=True)
             self._raw_rebuild()
@@ -182,15 +209,16 @@ class KnowledgeService:
         source = data.get("source", {}) or {}
         if not isinstance(source, dict):
             raise ValueError("知识来源格式无效")
-        article["source"] = {key: self._clean_text(source.get(key), 500)
-                             for key in ("name", "version", "maintainer")}
+        article["source"] = {
+            key: self._clean_text(source.get(key), 500) for key in ("name", "version", "maintainer")
+        }
         return article
 
     def article_filename(self, article: dict) -> str:
         title = re.sub(r"\s+", "_", article["title"])
         title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", title).strip("._ ")
         title = title[:80].rstrip("._ ") or "知识条目"
-        return self.safe_name(f'{article["question_id"]}_{title}.md')
+        return self.safe_name(f"{article['question_id']}_{title}.md")
 
     @staticmethod
     def _section(lines: list[str], title: str, content: str):
@@ -199,24 +227,33 @@ class KnowledgeService:
 
     @staticmethod
     def _list(items: list[str], ordered=False) -> str:
-        return "\n".join(f'{index + 1}. {item}' if ordered else f'- {item}'
-                         for index, item in enumerate(items))
+        return "\n".join(
+            f"{index + 1}. {item}" if ordered else f"- {item}" for index, item in enumerate(items)
+        )
 
     def render_article(self, data) -> tuple[dict, str, str]:
         article = self.normalize_article(data)
+        # 首行编码保留完整表单字段，重新编辑时无需从 Markdown 正文反推列表和型号分组。
         metadata = base64.urlsafe_b64encode(
             json.dumps(article, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         ).decode("ascii")
-        lines = [f"{self.ARTICLE_MARKER}{metadata} -->", "",
-                 f'# {article["question_id"]} {article["title"]}', ""]
+        lines = [
+            f"{self.ARTICLE_MARKER}{metadata} -->",
+            "",
+            f"# {article['question_id']} {article['title']}",
+            "",
+        ]
         scalar_sections = (
-            ("问题编号", article["question_id"]), ("问题标题", article["title"]),
-            ("问题分类", article["category"]), ("适用产品类型", article["product_type"]),
+            ("问题编号", article["question_id"]),
+            ("问题标题", article["title"]),
+            ("问题分类", article["category"]),
+            ("适用产品类型", article["product_type"]),
         )
         for title, content in scalar_sections:
             self._section(lines, title, content)
         list_sections = (
-            ("适用型号", "applicable_models", False), ("不适用型号", "excluded_models", False),
+            ("适用型号", "applicable_models", False),
+            ("不适用型号", "excluded_models", False),
             ("客户常见英文表达", "english_expressions", False),
             ("客户常见中文表达", "chinese_expressions", False),
         )
@@ -230,18 +267,28 @@ class KnowledgeService:
         if article["model_solutions"]:
             lines.extend(["## 分型号解决方案", ""])
             for solution in article["model_solutions"]:
-                lines.extend([f'### {solution["model"]}', "", self._list(solution["steps"], True), ""])
+                lines.extend(
+                    [f"### {solution['model']}", "", self._list(solution["steps"], True), ""]
+                )
         self._section(lines, "操作风险", article["risk"])
-        for title, key in (("需要客户补充的信息", "required_information"),
-                           ("转人工条件", "escalation_conditions"),
-                           ("禁止回复或限制条件", "reply_restrictions")):
+        for title, key in (
+            ("需要客户补充的信息", "required_information"),
+            ("转人工条件", "escalation_conditions"),
+            ("禁止回复或限制条件", "reply_restrictions"),
+        ):
             self._section(lines, title, self._list(article[key]))
-        reply = re.sub(r"\n\s*Technical Support\s*$", "", article["english_reply"], flags=re.I).strip()
+        reply = re.sub(
+            r"\n\s*Technical Support\s*$", "", article["english_reply"], flags=re.I
+        ).strip()
         self._section(lines, "标准英文回复参考", f"{reply}\n\nTechnical Support")
         source_lines = []
-        for label, key in (("来源名称", "name"), ("版本或日期", "version"), ("维护人", "maintainer")):
+        for label, key in (
+            ("来源名称", "name"),
+            ("版本或日期", "version"),
+            ("维护人", "maintainer"),
+        ):
             if article["source"][key]:
-                source_lines.append(f'- {label}：{article["source"][key]}')
+                source_lines.append(f"- {label}：{article['source'][key]}")
         self._section(lines, "知识来源", "\n".join(source_lines))
         markdown = "\n".join(lines).strip() + "\n"
         if len(markdown.encode("utf-8")) > self.max_file_bytes:
@@ -255,7 +302,7 @@ class KnowledgeService:
         if not self.is_editable_article(path):
             raise ValueError("该文件不是由知识表单生成，不能在表单中编辑")
         marker = path.read_text(encoding="utf-8-sig").splitlines()[0]
-        encoded = marker[len(self.ARTICLE_MARKER):-4]
+        encoded = marker[len(self.ARTICLE_MARKER) : -4]
         try:
             data = json.loads(base64.urlsafe_b64decode(encoded.encode("ascii")).decode("utf-8"))
         except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
@@ -285,26 +332,37 @@ class KnowledgeService:
         elif target.exists():
             raise ValueError(f"文件已存在：{target.name}")
 
+        # 标题变化可能导致文件改名。保留原文件内容，索引校验失败时按原名恢复。
         old_content = original.read_bytes() if original else None
         temporary = None
         try:
             self.knowledge_dir.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="\n",
-                                             dir=self.knowledge_dir, suffix=".tmp", delete=False) as handle:
+            # 在目标目录写完临时文件再原子替换，避免检索器读到只写了一半的正文。
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                newline="\n",
+                dir=self.knowledge_dir,
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
                 handle.write(markdown)
                 temporary = Path(handle.name)
             os.replace(temporary, target)
             if original and original != target:
                 original.unlink()
+
             def validate_source(_result):
-                if target.name not in {
-                    entry["source"] for entry in self.retriever.entries
-                }:
+                if target.name not in {entry["source"] for entry in self.retriever.entries}:
                     raise ValueError("生成的文档没有可索引的有效内容")
 
             self._monitored_rebuild(validate_source)
-            return {"filename": target.name, "article": article, "markdown": markdown,
-                    "index": self.retriever.get_stats()}
+            return {
+                "filename": target.name,
+                "article": article,
+                "markdown": markdown,
+                "index": self.retriever.get_stats(),
+            }
         except Exception:
             if temporary:
                 temporary.unlink(missing_ok=True)

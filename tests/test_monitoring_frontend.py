@@ -1,7 +1,6 @@
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -17,12 +16,19 @@ class MonitoringFrontendTests(unittest.TestCase):
         self.assertIn("运行监控", layout)
         self.assertIn("monitoring.active", layout)
         for endpoint in (
-            "/monitoring/summary", "/monitoring/alerts", "/acknowledge",
-            "/monitoring/run", "/monitoring/test-notification",
+            "/monitoring/summary",
+            "/monitoring/alerts",
+            "/acknowledge",
+            "/monitoring/run",
+            "/monitoring/test-notification",
         ):
             self.assertIn(endpoint, api)
         for label in (
-            "当前告警", "恢复历史", "确认原因", "立即检查", "测试通知",
+            "当前告警",
+            "恢复历史",
+            "确认原因",
+            "立即检查",
+            "测试通知",
             "钉钉通知尚未配置",
         ):
             self.assertIn(label, page)

@@ -2,8 +2,8 @@ import json
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -46,9 +46,9 @@ class ReplyPolicyTests(unittest.TestCase):
         sender = MailSender("smtp.example.com", 465, "agent@example.com", "secret")
         with patch("email_agent.infrastructure.mail_sender.smtplib.SMTP_SSL") as smtp_class:
             smtp = smtp_class.return_value
-            self.assertTrue(sender.send_reply(
-                "user@example.com", "Add device", "Use the WeChat Mini Program."
-            ))
+            self.assertTrue(
+                sender.send_reply("user@example.com", "Add device", "Use the WeChat Mini Program.")
+            )
         message = smtp.send_message.call_args.args[0]
         body = message.get_payload(decode=True).decode(message.get_content_charset())
         self.assertIn("Amitres APP", body)
@@ -57,8 +57,7 @@ class ReplyPolicyTests(unittest.TestCase):
     def test_json_repair_handles_common_format_errors_without_retry(self):
         processor = AIProcessor({})
         payload = processor._load_json_with_retry(
-            "```json\n{'intent': '故障排查', 'needs_human': false,}\n```",
-            "意图识别", 300
+            "```json\n{'intent': '故障排查', 'needs_human': false,}\n```", "意图识别", 300
         )
         self.assertEqual(payload["intent"], "故障排查")
         self.assertFalse(payload["needs_human"])
@@ -103,11 +102,14 @@ class ReplyPolicyTests(unittest.TestCase):
 
     def test_translation_returns_chinese_retrieval_text_and_preserves_model(self):
         processor = AIProcessor({})
-        response = json.dumps({
-            "subject_zh": "GPS208 设备离线",
-            "body_zh": "添加 GPS208 后设备显示离线。",
-            "technical_keywords": ["设备离线", "GPS208"],
-        }, ensure_ascii=False)
+        response = json.dumps(
+            {
+                "subject_zh": "GPS208 设备离线",
+                "body_zh": "添加 GPS208 后设备显示离线。",
+                "technical_keywords": ["设备离线", "GPS208"],
+            },
+            ensure_ascii=False,
+        )
         with patch.object(processor, "_call_llm", return_value=response):
             translated = processor.translate_for_retrieval(
                 "GPS208 is offline", "The GPS208 appears offline after adding it."
@@ -142,7 +144,6 @@ class ReplyPolicyTests(unittest.TestCase):
         self.assertFalse(AIProcessor.has_reply_body("\nTechnical Support\n"))
         self.assertTrue(AIProcessor.has_reply_body("请提供设备型号。\n\nTechnical Support"))
 
-
         with tempfile.TemporaryDirectory() as root:
             knowledge = Path(root)
             (knowledge / "base.md").write_text(
@@ -168,8 +169,7 @@ class ReplyPolicyTests(unittest.TestCase):
                 {"min_confidence": 0.75, "reranker": {"enabled": False}},
             )
             hits = retriever.retrieve(
-                RetrievalQuery("有几个端口", subject="GPS208 参数",
-                               identifiers=("gps208",)), 3
+                RetrievalQuery("有几个端口", subject="GPS208 参数", identifiers=("gps208",)), 3
             )
             self.assertTrue(hits)
             self.assertGreaterEqual(hits[0].score, 0.75)

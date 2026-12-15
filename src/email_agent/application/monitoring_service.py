@@ -1,4 +1,5 @@
 """Orchestrate alert evaluation, durable delivery, and monitoring queries."""
+
 import json
 import uuid
 from datetime import datetime
@@ -33,24 +34,28 @@ class MonitoringService:
         threshold = payload.get("threshold")
         current_text = json.dumps(
             current if isinstance(current, dict) else {},
-            ensure_ascii=False, sort_keys=True,
+            ensure_ascii=False,
+            sort_keys=True,
         )[:1000]
         threshold_text = json.dumps(
             threshold if isinstance(threshold, dict) else {},
-            ensure_ascii=False, sort_keys=True,
+            ensure_ascii=False,
+            sort_keys=True,
         )[:1000]
         base_url = str(self.config.get("dashboard_base_url") or "http://127.0.0.1:8765")
         dashboard_url = f"{base_url.rstrip('/')}/monitoring"
         label = self.KIND_LABELS.get(item.kind, "通知")
-        text = "\n\n".join((
-            f"### [{label}] {title}",
-            f"**严重程度**：{severity}",
-            f"**摘要**：{summary}",
-            f"**当前值**：`{current_text}`",
-            f"**阈值**：`{threshold_text}`",
-            f"**时间**：{self.clock().strftime('%Y-%m-%d %H:%M:%S')}",
-            f"[查看运行监控]({dashboard_url})",
-        ))
+        text = "\n\n".join(
+            (
+                f"### [{label}] {title}",
+                f"**严重程度**：{severity}",
+                f"**摘要**：{summary}",
+                f"**当前值**：`{current_text}`",
+                f"**阈值**：`{threshold_text}`",
+                f"**时间**：{self.clock().strftime('%Y-%m-%d %H:%M:%S')}",
+                f"[查看运行监控]({dashboard_url})",
+            )
+        )
         return {"title": title, "text": text}
 
     def _deliver(self, item):
@@ -85,8 +90,10 @@ class MonitoringService:
         claimed = []
         evaluation_results = []
         try:
+            # 先持久化告警，再尝试通知。未配置钉钉时，工作台仍可以查看告警。
             evaluation_results = self.engine.evaluate_and_persist(now=self.clock())
             if self.notifier.configured:
+                # 按租约领取待发通知，避免手动检查和计划任务同时发送同一条提醒。
                 claimed = self.store.claim_notifications(
                     self.worker_id,
                     limit=int(self.config.get("notification_batch_size", 20)),
@@ -102,6 +109,7 @@ class MonitoringService:
                 int(self.config.get("event_retention_days", 90)),
                 int(self.config.get("notification_retention_days", 90)),
             )
+            # 心跳表示监控流程执行完成，通知投递失败次数由 failed 单独统计。
             self.store.finish_heartbeat("monitor", success=True)
             return {
                 "ok": True,
@@ -114,9 +122,7 @@ class MonitoringService:
                 "cleanup": cleanup,
             }
         except Exception:
-            self.store.finish_heartbeat(
-                "monitor", success=False, error_code="monitor_run_failed"
-            )
+            self.store.finish_heartbeat("monitor", success=False, error_code="monitor_run_failed")
             raise
 
     def summary(self) -> dict:
@@ -155,15 +161,19 @@ class MonitoringService:
                 "error_code": "not_configured",
                 "safe_summary": "钉钉通知尚未配置",
             }
-        notification_id = self.store.queue_test_notification({
-            "title": "运行监控测试通知",
-            "severity": "info",
-            "summary": "钉钉告警通道测试成功",
-            "current_value": {},
-            "threshold": {},
-        })
+        notification_id = self.store.queue_test_notification(
+            {
+                "title": "运行监控测试通知",
+                "severity": "info",
+                "summary": "钉钉告警通道测试成功",
+                "current_value": {},
+                "threshold": {},
+            }
+        )
+        # 只领取本次创建的测试通知，避免测试通道时顺带发送队列中的业务告警。
         test_item = self.store.claim_notification(
-            notification_id, self.worker_id,
+            notification_id,
+            self.worker_id,
             lease_seconds=int(self.config.get("notification_lease_seconds", 60)),
         )
         if test_item is None:

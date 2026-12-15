@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [int]$Port = 0
 )
@@ -74,7 +74,7 @@ try {
         Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } |
         Select-Object -First 1
     if (-not $pythonExe) {
-        throw "Python was not found. Install Python 3.9+ or set EMAIL_AGENT_PYTHON."
+        throw "Python was not found. Install Python 3.10+ or set EMAIL_AGENT_PYTHON."
     }
 
     Write-Step "[1/4] Checking Python environment..."
@@ -92,7 +92,7 @@ try {
         $frontendInputs = @(
             Get-ChildItem -LiteralPath (Join-Path $frontendRoot "src") -Recurse -File -ErrorAction SilentlyContinue
         )
-        foreach ($name in @("package.json", "package-lock.json", "vite.config.js")) {
+        foreach ($name in @("index.html", "package.json", "package-lock.json", "vite.config.js")) {
             $inputPath = Join-Path $frontendRoot $name
             if (Test-Path -LiteralPath $inputPath -PathType Leaf) {
                 $frontendInputs += Get-Item -LiteralPath $inputPath
@@ -126,7 +126,8 @@ try {
                 }
                 & $npmCommand.Source "ci"
                 Assert-NativeSuccess "Frontend dependency installation"
-                & $npmCommand.Source "run", "build"
+                $npmBuildArgs = @("run", "build")
+                & $npmCommand.Source @npmBuildArgs
                 Assert-NativeSuccess "Frontend build"
             }
         } finally {

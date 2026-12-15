@@ -1,4 +1,5 @@
 """Persistent authentication, session, and request-protection helpers."""
+
 import base64
 import functools
 import hashlib
@@ -32,7 +33,9 @@ class AuthManager:
     FAILURE_WINDOW_MINUTES = 15
     LOCK_MINUTES = 15
     _USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,64}$")
-    _DUMMY_HASH = "scrypt$16384$8$1$MDAwMDAwMDAwMDAwMDAwMA==$S-kZ5BqLNYLnw2lyoX8sKNGI2aw8kkPhCB6zyo7RqGc="
+    _DUMMY_HASH = (
+        "scrypt$16384$8$1$MDAwMDAwMDAwMDAwMDAwMA==$S-kZ5BqLNYLnw2lyoX8sKNGI2aw8kkPhCB6zyo7RqGc="
+    )
 
     def __init__(self, db):
         self.db = db
@@ -58,6 +61,7 @@ class AuthManager:
 
     def _init_tables(self):
         with self._lock:
+            # 管理员表对常量 1 建唯一索引。即使两个进程同时初始化，数据库也只允许一条管理员记录。
             self.conn.executescript("""
                 CREATE TABLE IF NOT EXISTS auth_users (
                     username TEXT PRIMARY KEY COLLATE NOCASE,
@@ -103,22 +107,23 @@ class AuthManager:
             return "密码长度不能少于 12 位"
         if len(password) > 256:
             return "密码长度不能超过 256 位"
-        categories = sum((
-            any(char.islower() for char in password),
-            any(char.isupper() for char in password),
-            any(char.isdigit() for char in password),
-            any(not char.isalnum() for char in password),
-        ))
+        categories = sum(
+            (
+                any(char.islower() for char in password),
+                any(char.isupper() for char in password),
+                any(char.isdigit() for char in password),
+                any(not char.isalnum() for char in password),
+            )
+        )
         if categories < 3:
             return "密码需包含大小写字母、数字和符号中的至少三类"
         return None
 
     @classmethod
     def hash_password(cls, password: str) -> str:
+        # 每个密码使用独立的随机盐。将参数一起保存，校验旧记录时可复用当时的计算方式。
         salt = secrets.token_bytes(16)
-        digest = hashlib.scrypt(
-            password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32
-        )
+        digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
         return f"scrypt$16384$8$1${cls._encode(salt)}${cls._encode(digest)}"
 
     @classmethod
@@ -129,8 +134,12 @@ class AuthManager:
                 return False
             expected_bytes = cls._decode(expected)
             actual = hashlib.scrypt(
-                password.encode("utf-8"), salt=cls._decode(salt),
-                n=int(n), r=int(r), p=int(p), dklen=len(expected_bytes),
+                password.encode("utf-8"),
+                salt=cls._decode(salt),
+                n=int(n),
+                r=int(r),
+                p=int(p),
+                dklen=len(expected_bytes),
             )
             return secrets.compare_digest(actual, expected_bytes)
         except (ValueError, TypeError):
@@ -163,11 +172,13 @@ class AuthManager:
         row = self.conn.execute(
             "SELECT password_hash FROM auth_users WHERE username=?", (username,)
         ).fetchone()
+        # 用户名不存在时也执行一次相同的密码计算，减小两种失败路径的耗时差异。
         encoded = row["password_hash"] if row else self._DUMMY_HASH
         verified = self._verify_hash(password, encoded)
         return bool(row) and verified
 
     def create_session(self, username: str) -> tuple[str, str]:
+        # 会话令牌和 CSRF 令牌分别生成。数据库只保存两者的哈希值，原值返回给客户端。
         token = secrets.token_urlsafe(32)
         csrf_token = secrets.token_urlsafe(32)
         now = self._now()
@@ -177,8 +188,13 @@ class AuthManager:
             self.conn.execute(
                 "INSERT INTO auth_sessions(token_hash, username, csrf_hash, created_at, expires_at) "
                 "VALUES (?, ?, ?, ?, ?)",
-                (self._token_hash(token), username, self._token_hash(csrf_token),
-                 now.isoformat(), expires_at.isoformat()),
+                (
+                    self._token_hash(token),
+                    username,
+                    self._token_hash(csrf_token),
+                    now.isoformat(),
+                    expires_at.isoformat(),
+                ),
             )
             self.conn.commit()
         return token, csrf_token
@@ -187,6 +203,7 @@ class AuthManager:
         if not token:
             return None
         api_token = os.getenv("EMAIL_AGENT_API_TOKEN", "")
+        # 固定 API 令牌只接受显式的 Bearer 请求，浏览器 Cookie 仍需匹配有效的会话记录。
         if source == "bearer" and api_token and secrets.compare_digest(token, api_token):
             return AuthIdentity("mcpilot", "api_token")
         row = self.conn.execute(
@@ -198,6 +215,7 @@ class AuthManager:
         try:
             expires_at = datetime.fromisoformat(row["expires_at"])
         except (TypeError, ValueError):
+            # 无法解析有效期时按过期处理，统一走下方的撤销流程。
             expires_at = self._now() - timedelta(seconds=1)
         if expires_at <= self._now():
             self.revoke_session(token)
@@ -205,6 +223,7 @@ class AuthManager:
         return AuthIdentity(row["username"], source, token, row["csrf_hash"])
 
     def verify_csrf(self, identity: AuthIdentity, csrf_token: str) -> bool:
+        # 浏览器会自动携带会话 Cookie，使用它认证的写请求还需提交配对的 CSRF 令牌。
         return bool(
             identity.source != "cookie"
             or csrf_token
@@ -254,6 +273,7 @@ class AuthManager:
                 remaining = self.lock_seconds(username, client_key)
                 if remaining:
                     return remaining
+            # 按用户名和来源分别计数。窗口从首次失败开始，后续失败不会延长统计窗口。
             fresh_window = True
             if row:
                 try:
@@ -262,13 +282,14 @@ class AuthManager:
                 except (TypeError, ValueError):
                     pass
             failed_count = 1 if not row or fresh_window else int(row["failed_count"]) + 1
-            window_started = now if not row or fresh_window else datetime.fromisoformat(
-                row["window_started"]
+            window_started = (
+                now if not row or fresh_window else datetime.fromisoformat(row["window_started"])
             )
             locked_until = None
             if failed_count >= self.MAX_FAILED_LOGINS:
                 locked_until = now + timedelta(minutes=self.LOCK_MINUTES)
-            self.conn.execute("""
+            self.conn.execute(
+                """
                 INSERT INTO auth_login_attempts
                     (username, client_key, failed_count, window_started, locked_until)
                 VALUES (?, ?, ?, ?, ?)
@@ -276,10 +297,15 @@ class AuthManager:
                     failed_count=excluded.failed_count,
                     window_started=excluded.window_started,
                     locked_until=excluded.locked_until
-            """, (
-                username, client_key, failed_count, window_started.isoformat(),
-                locked_until.isoformat() if locked_until else None,
-            ))
+            """,
+                (
+                    username,
+                    client_key,
+                    failed_count,
+                    window_started.isoformat(),
+                    locked_until.isoformat() if locked_until else None,
+                ),
+            )
             self.conn.commit()
         return self.LOCK_MINUTES * 60 if locked_until else 0
 
@@ -291,14 +317,16 @@ class AuthManager:
             )
             self.conn.commit()
 
-    def change_password(self, username: str, current_password: str,
-                        new_password: str) -> tuple[bool, str]:
+    def change_password(
+        self, username: str, current_password: str, new_password: str
+    ) -> tuple[bool, str]:
         if not self.verify_password(username, current_password):
             return False, "当前密码错误"
         password_error = self.validate_password(new_password)
         if password_error:
             return False, password_error
         now = self._now().isoformat()
+        # 改密和清除该账号的全部会话一起提交，其他设备也要重新登录。
         with self._lock:
             self.conn.execute(
                 "UPDATE auth_users SET password_hash=?, updated_at=? WHERE username=?",
@@ -315,6 +343,7 @@ def get_auth_manager() -> AuthManager:
 
 def current_identity() -> AuthIdentity | None:
     auth_header = request.headers.get("Authorization", "")
+    # 显式提供 Bearer 凭据时优先验证它，验证失败也不沿用浏览器中已有的会话。
     if auth_header.startswith("Bearer "):
         return get_auth_manager().authenticate(auth_header[7:], "bearer")
     token = request.cookies.get(AuthManager.COOKIE_NAME, "")
@@ -333,6 +362,7 @@ def token_required(function):
             csrf_token = request.headers.get("X-CSRF-Token", "")
             if not get_auth_manager().verify_csrf(identity, csrf_token):
                 return jsonify({"error": "安全校验失败，请刷新页面后重试"}), 403
+        # 把已校验的身份放在当前请求上，业务接口据此记录审批人和操作人。
         request.current_user = identity.username
         request.current_auth = identity
         return function(*args, **kwargs)
@@ -346,16 +376,30 @@ def get_current_user() -> str | None:
 
 def set_auth_cookies(response, token: str, csrf_token: str):
     secure = request.is_secure or os.getenv("EMAIL_AGENT_SECURE_COOKIES", "").lower() in {
-        "1", "true", "yes", "on",
+        "1",
+        "true",
+        "yes",
+        "on",
     }
+    # 会话 Cookie 对脚本不可见。前端读取配对的 CSRF Cookie，将令牌写入请求头。
     max_age = AuthManager.SESSION_HOURS * 60 * 60
     response.set_cookie(
-        AuthManager.COOKIE_NAME, token, max_age=max_age, httponly=True,
-        secure=secure, samesite="Strict", path="/",
+        AuthManager.COOKIE_NAME,
+        token,
+        max_age=max_age,
+        httponly=True,
+        secure=secure,
+        samesite="Strict",
+        path="/",
     )
     response.set_cookie(
-        AuthManager.CSRF_COOKIE_NAME, csrf_token, max_age=max_age, httponly=False,
-        secure=secure, samesite="Strict", path="/",
+        AuthManager.CSRF_COOKIE_NAME,
+        csrf_token,
+        max_age=max_age,
+        httponly=False,
+        secure=secure,
+        samesite="Strict",
+        path="/",
     )
     return response
 

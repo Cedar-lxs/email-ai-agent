@@ -15,7 +15,6 @@ from email_agent.infrastructure.mail_fetcher import MailFetcher
 from email_agent.infrastructure.mail_job_store import MailJobStore
 from email_agent.infrastructure.raw_mail_spool import RawMailSpool
 
-
 RAW_EMAIL = (
     b"From: Customer <customer@example.com>\r\n"
     b"Subject: Port down\r\n"
@@ -48,10 +47,17 @@ class MailWorkerTests(unittest.IsolatedAsyncioTestCase):
             "imap.example.com", 993, "support@example.com", "secret"
         ).parse_raw_email
         self.worker = MailJobWorker(
-            self.store, self.spool, parse_raw_email=parser,
-            batch_size=10, max_concurrent=2, max_attempts=3,
-            retry_delays=[60, 300, 1800], lease_seconds=10,
-            worker_id="test-worker", lookback_days=30, clock=self.clock,
+            self.store,
+            self.spool,
+            parse_raw_email=parser,
+            batch_size=10,
+            max_concurrent=2,
+            max_attempts=3,
+            retry_delays=[60, 300, 1800],
+            lease_seconds=10,
+            worker_id="test-worker",
+            lookback_days=30,
+            clock=self.clock,
         )
         self.next_uid = 1
 
@@ -64,9 +70,13 @@ class MailWorkerTests(unittest.IsolatedAsyncioTestCase):
         uid = self.next_uid
         self.next_uid += 1
         self.store.record_discovery(
-            job_id=job_id, account="support@example.com", folder="INBOX",
-            uid_validity="7", imap_uid=uid,
-            message_id=f"m-{uid}@example.com", raw_path=stored.path,
+            job_id=job_id,
+            account="support@example.com",
+            folder="INBOX",
+            uid_validity="7",
+            imap_uid=uid,
+            message_id=f"m-{uid}@example.com",
+            raw_path=stored.path,
             raw_sha256=stored.sha256,
         )
         return stored
@@ -142,19 +152,21 @@ class MailWorkerTests(unittest.IsolatedAsyncioTestCase):
 
         async def uncertain_handler(message, job_id):
             delivery_id = self.store.create_delivery(
-                job_id=job_id, business_message_id="m1@example.com",
+                job_id=job_id,
+                business_message_id="m1@example.com",
                 email_message_id="<delivery@example.com>",
-                recipient="customer@example.com", subject="Re: port",
-                body="answer", body_sha256="hash", created_by="auto",
+                recipient="customer@example.com",
+                subject="Re: port",
+                body="answer",
+                body_sha256="hash",
+                created_by="auto",
             )
             self.store.mark_delivery_sending(delivery_id, lease_seconds=10)
             self.store.mark_delivery_uncertain(delivery_id, "timeout")
             raise RuntimeError("delivery uncertain")
 
         results = await self.worker.run_available(uncertain_handler)
-        self.assertEqual(
-            self.store.get_job("job-1")["status"], "awaiting_confirmation"
-        )
+        self.assertEqual(self.store.get_job("job-1")["status"], "awaiting_confirmation")
         self.assertEqual(results[0].status, JobStatus.AWAITING_CONFIRMATION)
 
     async def test_missing_and_tampered_spool_files_are_retryable_failures(self):
@@ -164,9 +176,13 @@ class MailWorkerTests(unittest.IsolatedAsyncioTestCase):
         Path(tampered.path).write_bytes(b"changed")
         handler = AsyncMock(return_value=JobStatus.DRAFT_READY)
         results = await self.worker.run_available(handler)
-        self.assertEqual([result.status for result in results], [
-            JobStatus.RETRY_WAIT, JobStatus.RETRY_WAIT,
-        ])
+        self.assertEqual(
+            [result.status for result in results],
+            [
+                JobStatus.RETRY_WAIT,
+                JobStatus.RETRY_WAIT,
+            ],
+        )
         self.assertIn("No such file", results[0].error)
         self.assertIn("校验失败", results[1].error)
         handler.assert_not_awaited()

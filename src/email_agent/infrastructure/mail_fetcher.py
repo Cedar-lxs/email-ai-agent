@@ -1,15 +1,16 @@
 """
 IMAP 模块：连接阿里企业邮箱，拉取未读邮件并解析
 """
+
 import asyncio
-import imaplib
-import email
 import base64
+import email
 import hashlib
+import imaplib
+import re
 from datetime import date
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
-import re
 
 from email_agent.domain.models import EmailAttachment, EmailMedia, ParsedEmail
 
@@ -30,8 +31,7 @@ class MailFetcher:
         "video/x-msvideo": ".avi",
     }
 
-    def __init__(self, server: str, port: int, account: str, password: str,
-                 timeout: float = 30):
+    def __init__(self, server: str, port: int, account: str, password: str, timeout: float = 30):
         self.server = server
         self.port = port
         self.account = account
@@ -75,9 +75,7 @@ class MailFetcher:
         criteria = f"UID {max(1, int(after_uid) + 1)}:*"
         if since_date is not None:
             criteria = f"({criteria} SINCE {self._format_imap_date(since_date)})"
-        status, data = self._conn.uid(
-            "SEARCH", None, criteria
-        )
+        status, data = self._conn.uid("SEARCH", None, criteria)
         if status != "OK":
             raise RuntimeError("IMAP UID 搜索失败")
         try:
@@ -86,6 +84,7 @@ class MailFetcher:
             raise RuntimeError("IMAP UID 搜索结果无效") from exc
 
     def fetch_uid(self, uid: int) -> bytes:
+        # 使用 PEEK 拉取原文，避免下载时就被标为已读。后续由任务流程单独同步已读状态。
         status, data = self._conn.uid("FETCH", str(int(uid)), "(BODY.PEEK[])")
         if status != "OK" or not data or not isinstance(data[0], tuple):
             raise RuntimeError(f"IMAP UID {uid} 拉取失败")
@@ -95,9 +94,7 @@ class MailFetcher:
         return raw
 
     def mark_uid_seen(self, uid: int):
-        status, _ = self._conn.uid(
-            "STORE", str(int(uid)), "+FLAGS", "\\Seen"
-        )
+        status, _ = self._conn.uid("STORE", str(int(uid)), "+FLAGS", "\\Seen")
         if status != "OK":
             raise RuntimeError(f"IMAP UID {uid} 标记已读失败")
 
@@ -158,6 +155,7 @@ class MailFetcher:
         # --- Message-ID ---
         message_id = msg.get("Message-ID", "").strip("<>")
         if not message_id:
+            # 缺少 Message-ID 时使用原始字节的摘要，保证重复解析同一封邮件得到相同标识。
             digest = hashlib.sha256(raw_bytes).hexdigest()[:32]
             message_id = f"generated-{digest}@local"
 
@@ -180,7 +178,6 @@ class MailFetcher:
         if msg.is_multipart():
             for part in msg.walk():
                 content_type = part.get_content_type()
-                disposition = str(part.get("Content-Disposition", ""))
 
                 charset = part.get_content_charset() or "utf-8"
                 payload = part.get_payload(decode=True)
@@ -188,10 +185,9 @@ class MailFetcher:
                 if payload is None:
                     continue
 
+                # 先分离媒体和附件，再识别正文，避免把文本附件当成客户来信。
                 if payload:
-                    extracted = self._media_from_part(
-                        part, payload, len(media_items) + 1
-                    )
+                    extracted = self._media_from_part(part, payload, len(media_items) + 1)
                     if extracted:
                         media_items.append(extracted)
                         continue
@@ -254,9 +250,20 @@ class MailFetcher:
 
     @staticmethod
     def _format_imap_date(value: date) -> str:
+        # IMAP 日期使用英文月份缩写，显式映射可避免依赖操作系统语言。
         months = (
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            "Jan",
+            "Feb",
+            "Mar",
+            "Apr",
+            "May",
+            "Jun",
+            "Jul",
+            "Aug",
+            "Sep",
+            "Oct",
+            "Nov",
+            "Dec",
         )
         return f"{value.day:02d}-{months[value.month - 1]}-{value.year:04d}"
 
@@ -307,12 +314,14 @@ class MailFetcher:
         source = "attachment" if "attachment" in disposition or filename else "inline_attachment"
         if not filename:
             filename = "attachment.bin"
-        fingerprint = b"\x1f".join([
-            source.encode("utf-8"),
-            filename.encode("utf-8", errors="replace"),
-            content_type.encode("ascii", errors="replace"),
-            payload,
-        ])
+        fingerprint = b"\x1f".join(
+            [
+                source.encode("utf-8"),
+                filename.encode("utf-8", errors="replace"),
+                content_type.encode("ascii", errors="replace"),
+                payload,
+            ]
+        )
         attachment_id = hashlib.sha256(fingerprint).hexdigest()[:32]
         return EmailAttachment(
             attachment_id=attachment_id,
@@ -326,6 +335,7 @@ class MailFetcher:
     def _media_from_html_data_urls(self, html: str, start_index: int) -> list[EmailMedia]:
         if not html:
             return []
+        # 只解码正文中自带的图片数据，不请求远程图片地址。
         pattern = re.compile(
             r"data:(image/(?:jpeg|png|gif|webp));base64,([A-Za-z0-9+/=\s]+)",
             flags=re.IGNORECASE,
@@ -351,14 +361,17 @@ class MailFetcher:
             )
         return items
 
-    def _build_media(self, filename: str, content_type: str, source: str,
-                     content_id: str, payload: bytes) -> EmailMedia:
-        fingerprint = b"\x1f".join([
-            source.encode("utf-8"),
-            filename.encode("utf-8", errors="replace"),
-            content_id.encode("utf-8", errors="replace"),
-            payload,
-        ])
+    def _build_media(
+        self, filename: str, content_type: str, source: str, content_id: str, payload: bytes
+    ) -> EmailMedia:
+        fingerprint = b"\x1f".join(
+            [
+                source.encode("utf-8"),
+                filename.encode("utf-8", errors="replace"),
+                content_id.encode("utf-8", errors="replace"),
+                payload,
+            ]
+        )
         media_id = hashlib.sha256(fingerprint).hexdigest()[:32]
         return EmailMedia(
             media_id=media_id,
@@ -378,7 +391,7 @@ class MailFetcher:
     def _parse_sender(self, from_header: str) -> tuple:
         """解析发件人：返回 (显示名, 邮箱地址)"""
         # 格式通常是：周周 <zhouzhou@example.com>
-        match = re.match(r'(.*?)\s*<?([\w.+-]+@[\w-]+\.[\w.]+)>?', from_header)
+        match = re.match(r"(.*?)\s*<?([\w.+-]+@[\w-]+\.[\w.]+)>?", from_header)
         if match:
             name = self._decode_mime_str(match.group(1).strip().strip('"'))
             addr = match.group(2)
@@ -388,10 +401,11 @@ class MailFetcher:
     def _strip_html(self, html: str) -> str:
         """简单去除 HTML 标签，获取纯文本"""
         # 先处理换行标签
-        html = re.sub(r'<br\s*/?>', '\n', html, flags=re.I)
-        html = re.sub(r'</?p[^>]*>', '\n', html, flags=re.I)
+        html = re.sub(r"<br\s*/?>", "\n", html, flags=re.I)
+        html = re.sub(r"</?p[^>]*>", "\n", html, flags=re.I)
         # 去掉其余标签
-        html = re.sub(r'<[^>]+>', '', html)
+        html = re.sub(r"<[^>]+>", "", html)
         # 解码 HTML 实体
         import html as html_mod
+
         return html_mod.unescape(html).strip()

@@ -100,8 +100,11 @@ class OperationsApiTests(unittest.TestCase):
         job_id, message_id = self._job(label)
         self.store.claim_next("test", 60)
         self.db.mark_processed(
-            message_id, "Question", "customer@example.com",
-            status="draft_ready", original_body="question",
+            message_id,
+            "Question",
+            "customer@example.com",
+            status="draft_ready",
+            original_body="question",
         )
         delivery_id = self.delivery.prepare_reply(
             job_id=job_id,
@@ -122,9 +125,7 @@ class OperationsApiTests(unittest.TestCase):
         self._retry_wait()
         self._uncertain_delivery()
         anonymous = self.app.test_client()
-        self.assertEqual(
-            anonymous.get("/api/operations/mail-jobs").status_code, 401
-        )
+        self.assertEqual(anonymous.get("/api/operations/mail-jobs").status_code, 401)
 
         response = self.client.get(
             "/api/operations/mail-jobs?status=dead_letter,awaiting_confirmation",
@@ -138,8 +139,7 @@ class OperationsApiTests(unittest.TestCase):
             {"dead_letter", "awaiting_confirmation"},
         )
         uncertain = next(
-            item for item in payload["jobs"]
-            if item["status"] == "awaiting_confirmation"
+            item for item in payload["jobs"] if item["status"] == "awaiting_confirmation"
         )
         self.assertEqual(uncertain["subject"], "Question")
         self.assertEqual(uncertain["sender"], "customer@example.com")
@@ -197,9 +197,7 @@ class OperationsApiTests(unittest.TestCase):
         self.assertEqual(listed.status_code, 200)
         self.assertEqual(listed.get_json()["page_size"], 100)
 
-        detail = self.client.get(
-            f"/api/operations/mail-jobs/{job_id}", headers=self.auth_headers
-        )
+        detail = self.client.get(f"/api/operations/mail-jobs/{job_id}", headers=self.auth_headers)
         self.assertEqual(detail.status_code, 200)
         event_ids = [event["id"] for event in detail.get_json()["events"]]
         self.assertEqual(event_ids, sorted(event_ids))
@@ -208,33 +206,35 @@ class OperationsApiTests(unittest.TestCase):
         retry_id = self._retry_wait()
         wrong_retry = self.client.post(
             f"/api/operations/mail-jobs/{retry_id}/retry",
-            json={"reason": "立即重试"}, headers=self.auth_headers,
+            json={"reason": "立即重试"},
+            headers=self.auth_headers,
         )
         self.assertEqual(wrong_retry.status_code, 409)
 
         dead_id = self._dead_letter("dead-retry")
         retried = self.client.post(
             f"/api/operations/mail-jobs/{dead_id}/retry",
-            json={"reason": "已修复配置"}, headers=self.auth_headers,
+            json={"reason": "已修复配置"},
+            headers=self.auth_headers,
         )
         self.assertEqual(retried.status_code, 200)
         self.assertEqual(self.store.get_job(dead_id)["status"], "pending")
 
         terminal_id, _ = self._job("terminal")
         with self.store._connect() as conn:
-            conn.execute(
-                "UPDATE mail_jobs SET status='draft_ready' WHERE id=?", (terminal_id,)
-            )
+            conn.execute("UPDATE mail_jobs SET status='draft_ready' WHERE id=?", (terminal_id,))
         refused = self.client.post(
             f"/api/operations/mail-jobs/{terminal_id}/escalate",
-            json={"reason": "转人工检查"}, headers=self.auth_headers,
+            json={"reason": "转人工检查"},
+            headers=self.auth_headers,
         )
         self.assertEqual(refused.status_code, 409)
 
         attention_id = self._retry_wait("attention")
         escalated = self.client.post(
             f"/api/operations/mail-jobs/{attention_id}/escalate",
-            json={"reason": "需要人工诊断"}, headers=self.auth_headers,
+            json={"reason": "需要人工诊断"},
+            headers=self.auth_headers,
         )
         self.assertEqual(escalated.status_code, 200)
         events = self.store.get_events(attention_id)

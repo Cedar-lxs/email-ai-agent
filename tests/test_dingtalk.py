@@ -43,7 +43,9 @@ class DingTalkNotifierTests(unittest.TestCase):
         webhook = "https://oapi.dingtalk.com/robot/send?access_token=fake-token"
         client = FakeClient([FakeResponse(payload={"errcode": 0, "errmsg": "ok"})])
         notifier = DingTalkNotifier(
-            webhook, secret="fake-secret", clock_ms=lambda: 1700000000123,
+            webhook,
+            secret="fake-secret",
+            clock_ms=lambda: 1700000000123,
             client=client,
         )
 
@@ -52,9 +54,7 @@ class DingTalkNotifierTests(unittest.TestCase):
         self.assertTrue(result.ok)
         called_url, kwargs = client.calls[0]
         query = parse_qs(urlparse(called_url).query)
-        digest = hmac.new(
-            b"fake-secret", b"1700000000123\nfake-secret", hashlib.sha256
-        ).digest()
+        digest = hmac.new(b"fake-secret", b"1700000000123\nfake-secret", hashlib.sha256).digest()
         expected_sign = base64.b64encode(digest).decode("utf-8")
         self.assertEqual(query["timestamp"], ["1700000000123"])
         self.assertEqual(query["sign"], [expected_sign])
@@ -68,13 +68,16 @@ class DingTalkNotifierTests(unittest.TestCase):
         cases = (
             (FakeResponse(500, {"errcode": 0}), "http_error"),
             (FakeResponse(200, json_error=ValueError("bad json")), "invalid_response"),
-            (FakeResponse(200, {"errcode": 310000, "errmsg": "keywords not in content"}),
-             "dingtalk_310000"),
+            (
+                FakeResponse(200, {"errcode": 310000, "errmsg": "keywords not in content"}),
+                "dingtalk_310000",
+            ),
         )
         for response, expected in cases:
             with self.subTest(expected=expected):
                 notifier = DingTalkNotifier(
-                    "https://example.invalid/hook", retries=0,
+                    "https://example.invalid/hook",
+                    retries=0,
                     client=FakeClient([response]),
                 )
                 result = notifier.send({"title": "test", "text": "safe"})
@@ -83,14 +86,14 @@ class DingTalkNotifierTests(unittest.TestCase):
                 self.assertNotIn("example.invalid", result.safe_summary)
 
     def test_timeout_retries_are_bounded_and_url_is_not_leaked(self):
-        client = FakeClient([
-            httpx.TimeoutException("private https://example.invalid/hook"),
-            httpx.TimeoutException("private https://example.invalid/hook"),
-            FakeResponse(payload={"errcode": 0}),
-        ])
-        notifier = DingTalkNotifier(
-            "https://example.invalid/hook", retries=1, client=client
+        client = FakeClient(
+            [
+                httpx.TimeoutException("private https://example.invalid/hook"),
+                httpx.TimeoutException("private https://example.invalid/hook"),
+                FakeResponse(payload={"errcode": 0}),
+            ]
         )
+        notifier = DingTalkNotifier("https://example.invalid/hook", retries=1, client=client)
 
         result = notifier.send({"title": "test", "text": "safe"})
 

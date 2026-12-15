@@ -12,16 +12,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from email_agent.cli import main
 from email_agent.infrastructure.windows_tasks import WindowsTaskManager
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class WindowsTaskManagerTests(unittest.TestCase):
     def test_install_creates_mail_and_monitor_tasks_with_safe_settings(self):
         runner = Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
-        manager = WindowsTaskManager(
-            runner=runner, clock=lambda: datetime(2026, 9, 29, 12, 0, 0)
-        )
+        manager = WindowsTaskManager(runner=runner, clock=lambda: datetime(2026, 9, 29, 12, 0, 0))
         pythonw = Path(r"D:\Python\pythonw.exe")
         script = Path(r"D:\email-ai-agent\main.py")
 
@@ -32,11 +29,12 @@ class WindowsTaskManagerTests(unittest.TestCase):
         rendered = "\n".join(" ".join(command) for command in calls)
         self.assertIn("EmailAIAgentSemiAuto", rendered)
         self.assertIn("EmailAIAgentMonitor", rendered)
-        self.assertIn("main.py\" once", rendered)
-        self.assertIn("main.py\" monitor", rendered)
+        self.assertIn('main.py" once', rendered)
+        self.assertIn('main.py" monitor', rendered)
         self.assertIn("MINUTE /MO 5", rendered)
         monitor_create = next(
-            command for command in calls
+            command
+            for command in calls
             if command[0] == "schtasks" and "EmailAIAgentMonitor" in command
         )
         self.assertIn("/ST", monitor_create)
@@ -47,15 +45,15 @@ class WindowsTaskManagerTests(unittest.TestCase):
         self.assertIn("MultipleInstances='IgnoreNew'", rendered)
 
     def test_remove_attempts_both_tasks_even_when_one_is_missing(self):
-        runner = Mock(side_effect=[
-            SimpleNamespace(returncode=1, stdout="missing", stderr=""),
-            SimpleNamespace(returncode=0, stdout="deleted", stderr=""),
-        ])
+        runner = Mock(
+            side_effect=[
+                SimpleNamespace(returncode=1, stdout="missing", stderr=""),
+                SimpleNamespace(returncode=0, stdout="deleted", stderr=""),
+            ]
+        )
         result = WindowsTaskManager(runner=runner).remove_pair()
         self.assertEqual(runner.call_count, 2)
-        self.assertEqual(set(result["tasks"]), {
-            "EmailAIAgentSemiAuto", "EmailAIAgentMonitor"
-        })
+        self.assertEqual(set(result["tasks"]), {"EmailAIAgentSemiAuto", "EmailAIAgentMonitor"})
 
 
 class MonitoringConfigurationTests(unittest.TestCase):
@@ -76,9 +74,7 @@ class MonitoringConfigurationTests(unittest.TestCase):
         monitoring = SimpleNamespace(
             run_once=Mock(return_value={"ok": True}),
             summary=Mock(return_value={"alerts": {"open": 0}}),
-            send_test_notification=Mock(return_value={
-                "ok": False, "error_code": "not_configured"
-            }),
+            send_test_notification=Mock(return_value={"ok": False, "error_code": "not_configured"}),
         )
         agent = SimpleNamespace(monitoring=monitoring)
         with patch("email_agent.cli.EmailAgent", return_value=agent):

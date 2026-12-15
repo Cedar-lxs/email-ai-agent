@@ -1,10 +1,11 @@
 """Structured product facts distilled from the local knowledge directory."""
+
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
-from pathlib import Path
 import re
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from email_agent.domain.models import MultimodalObservation
 
@@ -70,18 +71,22 @@ class ProductIndex:
             poe_ports = _first_value(metadata, answer, "poe_ports")
             if poe_ports:
                 ports.append(f"{poe_ports} PoE ports")
-            self._merge(ProductRecord(
-                model=model,
-                family=_first_value(metadata, answer, "family", "series", "category", "分类"),
-                management_type=_management_type(_first_value(
-                    metadata, answer, "management_type", "management", "managed", "管理"
-                )),
-                ports=ports,
-                poe=_first_value(metadata, answer, "poe", "poe_standard", "poe_ports"),
-                versions=_values(metadata, answer, "versions", "version", "版本"),
-                source=str(path.relative_to(root)),
-                section=str(document.get("section", "")),
-            ))
+            self._merge(
+                ProductRecord(
+                    model=model,
+                    family=_first_value(metadata, answer, "family", "series", "category", "分类"),
+                    management_type=_management_type(
+                        _first_value(
+                            metadata, answer, "management_type", "management", "managed", "管理"
+                        )
+                    ),
+                    ports=ports,
+                    poe=_first_value(metadata, answer, "poe", "poe_standard", "poe_ports"),
+                    versions=_values(metadata, answer, "versions", "version", "版本"),
+                    source=str(path.relative_to(root)),
+                    section=str(document.get("section", "")),
+                )
+            )
 
     def _load_markdown(self, path: Path, root: Path) -> None:
         try:
@@ -97,18 +102,30 @@ class ProductIndex:
         port_lines = re.findall(r"(?im)^\s*[-*]\s*\*{0,2}[^\n]*?(?:端口|ports?)[^\n]*$", text)
         ports = _values(front_matter, body_fields, "ports", "port_composition", "端口", "端口组成")
         ports.extend(_clean_markdown(line) for line in port_lines)
-        self._merge(ProductRecord(
-            model=model,
-            family=_first_value(front_matter, body_fields, "family", "series", "category", "分类"),
-            management_type=_management_type(_first_value(
-                front_matter, body_fields, "management_type", "management", "managed", "管理"
-            ) or text),
-            ports=ports,
-            poe=_first_value(front_matter, body_fields, "poe", "poe_standard", "poe_ports"),
-            versions=_values(front_matter, body_fields, "versions", "version", "版本"),
-            source=str(path.relative_to(root)),
-            section=str(path.relative_to(root).parent),
-        ))
+        self._merge(
+            ProductRecord(
+                model=model,
+                family=_first_value(
+                    front_matter, body_fields, "family", "series", "category", "分类"
+                ),
+                management_type=_management_type(
+                    _first_value(
+                        front_matter,
+                        body_fields,
+                        "management_type",
+                        "management",
+                        "managed",
+                        "管理",
+                    )
+                    or text
+                ),
+                ports=ports,
+                poe=_first_value(front_matter, body_fields, "poe", "poe_standard", "poe_ports"),
+                versions=_values(front_matter, body_fields, "versions", "version", "版本"),
+                source=str(path.relative_to(root)),
+                section=str(path.relative_to(root).parent),
+            )
+        )
 
     def _merge(self, incoming: ProductRecord) -> None:
         key = _model_key(incoming.model)
@@ -117,12 +134,17 @@ class ProductIndex:
         existing = self._records.get(key)
         if not existing:
             self._records[key] = ProductRecord(
-                model=incoming.model.strip(), family=incoming.family,
-                management_type=incoming.management_type, ports=_unique(incoming.ports),
-                poe=incoming.poe, versions=_unique(incoming.versions),
-                source=incoming.source, section=incoming.section,
+                model=incoming.model.strip(),
+                family=incoming.family,
+                management_type=incoming.management_type,
+                ports=_unique(incoming.ports),
+                poe=incoming.poe,
+                versions=_unique(incoming.versions),
+                source=incoming.source,
+                section=incoming.section,
             )
             return
+        # 合并同型号资料时优先沿用已有的单值属性，端口和版本则汇总去重。
         existing.family = existing.family or incoming.family
         if existing.management_type == "unknown":
             existing.management_type = incoming.management_type
@@ -155,17 +177,21 @@ def format_product_context(records: list[ProductRecord]) -> str:
     return "\n".join(lines)
 
 
-def detect_product_conflicts(records: list[ProductRecord],
-                             observation: MultimodalObservation | None) -> list[str]:
+def detect_product_conflicts(
+    records: list[ProductRecord], observation: MultimodalObservation | None
+) -> list[str]:
     observed = _management_type(getattr(observation, "switch_management_type", "unknown"))
     if observed == "unknown":
         return []
     observed_models = {
-        _model_key(value) for value in (
+        _model_key(value)
+        for value in (
             getattr(observation, "product_identifiers", [])
             + getattr(observation, "model_numbers", [])
-        ) if _model_key(value)
+        )
+        if _model_key(value)
     }
+    # 图片中能识别出型号时只核对对应产品，避免其他候选型号造成误报。
     for record in records:
         if (not observed_models or _model_key(record.model) in observed_models) and (
             record.management_type in {"managed", "unmanaged"}
@@ -178,7 +204,9 @@ def detect_product_conflicts(records: list[ProductRecord],
 def _key_values(text: str) -> dict[str, str]:
     fields: dict[str, str] = {}
     for line in text.splitlines():
-        match = re.match(r"^\s*(?:[-*]\s*)?\*{0,2}([^:\uff1a*]+?)\*{0,2}\s*[:\uff1a]\s*(.+?)\s*$", line)
+        match = re.match(
+            r"^\s*(?:[-*]\s*)?\*{0,2}([^:\uff1a*]+?)\*{0,2}\s*[:\uff1a]\s*(.+?)\s*$", line
+        )
         if match:
             fields[match.group(1).strip().lower()] = _clean_markdown(match.group(2))
     return fields
@@ -209,7 +237,9 @@ def _management_type(value: object) -> str:
     normalized = str(value).strip().lower()
     if normalized in {"false", "unmanaged"} or "非管理" in normalized or "非网管" in normalized:
         return "unmanaged"
-    if normalized in {"true", "managed"} or any(term in normalized for term in ("云管理", "网管", "管理型")):
+    if normalized in {"true", "managed"} or any(
+        term in normalized for term in ("云管理", "网管", "管理型")
+    ):
         return "managed"
     return "unknown"
 

@@ -38,15 +38,17 @@ class MultimodalAnalyzerTests(unittest.TestCase):
     def test_request_payload_uses_openai_compatible_image_blocks(self):
         with tempfile.TemporaryDirectory() as root:
             image = self.stored_image(Path(root))
-            analyzer = MultimodalAnalyzer({
-                "ai": {"api_key": "text-key"},
-                "multimodal": {
-                    "enabled": True,
-                    "api_key": "vision-key",
-                    "api_base": "https://api.deepseek.com",
-                    "model": "deepseek-v4-flash-vision-exp",
-                },
-            })
+            analyzer = MultimodalAnalyzer(
+                {
+                    "ai": {"api_key": "text-key"},
+                    "multimodal": {
+                        "enabled": True,
+                        "api_key": "vision-key",
+                        "api_base": "https://api.deepseek.com",
+                        "model": "deepseek-v4-flash-vision-exp",
+                    },
+                }
+            )
             payload = '{"summary":"Port light is off","visible_text":["GS105"],"product_identifiers":["GS105"],"fault_signals":["port light off"],"risk_signals":[],"confidence":0.8}'
 
             with patch(
@@ -67,10 +69,12 @@ class MultimodalAnalyzerTests(unittest.TestCase):
     def test_normalizes_json_response(self):
         with tempfile.TemporaryDirectory() as root:
             image = self.stored_image(Path(root))
-            analyzer = MultimodalAnalyzer({
-                "ai": {"api_key": "text-key"},
-                "multimodal": {"enabled": True, "api_key": "vision-key"},
-            })
+            analyzer = MultimodalAnalyzer(
+                {
+                    "ai": {"api_key": "text-key"},
+                    "multimodal": {"enabled": True, "api_key": "vision-key"},
+                }
+            )
             payload = '{"summary":"The label shows GS105.","visible_text":"GS105","product_identifiers":"GS105","model_numbers":"GS105","device_ids":"ID-7788","port_composition":"5 x RJ45 Gigabit Ethernet","versions":"Ver: 2.1","switch_management_type":"unmanaged","label_text":"Unmanaged Switch GS105 Ver: 2.1","fault_signals":["offline"],"connection_state":"connected","indicator_state":"off","risk_signals":[],"needed_information":"firmware version","confidence":1.5}'
 
             with patch(
@@ -106,25 +110,29 @@ class MultimodalAnalyzerTests(unittest.TestCase):
     def test_extracts_label_fields_from_reasoning_content_when_content_is_empty(self):
         with tempfile.TemporaryDirectory() as root:
             image = self.stored_image(Path(root))
-            analyzer = MultimodalAnalyzer({
-                "ai": {"api_key": "text-key"},
-                "multimodal": {"enabled": True, "api_key": "vision-key"},
-            })
+            analyzer = MultimodalAnalyzer(
+                {
+                    "ai": {"api_key": "text-key"},
+                    "multimodal": {"enabled": True, "api_key": "vision-key"},
+                }
+            )
             response = {
-                "choices": [{
-                    "message": {
-                        "content": "",
-                        "reasoning_content": (
-                            'Header: "Cloud-Managed Gigabit POE Switch"\n'
-                            "Model: GPS208\n"
-                            "Port: 8*1000Mbps.POE + 2*1000Mbps.Uplink\n"
-                            "Device ID: GPS208262200F7DZXAX6DL0CO\n"
-                            "Barcode text: GPS20826052504675\n"
-                            "Ver:V3\n"
-                            "confidence should be high, say 0.98"
-                        ),
-                    },
-                }],
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "reasoning_content": (
+                                'Header: "Cloud-Managed Gigabit POE Switch"\n'
+                                "Model: GPS208\n"
+                                "Port: 8*1000Mbps.POE + 2*1000Mbps.Uplink\n"
+                                "Device ID: GPS208262200F7DZXAX6DL0CO\n"
+                                "Barcode text: GPS20826052504675\n"
+                                "Ver:V3\n"
+                                "confidence should be high, say 0.98"
+                            ),
+                        },
+                    }
+                ],
             }
 
             observation = analyzer._observation_from_response(response, [image])
@@ -146,23 +154,27 @@ class MultimodalAnalyzerTests(unittest.TestCase):
     def test_falls_back_to_reasoning_when_content_is_not_json(self):
         with tempfile.TemporaryDirectory() as root:
             image = self.stored_image(Path(root))
-            analyzer = MultimodalAnalyzer({
-                "ai": {"api_key": "text-key"},
-                "multimodal": {"enabled": True, "api_key": "vision-key"},
-            })
+            analyzer = MultimodalAnalyzer(
+                {
+                    "ai": {"api_key": "text-key"},
+                    "multimodal": {"enabled": True, "api_key": "vision-key"},
+                }
+            )
             response = {
-                "choices": [{
-                    "message": {
-                        "content": "I can read the label clearly.",
-                        "reasoning_content": (
-                            "Cloud-Managed Gigabit POE Switch\n"
-                            "Model: GPS208\n"
-                            "Port: 8*1000Mbps.POE + 2*1000Mbps.Uplink\n"
-                            "Device ID: GPS208262200F7DZXAX6DL0CO\n"
-                            "Ver:V3\n"
-                        ),
-                    },
-                }],
+                "choices": [
+                    {
+                        "message": {
+                            "content": "I can read the label clearly.",
+                            "reasoning_content": (
+                                "Cloud-Managed Gigabit POE Switch\n"
+                                "Model: GPS208\n"
+                                "Port: 8*1000Mbps.POE + 2*1000Mbps.Uplink\n"
+                                "Device ID: GPS208262200F7DZXAX6DL0CO\n"
+                                "Ver:V3\n"
+                            ),
+                        },
+                    }
+                ],
             }
 
             observation = analyzer._observation_from_response(response, [image])
@@ -174,10 +186,12 @@ class MultimodalAnalyzerTests(unittest.TestCase):
     def test_payload_requests_switch_label_fields(self):
         with tempfile.TemporaryDirectory() as root:
             image = self.stored_image(Path(root))
-            analyzer = MultimodalAnalyzer({
-                "ai": {"api_key": "text-key"},
-                "multimodal": {"enabled": True, "api_key": "vision-key"},
-            })
+            analyzer = MultimodalAnalyzer(
+                {
+                    "ai": {"api_key": "text-key"},
+                    "multimodal": {"enabled": True, "api_key": "vision-key"},
+                }
+            )
 
             body = analyzer._payload("Label photo", "Please check the switch", [image])
             prompt_text = body["messages"][1]["content"][0]["text"]
@@ -191,10 +205,12 @@ class MultimodalAnalyzerTests(unittest.TestCase):
     def test_api_failure_returns_observation_error(self):
         with tempfile.TemporaryDirectory() as root:
             image = self.stored_image(Path(root))
-            analyzer = MultimodalAnalyzer({
-                "ai": {"api_key": "text-key"},
-                "multimodal": {"enabled": True, "api_key": "vision-key"},
-            })
+            analyzer = MultimodalAnalyzer(
+                {
+                    "ai": {"api_key": "text-key"},
+                    "multimodal": {"enabled": True, "api_key": "vision-key"},
+                }
+            )
 
             with patch(
                 "email_agent.infrastructure.multimodal.httpx.post",
@@ -221,16 +237,20 @@ class MultimodalAnalyzerTests(unittest.TestCase):
     def test_async_analyze_uses_same_normalization(self):
         with tempfile.TemporaryDirectory() as root:
             image = self.stored_image(Path(root))
-            analyzer = MultimodalAnalyzer({
-                "ai": {"api_key": "text-key"},
-                "multimodal": {"enabled": True, "api_key": "vision-key"},
-            })
+            analyzer = MultimodalAnalyzer(
+                {
+                    "ai": {"api_key": "text-key"},
+                    "multimodal": {"enabled": True, "api_key": "vision-key"},
+                }
+            )
             payload = '{"summary":"Image is blurry.","visible_text":[],"product_identifiers":[],"fault_signals":[],"risk_signals":["blurry"],"confidence":0.4}'
 
             client = AsyncMock()
             client.__aenter__.return_value = client
             client.post.return_value = self.response(payload)
-            with patch("email_agent.infrastructure.multimodal.httpx.AsyncClient", return_value=client):
+            with patch(
+                "email_agent.infrastructure.multimodal.httpx.AsyncClient", return_value=client
+            ):
                 observation = asyncio.run(analyzer.analyze_async("Image", "See photo", [image]))
 
             self.assertEqual(observation.summary, "Image is blurry.")

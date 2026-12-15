@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from email_agent.application.knowledge_service import KnowledgeService
 from email_agent.application.delivery_service import DeliveryService
+from email_agent.application.knowledge_service import KnowledgeService
 from email_agent.application.review_service import ReviewService
 from email_agent.infrastructure.database import EmailDB
 from email_agent.infrastructure.knowledge.lexical import LexicalKnowledgeRetriever
@@ -30,12 +30,20 @@ class MultimodalApiTests(unittest.TestCase):
         review = ReviewService(self.db, delivery, self.temp_root / "drafts")
         knowledge = KnowledgeService(knowledge_dir, retriever)
         self.db.mark_processed(
-            "m1", "GS105 offline", "customer@test", "网络连接",
-            "neutral", "draft_ready", "设备离线",
+            "m1",
+            "GS105 offline",
+            "customer@test",
+            "网络连接",
+            "neutral",
+            "draft_ready",
+            "设备离线",
         )
         draft = sender.save_draft(
-            "customer@test", "GS105 offline", "Please check the port.",
-            str(self.temp_root / "drafts"), "m1",
+            "customer@test",
+            "GS105 offline",
+            "Please check the port.",
+            str(self.temp_root / "drafts"),
+            "m1",
         )
         self.db.update_status("m1", "draft_ready", "Please check the port.", draft)
         fake_fetcher = SimpleNamespace(connect=lambda: None, disconnect=lambda: None)
@@ -52,9 +60,21 @@ class MultimodalApiTests(unittest.TestCase):
             attachment_storage=SimpleNamespace(root=attachment_root),
             config={
                 "workflow": {"mode": "semi_auto", "auto_reply_types": ["故障排查"]},
-                "mail": {"account": "agent@test", "password": "secret", "imap_server": "imap.test",
-                         "imap_port": 993, "smtp_server": "smtp.test", "smtp_port": 465, "poll_interval": 300},
-                "ai": {"provider": "test", "model": "test-model", "api_base": "https://ai.test", "api_key": "secret"},
+                "mail": {
+                    "account": "agent@test",
+                    "password": "secret",
+                    "imap_server": "imap.test",
+                    "imap_port": 993,
+                    "smtp_server": "smtp.test",
+                    "smtp_port": 465,
+                    "poll_interval": 300,
+                },
+                "ai": {
+                    "provider": "test",
+                    "model": "test-model",
+                    "api_base": "https://ai.test",
+                    "api_key": "secret",
+                },
                 "rag": {"mode": "lexical", "top_k": 3, "min_confidence": 0.5},
                 "multimodal": {"enabled": True},
             },
@@ -64,11 +84,14 @@ class MultimodalApiTests(unittest.TestCase):
         )
         self.app = create_app(agent, review, knowledge, True)
         self.client = self.app.test_client()
-        setup = self.client.post("/api/auth/setup", json={
-            "username": "admin",
-            "password": "SecureAdmin!2026",
-            "confirm_password": "SecureAdmin!2026",
-        })
+        setup = self.client.post(
+            "/api/auth/setup",
+            json={
+                "username": "admin",
+                "password": "SecureAdmin!2026",
+                "confirm_password": "SecureAdmin!2026",
+            },
+        )
         self.assertEqual(setup.status_code, 201)
         self.auth_headers = {"X-CSRF-Token": setup.get_json()["csrf_token"]}
 
@@ -77,14 +100,16 @@ class MultimodalApiTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_database_round_trips_media_manifest_and_multimodal_trace(self):
-        manifest = [{
-            "media_id": "img1",
-            "filename": "fault.jpg",
-            "content_type": "image/jpeg",
-            "source": "attachment",
-            "path": str(self.temp_root / "media" / "fault.jpg"),
-            "size_bytes": 10,
-        }]
+        manifest = [
+            {
+                "media_id": "img1",
+                "filename": "fault.jpg",
+                "content_type": "image/jpeg",
+                "source": "attachment",
+                "path": str(self.temp_root / "media" / "fault.jpg"),
+                "size_bytes": 10,
+            }
+        ]
         trace = {
             "summary": "The port indicator appears off.",
             "product_identifiers": ["GS105"],
@@ -100,26 +125,34 @@ class MultimodalApiTests(unittest.TestCase):
         self.assertEqual(self.db.parse_multimodal_trace(row), trace)
 
     def test_mail_detail_includes_media_and_multimodal_trace(self):
-        self.db.save_media_manifest("m1", [{
-            "media_id": "img1",
-            "filename": "fault.jpg",
-            "content_type": "image/jpeg",
-            "source": "attachment",
-            "path": str(self.temp_root / "media" / "fault.jpg"),
-            "size_bytes": 10,
-        }])
-        self.db.save_multimodal_trace("m1", {
-            "summary": "The port indicator appears off.",
-            "product_identifiers": ["GS105"],
-            "model_numbers": ["GS105"],
-            "device_ids": ["ID-7788"],
-            "port_composition": ["5 x RJ45 Gigabit Ethernet"],
-            "versions": ["Ver: 2.1"],
-            "switch_management_type": "unmanaged",
-            "label_text": ["Unmanaged Switch GS105 Ver: 2.1"],
-            "risk_signals": [],
-            "confidence": 0.8,
-        })
+        self.db.save_media_manifest(
+            "m1",
+            [
+                {
+                    "media_id": "img1",
+                    "filename": "fault.jpg",
+                    "content_type": "image/jpeg",
+                    "source": "attachment",
+                    "path": str(self.temp_root / "media" / "fault.jpg"),
+                    "size_bytes": 10,
+                }
+            ],
+        )
+        self.db.save_multimodal_trace(
+            "m1",
+            {
+                "summary": "The port indicator appears off.",
+                "product_identifiers": ["GS105"],
+                "model_numbers": ["GS105"],
+                "device_ids": ["ID-7788"],
+                "port_composition": ["5 x RJ45 Gigabit Ethernet"],
+                "versions": ["Ver: 2.1"],
+                "switch_management_type": "unmanaged",
+                "label_text": ["Unmanaged Switch GS105 Ver: 2.1"],
+                "risk_signals": [],
+                "confidence": 0.8,
+            },
+        )
 
         response = self.client.get("/api/mails/m1", headers=self.auth_headers)
 
@@ -135,19 +168,27 @@ class MultimodalApiTests(unittest.TestCase):
         self.assertEqual(payload["multimodal"]["label_text"], ["Unmanaged Switch GS105 Ver: 2.1"])
 
     def test_mail_detail_includes_decision_and_attachment_manifest(self):
-        self.db.save_decision_trace("m1", {
-            "action": "draft_ready",
-            "blocking_reasons": ["semi_auto_mode"],
-            "local_knowledge_hits": 2,
-        })
-        self.db.save_attachment_manifest("m1", [{
-            "attachment_id": "report-1",
-            "filename": "diagnosis.txt",
-            "content_type": "text/plain",
-            "size_bytes": 24,
-            "extraction_status": "extracted",
-            "extracted_text": "link state disconnected",
-        }])
+        self.db.save_decision_trace(
+            "m1",
+            {
+                "action": "draft_ready",
+                "blocking_reasons": ["semi_auto_mode"],
+                "local_knowledge_hits": 2,
+            },
+        )
+        self.db.save_attachment_manifest(
+            "m1",
+            [
+                {
+                    "attachment_id": "report-1",
+                    "filename": "diagnosis.txt",
+                    "content_type": "text/plain",
+                    "size_bytes": 24,
+                    "extraction_status": "extracted",
+                    "extracted_text": "link state disconnected",
+                }
+            ],
+        )
 
         response = self.client.get("/api/mails/m1", headers=self.auth_headers)
 
@@ -161,17 +202,20 @@ class MultimodalApiTests(unittest.TestCase):
         attachment_dir.mkdir(parents=True)
         attachment_path = attachment_dir / "diagnosis.txt"
         attachment_path.write_bytes(b"link state disconnected")
-        self.db.save_attachment_manifest("m1", [{
-            "attachment_id": "report-1",
-            "filename": "diagnosis.txt",
-            "content_type": "text/plain",
-            "path": str(attachment_path),
-            "size_bytes": 23,
-        }])
-
-        response = self.client.get(
-            "/api/mails/m1/attachments/report-1", headers=self.auth_headers
+        self.db.save_attachment_manifest(
+            "m1",
+            [
+                {
+                    "attachment_id": "report-1",
+                    "filename": "diagnosis.txt",
+                    "content_type": "text/plain",
+                    "path": str(attachment_path),
+                    "size_bytes": 23,
+                }
+            ],
         )
+
+        response = self.client.get("/api/mails/m1/attachments/report-1", headers=self.auth_headers)
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data, b"link state disconnected")
@@ -185,20 +229,23 @@ class MultimodalApiTests(unittest.TestCase):
         listed_path.write_bytes(b"listed")
         outside_path = self.temp_root / "outside.txt"
         outside_path.write_bytes(b"outside")
-        self.db.save_attachment_manifest("m1", [{
-            "attachment_id": "outside-1",
-            "filename": "outside.txt",
-            "content_type": "text/plain",
-            "path": str(outside_path),
-            "size_bytes": 7,
-        }])
+        self.db.save_attachment_manifest(
+            "m1",
+            [
+                {
+                    "attachment_id": "outside-1",
+                    "filename": "outside.txt",
+                    "content_type": "text/plain",
+                    "path": str(outside_path),
+                    "size_bytes": 7,
+                }
+            ],
+        )
 
         unlisted = self.client.get(
             "/api/mails/m1/attachments/not-listed", headers=self.auth_headers
         )
-        outside = self.client.get(
-            "/api/mails/m1/attachments/outside-1", headers=self.auth_headers
-        )
+        outside = self.client.get("/api/mails/m1/attachments/outside-1", headers=self.auth_headers)
 
         self.assertEqual(unlisted.status_code, 404)
         self.assertEqual(outside.status_code, 404)
@@ -208,14 +255,19 @@ class MultimodalApiTests(unittest.TestCase):
         directory.mkdir(parents=True)
         media_path = directory / "fault.jpg"
         media_path.write_bytes(b"image")
-        self.db.save_media_manifest("m1", [{
-            "media_id": "img1",
-            "filename": "fault.jpg",
-            "content_type": "image/jpeg",
-            "source": "attachment",
-            "path": str(media_path),
-            "size_bytes": 5,
-        }])
+        self.db.save_media_manifest(
+            "m1",
+            [
+                {
+                    "media_id": "img1",
+                    "filename": "fault.jpg",
+                    "content_type": "image/jpeg",
+                    "source": "attachment",
+                    "path": str(media_path),
+                    "size_bytes": 5,
+                }
+            ],
+        )
 
         response = self.client.get("/api/mails/m1/media/img1", headers=self.auth_headers)
 

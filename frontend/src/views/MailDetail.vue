@@ -15,12 +15,12 @@
             <p class="mail-meta">
               <span>发件人: {{ mail.sender }}</span>
               <span style="margin: 0 12px">|</span>
-              <span>{{ formatTime(mail.received_at) }}</span>
+              <span>{{ formatMailTime(mail.received_at, true) }}</span>
             </p>
           </div>
           <el-tag :type="getStatusType(mail.status)" size="large">
             {{ getStatusLabel(mail.status) }}
-            <span v-if="mail.intent"> · {{ mail.intent }}</span>
+            <span v-if="mail.intent">· {{ mail.intent }}</span>
           </el-tag>
         </div>
       </el-card>
@@ -91,17 +91,32 @@
             {{ decision.used_web_search ? '已使用' : '未使用' }}
           </el-descriptions-item>
           <el-descriptions-item label="媒体 / 附件">
-            {{ Number(decision.media_count ?? media.length) }} / {{ Number(decision.attachment_count ?? attachments.length) }}
+            {{ Number(decision.media_count ?? media.length) }} /
+            {{ Number(decision.attachment_count ?? attachments.length) }}
           </el-descriptions-item>
           <el-descriptions-item label="阻断原因" :span="2">
             <div class="tag-list">
-              <el-tag v-for="reason in decision.blocking_reasons || []" :key="reason" type="warning" size="small">{{ reason }}</el-tag>
+              <el-tag
+                v-for="reason in decision.blocking_reasons || []"
+                :key="reason"
+                type="warning"
+                size="small"
+              >
+                {{ reason }}
+              </el-tag>
               <span v-if="!(decision.blocking_reasons || []).length" class="muted">无</span>
             </div>
           </el-descriptions-item>
           <el-descriptions-item label="信号" :span="2">
             <div class="tag-list">
-              <el-tag v-for="signal in decision.signals || []" :key="signal" type="info" size="small">{{ signal }}</el-tag>
+              <el-tag
+                v-for="signal in decision.signals || []"
+                :key="signal"
+                type="info"
+                size="small"
+              >
+                {{ signal }}
+              </el-tag>
               <span v-if="!(decision.signals || []).length" class="muted">无</span>
             </div>
           </el-descriptions-item>
@@ -120,12 +135,16 @@
           <div v-for="item in attachments" :key="item.attachment_id" class="attachment-item">
             <div class="attachment-main">
               <strong>{{ item.filename }}</strong>
-              <small>{{ item.content_type || '未知类型' }} · {{ formatSize(item.size_bytes) }}</small>
+              <small>
+                {{ item.content_type || '未知类型' }} · {{ formatSize(item.size_bytes) }}
+              </small>
             </div>
             <el-tag size="small" :type="attachmentStatusType(item.extraction_status)">
               {{ attachmentStatusLabel(item.extraction_status) }}
             </el-tag>
-            <el-link :href="attachmentDownloadUrl(item)" target="_blank" type="primary">下载</el-link>
+            <el-link :href="attachmentDownloadUrl(item)" target="_blank" type="primary">
+              下载
+            </el-link>
             <p class="attachment-preview">{{ item.extracted_text || '未提取文本内容' }}</p>
           </div>
         </div>
@@ -137,7 +156,13 @@
           <div class="card-header">
             <span class="section-index">03</span>
             <h3>图片与视频识别</h3>
-            <small>{{ multimodal.confidence !== undefined ? `置信度 ${Math.round((multimodal.confidence || 0) * 100)}%` : '待审核参考' }}</small>
+            <small>
+              {{
+                multimodal.confidence !== undefined
+                  ? `置信度 ${Math.round((multimodal.confidence || 0) * 100)}%`
+                  : '待审核参考'
+              }}
+            </small>
           </div>
         </template>
 
@@ -164,12 +189,7 @@
               <div v-for="group in visualGroups" :key="group.label" class="signal-group">
                 <span>{{ group.label }}</span>
                 <div>
-                  <el-tag
-                    v-for="item in group.items"
-                    :key="item"
-                    :type="group.type"
-                    size="small"
-                  >
+                  <el-tag v-for="item in group.items" :key="item" :type="group.type" size="small">
                     {{ item }}
                   </el-tag>
                   <small v-if="!group.items.length">暂无</small>
@@ -205,7 +225,13 @@
               <div class="card-header">
                 <span class="section-index">{{ hasMultimodalData ? '04' : '03' }}</span>
                 <h3>知识依据</h3>
-                <small>{{ retrieval.mode === 'web_search_fallback' ? '本地知识不足时采用的外部通用参考' : '本地知识置信度阈值 ≥ 65%' }}</small>
+                <small>
+                  {{
+                    retrieval.mode === 'web_search_fallback'
+                      ? '本地知识不足时采用的外部通用参考'
+                      : '本地知识置信度阈值 ≥ 65%'
+                  }}
+                </small>
               </div>
             </template>
 
@@ -222,12 +248,23 @@
                 <div class="evidence-header">
                   <div>
                     <strong>{{ hit.section || hit.source }}</strong>
-                    <a v-if="hit.external" class="evidence-link" :href="hit.source" target="_blank" rel="noopener noreferrer">{{ hit.source }}</a>
+                    <a
+                      v-if="hit.external"
+                      class="evidence-link"
+                      :href="hit.source"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {{ hit.source }}
+                    </a>
                     <small v-else>{{ hit.source }}</small>
                   </div>
-                  <el-tag :type="hit.external ? 'warning' : 'success'">{{ hit.external ? '外部通用参考' : `${Math.round((hit.score || 0) * 100)}%` }}</el-tag>
+                  <el-tag :type="hit.external ? 'warning' : 'success'">
+                    {{ hit.external ? '外部通用参考' : `${Math.round((hit.score || 0) * 100)}%` }}
+                  </el-tag>
                 </div>
-                <el-progress v-if="!hit.external"
+                <el-progress
+                  v-if="!hit.external"
                   :percentage="Math.round((hit.score || 0) * 100)"
                   :show-text="false"
                   :stroke-width="6"
@@ -282,10 +319,7 @@
 
               <el-divider />
 
-              <el-popconfirm
-                title="确认永久删除此邮件及草稿？"
-                @confirm="handleDelete"
-              >
+              <el-popconfirm title="确认永久删除此邮件及草稿？" @confirm="handleDelete">
                 <template #reference>
                   <el-button type="danger" text style="width: 100%">
                     <el-icon><Delete /></el-icon>
@@ -314,6 +348,7 @@ import {
   VideoCamera
 } from '@element-plus/icons-vue'
 import { mailApi } from '@/api/mail'
+import { getStatusLabel, getStatusType, formatMailTime } from '@/utils/mailDisplay'
 
 const router = useRouter()
 const route = useRoute()
@@ -345,8 +380,16 @@ const hasMultimodalData = computed(() => {
 const visualGroups = computed(() => {
   const data = multimodal.value || {}
   return [
-    { label: '交换机类型', items: [switchTypeLabel(data.switch_management_type)].filter(Boolean), type: switchTypeTag(data.switch_management_type) },
-    { label: '型号', items: [...(data.model_numbers || []), ...(data.product_identifiers || [])], type: 'success' },
+    {
+      label: '交换机类型',
+      items: [switchTypeLabel(data.switch_management_type)].filter(Boolean),
+      type: switchTypeTag(data.switch_management_type)
+    },
+    {
+      label: '型号',
+      items: [...(data.model_numbers || []), ...(data.product_identifiers || [])],
+      type: 'success'
+    },
     { label: '设备 ID', items: data.device_ids || [], type: 'info' },
     { label: '端口组成', items: data.port_composition || [], type: 'info' },
     { label: 'Ver', items: data.versions || [], type: 'info' },
@@ -371,45 +414,6 @@ const switchTypeTag = (type) => {
   return ''
 }
 
-const statusLabels = {
-  draft_ready: '待审核',
-  replied: '已发送',
-  escalated: '转人工',
-  rejected: '已拒绝',
-  failed: '失败',
-  pending: '处理中',
-  skipped_self: '已跳过'
-}
-
-const getStatusLabel = (status) => statusLabels[status] || status
-
-const getStatusType = (status) => {
-  const typeMap = {
-    draft_ready: 'warning',
-    replied: 'success',
-    escalated: 'info',
-    rejected: 'danger',
-    failed: 'danger',
-    pending: '',
-    skipped_self: 'info'
-  }
-  return typeMap[status] || ''
-}
-
-const formatTime = (time) => {
-  if (!time) return '—'
-  const parsed = new Date(String(time).replace(' ', 'T'))
-  if (Number.isNaN(parsed.getTime())) return time
-  return parsed.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit'
-  })
-}
-
 const loadDetail = async () => {
   loading.value = true
   try {
@@ -421,6 +425,7 @@ const loadDetail = async () => {
     }
     const data = await mailApi.getDetail(messageId)
     mail.value = data.mail
+    // 草稿使用独立的编辑状态，审核时可随时对照未改动的客户原文。
     draftBody.value = data.draft_body || ''
     retrieval.value = data.retrieval || {}
     media.value = data.media || []
@@ -454,17 +459,14 @@ const handleApprove = async () => {
   }
 
   try {
-    await ElMessageBox.confirm(
-      `确认发送给 ${mail.value.sender}？`,
-      '确认操作',
-      {
-        confirmButtonText: '确认发送',
-        cancelButtonText: '取消',
-        type: 'warning'
-      }
-    )
+    await ElMessageBox.confirm(`确认发送给 ${mail.value.sender}？`, '确认操作', {
+      confirmButtonText: '确认发送',
+      cancelButtonText: '取消',
+      type: 'warning'
+    })
 
     approving.value = true
+    // 审批时一并提交编辑框的最新正文，用户无需先单独保存草稿。
     await mailApi.approve(mail.value.message_id, draftBody.value)
     ElMessage.success('邮件已成功发送')
     router.push('/mails')
@@ -521,6 +523,7 @@ const attachmentDownloadUrl = (item) => {
   return mailApi.attachmentUrl(mail.value?.message_id, item.attachment_id)
 }
 
+// 视频关键帧本身是图片，先按来源识别，避免把它标为普通图片附件。
 const mediaLabel = (item) => {
   if (item.source === 'video_frame') return '视频关键帧'
   if (item.source === 'inline_cid') return '正文内嵌图片'
@@ -536,25 +539,28 @@ const formatSize = (size) => {
   return `${value} B`
 }
 
-const decisionActionLabel = (action) => ({
-  auto_sent: '已自动发送',
-  draft_ready: '待审核',
-  escalated: '转人工',
-  skipped_self: '已跳过'
-}[action] || getStatusLabel(action))
+const decisionActionLabel = (action) =>
+  ({
+    auto_sent: '已自动发送',
+    draft_ready: '待审核',
+    escalated: '转人工',
+    skipped_self: '已跳过'
+  })[action] || getStatusLabel(action)
 
-const attachmentStatusLabel = (status) => ({
-  extracted: '已提取',
-  metadata_only: '仅元数据',
-  extraction_failed: '提取失败',
-  not_extracted: '未提取'
-}[status] || '未提取')
+const attachmentStatusLabel = (status) =>
+  ({
+    extracted: '已提取',
+    metadata_only: '仅元数据',
+    extraction_failed: '提取失败',
+    not_extracted: '未提取'
+  })[status] || '未提取'
 
-const attachmentStatusType = (status) => ({
-  extracted: 'success',
-  extraction_failed: 'danger',
-  metadata_only: 'info'
-}[status] || 'warning')
+const attachmentStatusType = (status) =>
+  ({
+    extracted: 'success',
+    extraction_failed: 'danger',
+    metadata_only: 'info'
+  })[status] || 'warning'
 
 onMounted(() => {
   loadDetail()
@@ -846,17 +852,49 @@ onMounted(() => {
   top: 20px;
 }
 @media (max-width: 760px) {
-  .mail-header { align-items: flex-start; flex-direction: column; }
-  .mail-meta span { display: block; margin: 4px 0 !important; overflow-wrap: anywhere; }
-  .comparison-row .el-col, .action-row .el-col { margin-bottom: 16px; }
-  .mail-body, .draft-editor :deep(textarea) { min-height: 280px !important; }
-  .card-header { flex-wrap: wrap; }
-  .card-header small { width: 100%; margin-left: 40px; overflow-wrap: anywhere; }
-  .multimodal-grid { grid-template-columns: 1fr; }
-  .decision-details :deep(.el-descriptions__cell) { display: block; }
-  .attachment-item { grid-template-columns: minmax(0, 1fr) auto; }
-  .attachment-item .el-link { justify-self: end; }
-  .signal-group { grid-template-columns: 1fr; gap: 6px; }
-  .action-card { position: static; }
+  .mail-header {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .mail-meta span {
+    display: block;
+    margin: 4px 0 !important;
+    overflow-wrap: anywhere;
+  }
+  .comparison-row .el-col,
+  .action-row .el-col {
+    margin-bottom: 16px;
+  }
+  .mail-body,
+  .draft-editor :deep(textarea) {
+    min-height: 280px !important;
+  }
+  .card-header {
+    flex-wrap: wrap;
+  }
+  .card-header small {
+    width: 100%;
+    margin-left: 40px;
+    overflow-wrap: anywhere;
+  }
+  .multimodal-grid {
+    grid-template-columns: 1fr;
+  }
+  .decision-details :deep(.el-descriptions__cell) {
+    display: block;
+  }
+  .attachment-item {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .attachment-item .el-link {
+    justify-self: end;
+  }
+  .signal-group {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+  .action-card {
+    position: static;
+  }
 }
 </style>

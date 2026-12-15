@@ -1,4 +1,5 @@
 """Safe local storage and bounded text extraction for ordinary email attachments."""
+
 import hashlib
 import re
 from dataclasses import dataclass, field
@@ -55,6 +56,7 @@ class AttachmentStorage:
                 continue
 
             target = self._unique_path(message_dir, item.filename, item.attachment_id)
+            # 先保留原件。即使正文提取失败，审核人员仍可从附件清单中下载文件。
             target.write_bytes(item.data)
             extracted_text, status, extraction_error = self._extract(item, target)
             stored.append(
@@ -104,6 +106,7 @@ class AttachmentStorage:
         stem = Path(clean).stem[:80] or "attachment"
         suffix = Path(clean).suffix.lower()[:10] or ".bin"
         item_digest = hashlib.sha256(str(attachment_id).encode("utf-8")).hexdigest()[:8]
+        # 同一封邮件可能有多个同名附件，文件名附加附件 ID 的摘要以区分。
         target = (directory / f"{stem}-{item_digest}{suffix}").resolve()
         if directory.resolve() not in target.parents:
             raise ValueError("附件文件路径越界")
@@ -129,6 +132,7 @@ class AttachmentStorage:
                     "utf-8", errors="replace"
                 )
             else:
+                # 未支持的格式只登记元数据，和解析器执行失败分开记录。
                 return "", "metadata_only", ""
         except Exception as exc:
             return "", "extraction_failed", str(exc)
@@ -199,6 +203,7 @@ class AttachmentStorage:
     def _extract_xlsx(path: Path, max_chars: int) -> str:
         from openpyxl import load_workbook
 
+        # 只读取表格中已保存的值。公式单元格若没有缓存结果，在这里会读到空值。
         workbook = load_workbook(str(path), read_only=True, data_only=True)
         try:
             rows = []
@@ -223,6 +228,7 @@ class AttachmentStorage:
 def format_attachment_context(stored: list[StoredAttachment], max_chars: int) -> str:
     if max_chars <= 0:
         return ""
+    # 单个文件的提取限额和整封邮件的上下文限额分别生效。
     parts = []
     for item in stored:
         if not item.extracted_text:

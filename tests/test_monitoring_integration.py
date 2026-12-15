@@ -1,4 +1,3 @@
-import asyncio
 import sys
 import tempfile
 import unittest
@@ -48,9 +47,7 @@ class MonitoringIntegrationTests(unittest.IsolatedAsyncioTestCase):
             return "ok"
 
         with patch("email_agent.application.email_service.asyncio.sleep", new=AsyncMock()):
-            result = await agent._retry_async(
-                operation, "AI 意图分析", health_operation="intent"
-            )
+            result = await agent._retry_async(operation, "AI 意图分析", health_operation="intent")
 
         self.assertEqual(result, "ok")
         self.assertEqual(attempts, 3)
@@ -66,7 +63,9 @@ class MonitoringIntegrationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError) as raised:
                 agent._retry(
                     lambda: (_ for _ in ()).throw(ValueError("private body")),
-                    "AI 回复生成", attempts=2, health_operation="reply",
+                    "AI 回复生成",
+                    attempts=2,
+                    health_operation="reply",
                 )
 
         self.assertIsInstance(raised.exception.__cause__, ValueError)
@@ -75,9 +74,7 @@ class MonitoringIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private body", str(agent.health_reporter.calls[0]))
 
     async def test_mail_poll_reports_success_and_heartbeat(self):
-        fetcher = SimpleNamespace(
-            connect_async=AsyncMock(), disconnect_async=AsyncMock()
-        )
+        fetcher = SimpleNamespace(connect_async=AsyncMock(), disconnect_async=AsyncMock())
         agent = object.__new__(EmailAgent)
         agent.logger = Mock()
         agent.health_reporter = FakeHealthReporter()
@@ -126,9 +123,7 @@ class MonitoringIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_heartbeat_storage_failure_does_not_stop_mail_processing(self):
-        fetcher = SimpleNamespace(
-            connect_async=AsyncMock(), disconnect_async=AsyncMock()
-        )
+        fetcher = SimpleNamespace(connect_async=AsyncMock(), disconnect_async=AsyncMock())
         broken_store = SimpleNamespace(
             start_heartbeat=Mock(side_effect=RuntimeError("database unavailable")),
             finish_heartbeat=Mock(side_effect=RuntimeError("database unavailable")),
@@ -156,9 +151,7 @@ class MonitoringIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_multimodal_reports_only_final_observation_without_diagnostics(self):
         agent = object.__new__(EmailAgent)
-        agent.config = {
-            "multimodal": {"enabled": True, "provider": "deepseek"}
-        }
+        agent.config = {"multimodal": {"enabled": True, "provider": "deepseek"}}
         agent.health_reporter = FakeHealthReporter()
         agent.media_storage = SimpleNamespace(
             save=Mock(return_value=([SimpleNamespace()], [])),
@@ -171,20 +164,18 @@ class MonitoringIntegrationTests(unittest.IsolatedAsyncioTestCase):
         agent.multimodal_analyzer = SimpleNamespace(
             analyze_async=AsyncMock(return_value=observation)
         )
-        agent.db = SimpleNamespace(
-            save_media_manifest=Mock(), save_multimodal_trace=Mock()
-        )
+        agent.db = SimpleNamespace(save_media_manifest=Mock(), save_multimodal_trace=Mock())
         email = SimpleNamespace(
-            message_id="m1", subject="private subject", body_text="private body",
+            message_id="m1",
+            subject="private subject",
+            body_text="private body",
             media=[SimpleNamespace()],
         )
 
         await agent._prepare_multimodal_async(email)
 
         self.assertEqual(len(agent.health_reporter.calls), 1)
-        self.assertEqual(
-            agent.health_reporter.calls[0][:3], ("failure", "multimodal", "analysis")
-        )
+        self.assertEqual(agent.health_reporter.calls[0][:3], ("failure", "multimodal", "analysis"))
         self.assertNotIn("private", str(agent.health_reporter.calls[0]))
 
     def test_knowledge_rebuild_reports_one_final_outcome(self):
@@ -218,9 +209,7 @@ class MonitoringIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     return SimpleNamespace(errors=[])
 
             retriever = Retriever()
-            service = KnowledgeService(
-                Path(root), retriever, health_reporter=reporter
-            )
+            service = KnowledgeService(Path(root), retriever, health_reporter=reporter)
 
             with self.assertRaises(RuntimeError):
                 service.upload([Upload()])

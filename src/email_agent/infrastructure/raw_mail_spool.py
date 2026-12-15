@@ -1,4 +1,5 @@
 """Atomic local storage for raw RFC 822 messages."""
+
 import hashlib
 import os
 import re
@@ -31,6 +32,7 @@ class RawMailSpool:
         month_dir = self.root / self.clock().strftime("%Y-%m")
         month_dir.mkdir(parents=True, exist_ok=True)
         target = month_dir / f"{safe_id}.eml"
+        # 临时文件和目标文件放在同一目录，写入并刷盘后再原子替换，避免读到半封邮件。
         temporary = month_dir / f".{safe_id}.{uuid.uuid4().hex}.tmp"
         try:
             with temporary.open("xb") as handle:
@@ -57,6 +59,7 @@ class RawMailSpool:
 
     def cleanup_orphans(self, referenced_paths, grace_seconds: int) -> list[str]:
         referenced = {str(self._validated_path(path)) for path in referenced_paths}
+        # 留出从原文落盘到任务登记的时间，避免清理过程误删刚收到的邮件。
         cutoff = self.clock().timestamp() - max(0, int(grace_seconds))
         deleted = []
         if not self.root.exists():

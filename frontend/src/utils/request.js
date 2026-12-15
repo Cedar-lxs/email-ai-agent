@@ -2,35 +2,36 @@ import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import router from '@/router'
 
-
 const request = axios.create({
   baseURL: '/api',
   timeout: 30000,
   withCredentials: true
 })
 
-const readCookie = name => {
+const readCookie = (name) => {
   const prefix = `${name}=`
-  const item = document.cookie.split('; ').find(value => value.startsWith(prefix))
+  const item = document.cookie.split('; ').find((value) => value.startsWith(prefix))
   return item ? decodeURIComponent(item.slice(prefix.length)) : ''
 }
 
 request.interceptors.request.use(
-  config => {
+  (config) => {
     const method = (config.method || 'get').toLowerCase()
+    // 写操作需同时携带会话 Cookie 和与当前会话配对的 CSRF 令牌。
     if (!['get', 'head', 'options'].includes(method)) {
       const csrfToken = readCookie('email_agent_csrf')
       if (csrfToken) config.headers['X-CSRF-Token'] = csrfToken
     }
     return config
   },
-  error => {
+  (error) => {
     return Promise.reject(error)
   }
 )
 
 request.interceptors.response.use(
-  response => {
+  (response) => {
+    // 代理配置错误时，接口可能返回状态码为 200 的 HTML 首页。先校验类型再交给页面。
     const contentType = response.headers?.['content-type'] || ''
     if (!contentType.includes('application/json')) {
       ElMessage.error('后端接口版本不匹配，请重启后端服务后刷新页面')
@@ -38,11 +39,12 @@ request.interceptors.response.use(
     }
     return response.data
   },
-  error => {
+  (error) => {
     if (error.response) {
       const { status, data } = error.response
-      
-      const publicAuthRequest = ['/auth/login', '/auth/setup', '/auth/password'].some(path =>
+
+      // 登录或改密时，401 也可能表示密码错误。保留当前表单，避免误跳转到登录页。
+      const publicAuthRequest = ['/auth/login', '/auth/setup', '/auth/password'].some((path) =>
         error.config?.url?.includes(path)
       )
       if (status === 401 && !publicAuthRequest) {
@@ -62,7 +64,7 @@ request.interceptors.response.use(
     } else {
       ElMessage.error(error.message || '网络错误，请确认后端服务已启动')
     }
-    
+
     return Promise.reject(error)
   }
 )

@@ -1,8 +1,21 @@
 """Build concise, safe records of email processing decisions."""
 
 _BUSINESS_INTENT_TERMS = (
-    "business", "order", "quote", "price", "refund", "return", "warranty",
-    "业务", "订单", "报价", "价格", "退款", "退货", "保修", "投诉",
+    "business",
+    "order",
+    "quote",
+    "price",
+    "refund",
+    "return",
+    "warranty",
+    "业务",
+    "订单",
+    "报价",
+    "价格",
+    "退款",
+    "退货",
+    "保修",
+    "投诉",
 )
 _ACTIONS = {"auto_sent", "draft_ready", "escalated", "failed", "skipped_self", "unknown"}
 _MODES = {"semi_auto", "full_auto", "unknown"}
@@ -63,6 +76,7 @@ def build_decision_trace(
     signals: list[str] | None = None,
 ) -> dict:
     """Return a compact decision trace from explicit, non-sensitive inputs."""
+    # 只记录约定的分类值，未知内容统一归为 unknown，避免把模型自由文本写入决策记录。
     action = _enum(action, _ACTIONS)
     mode = _enum(mode, _MODES)
     known_intent_set = set(known_intents or [])
@@ -72,6 +86,7 @@ def build_decision_trace(
         intent = "unknown"
     sentiment = _enum(sentiment, _SENTIMENTS)
     urgency = _enum(urgency, _URGENCIES)
+    # 在调用方给出的原因上补全模式和业务限制，输出时按首次出现的顺序去重。
     reasons = list(blocking_reasons or [])
     if action == "draft_ready" and mode == "semi_auto":
         reasons.append("semi_auto_mode")
@@ -91,6 +106,8 @@ def build_decision_trace(
         "used_web_search": used_web_search,
         "media_count": media_count,
         "attachment_count": attachment_count,
-        "blocking_reasons": list(dict.fromkeys(_enum(reason, _BLOCKING_REASONS) for reason in reasons)),
+        "blocking_reasons": list(
+            dict.fromkeys(_enum(reason, _BLOCKING_REASONS) for reason in reasons)
+        ),
         "signals": list(dict.fromkeys(_signal(signal) for signal in (signals or []))),
     }

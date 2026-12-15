@@ -3,17 +3,15 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from email_agent.infrastructure.database import EmailDB
 from email_agent.web.app import create_app
-
 
 STRONG_PASSWORD = "SecureAdmin!2026"
 NEW_PASSWORD = "SaferAdmin!2027"
@@ -41,6 +39,32 @@ class AuthSecurityTests(unittest.TestCase):
     @staticmethod
     def csrf_headers(response):
         return {"X-CSRF-Token": response.get_json()["csrf_token"]}
+
+    def test_private_api_routes_require_authentication(self):
+        """新增路由也必须在进入业务处理前拒绝未登录的请求。"""
+        public = {
+            ("GET", "/api/auth/status"),
+            ("POST", "/api/auth/setup"),
+            ("POST", "/api/auth/login"),
+        }
+        protected = set()
+        adapter = self.app.url_map.bind("localhost")
+        for rule in self.app.url_map.iter_rules():
+            if not rule.endpoint.startswith("api."):
+                continue
+            for method in rule.methods - {"HEAD", "OPTIONS"}:
+                if (method, rule.rule) in public:
+                    continue
+                url = adapter.build(
+                    rule.endpoint, {name: "sample" for name in rule.arguments}, method=method
+                )
+                with self.subTest(method=method, url=url):
+                    response = self.client.open(url, method=method)
+                    self.assertEqual(response.status_code, 401)
+                protected.add(rule.rule.split("/")[2])
+        self.assertTrue(
+            {"auth", "mails", "knowledge", "settings", "operations", "monitoring"} <= protected
+        )
 
     def test_first_run_requires_admin_setup_and_rejects_weak_password(self):
         status = self.client.get("/api/auth/status")
@@ -151,8 +175,11 @@ class AuthSecurityTests(unittest.TestCase):
         try:
             bad_setup = self.client.post(
                 "/api/auth/setup",
-                json={"username": 123, "password": STRONG_PASSWORD,
-                      "confirm_password": STRONG_PASSWORD},
+                json={
+                    "username": 123,
+                    "password": STRONG_PASSWORD,
+                    "confirm_password": STRONG_PASSWORD,
+                },
             )
         except Exception as exc:
             self.fail(f"setup raised instead of returning 400: {exc}")
@@ -174,11 +201,11 @@ class AuthSecurityTests(unittest.TestCase):
         session_cookie = self.client.get_cookie("email_agent_session")
         self.assertIsNotNone(session_cookie)
 
-        row = self.db.conn.execute(
-            "SELECT token_hash, expires_at FROM auth_sessions"
-        ).fetchone()
+        row = self.db.conn.execute("SELECT token_hash, expires_at FROM auth_sessions").fetchone()
         self.assertNotEqual(row["token_hash"], session_cookie.value)
-        self.assertEqual(row["token_hash"], hashlib.sha256(session_cookie.value.encode()).hexdigest())
+        self.assertEqual(
+            row["token_hash"], hashlib.sha256(session_cookie.value.encode()).hexdigest()
+        )
 
         second_app = create_app(SimpleNamespace(db=self.db), object(), object(), True)
         second_client = second_app.test_client()
@@ -200,9 +227,7 @@ class AuthSecurityTests(unittest.TestCase):
         self.assertEqual(missing.status_code, 403)
         self.assertEqual(self.client.get("/api/auth/verify").status_code, 200)
 
-        wrong = self.client.post(
-            "/api/auth/logout", headers={"X-CSRF-Token": "incorrect"}
-        )
+        wrong = self.client.post("/api/auth/logout", headers={"X-CSRF-Token": "incorrect"})
         self.assertEqual(wrong.status_code, 403)
 
         valid = self.client.post("/api/auth/logout", headers=self.csrf_headers(created))
@@ -233,16 +258,22 @@ class AuthSecurityTests(unittest.TestCase):
 
         wrong_current = self.client.post(
             "/api/auth/password",
-            json={"current_password": "WrongPassword!9", "new_password": NEW_PASSWORD,
-                  "confirm_password": NEW_PASSWORD},
+            json={
+                "current_password": "WrongPassword!9",
+                "new_password": NEW_PASSWORD,
+                "confirm_password": NEW_PASSWORD,
+            },
             headers=first_headers,
         )
         self.assertEqual(wrong_current.status_code, 401)
 
         changed = self.client.post(
             "/api/auth/password",
-            json={"current_password": STRONG_PASSWORD, "new_password": NEW_PASSWORD,
-                  "confirm_password": NEW_PASSWORD},
+            json={
+                "current_password": STRONG_PASSWORD,
+                "new_password": NEW_PASSWORD,
+                "confirm_password": NEW_PASSWORD,
+            },
             headers=first_headers,
         )
         self.assertEqual(changed.status_code, 200)

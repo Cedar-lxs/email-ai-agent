@@ -1,7 +1,6 @@
 import unittest
 from pathlib import Path
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -11,9 +10,7 @@ class StartScriptTests(unittest.TestCase):
         cls.script = (PROJECT_ROOT / "start.bat").read_text(encoding="utf-8")
         cls.script_lower = cls.script.lower()
         launcher_path = PROJECT_ROOT / "scripts" / "start_web.ps1"
-        cls.launcher = (
-            launcher_path.read_text(encoding="utf-8") if launcher_path.exists() else ""
-        )
+        cls.launcher = launcher_path.read_text(encoding="utf-8") if launcher_path.exists() else ""
         cls.launcher_lower = cls.launcher.lower()
 
     def test_starts_from_the_project_directory(self):

@@ -62,10 +62,7 @@ class DecisionAuditDatabaseTests(unittest.TestCase):
 
             db = EmailDB(str(db_path))
             try:
-                columns = {
-                    row[1]
-                    for row in db.conn.execute("PRAGMA table_info(processed_emails)")
-                }
+                columns = {row[1] for row in db.conn.execute("PRAGMA table_info(processed_emails)")}
                 self.assertIn("decision_trace", columns)
                 self.assertIn("attachment_manifest", columns)
                 row = db.get_email("legacy-1")

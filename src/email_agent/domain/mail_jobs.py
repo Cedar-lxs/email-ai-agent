@@ -1,4 +1,5 @@
-"""Durable inbound job and outbound delivery states."""
+"""收件任务与投递记录分别跟踪进度，避免把邮件处理完成误判为发送成功。"""
+
 from dataclasses import dataclass
 from enum import Enum
 
@@ -17,10 +18,16 @@ class JobStatus(str, Enum):
     SKIPPED_STALE = "skipped_stale"
 
 
+class DeliveryCancelledError(ValueError):
+    """准备中的投递已撤销。旧执行者必须停止，不得提交给 SMTP。"""
+
+
 class DeliveryStatus(str, Enum):
     PREPARED = "prepared"
     SENDING = "sending"
+    # 只表示 SMTP 服务器已接受邮件，无法据此判断收件人是否已收到或阅读。
     ACCEPTED = "accepted"
+    # 投递可能已发生。只有明确尚未发送的失败才归为 FAILED_SAFE。
     UNCERTAIN = "uncertain"
     FAILED_SAFE = "failed_safe"
     CANCELLED = "cancelled"
@@ -30,10 +37,12 @@ class DeliveryStatus(str, Enum):
 class MailboxCursor:
     account: str
     folder: str
+    # 同一账号和文件夹的 UIDVALIDITY 变化后，旧 UID 游标不再适用。
     uid_validity: str
     last_scanned_uid: int
 
 
+# 自动处理到此结束。待审核草稿和死信仍可由人工操作进入下一状态。
 TERMINAL_JOB_STATUSES = {
     JobStatus.DRAFT_READY,
     JobStatus.ESCALATED,
@@ -61,6 +70,7 @@ JOB_TRANSITIONS = {
         JobStatus.AWAITING_CONFIRMATION,
     },
     JobStatus.DRAFT_READY: {JobStatus.SEND_PREPARED},
+    # SMTP 已开始投递后，结果不明的邮件必须先确认，不能直接放回重试队列。
     JobStatus.SENDING: {JobStatus.SENT, JobStatus.AWAITING_CONFIRMATION},
     JobStatus.AWAITING_CONFIRMATION: {
         JobStatus.SEND_PREPARED,
@@ -89,6 +99,7 @@ DELIVERY_TRANSITIONS = {
 
 
 def require_transition(current, target, allowed) -> None:
+    # 业务层使用枚举，数据库保存字符串。先统一表示，再检查状态转换是否合法。
     current_value = current.value if isinstance(current, Enum) else str(current)
     target_value = target.value if isinstance(target, Enum) else str(target)
     allowed_values = {

@@ -1,4 +1,5 @@
 """Local storage for email media used by multimodal analysis."""
+
 import hashlib
 import re
 from pathlib import Path
@@ -30,7 +31,11 @@ class MediaStorage:
             if not self._is_supported(item):
                 errors.append(f"{item.filename} 媒体类型不支持：{item.content_type}")
                 continue
-            limit = self.max_image_bytes if item.content_type in self.IMAGE_TYPES else self.max_video_bytes
+            limit = (
+                self.max_image_bytes
+                if item.content_type in self.IMAGE_TYPES
+                else self.max_video_bytes
+            )
             size = item.size_bytes or len(item.data)
             if size > limit:
                 kind = "图片" if item.content_type in self.IMAGE_TYPES else "视频"
@@ -49,6 +54,7 @@ class MediaStorage:
                 metadata={"kind": "original", **item.metadata},
             )
             stored.append(original)
+            # 原视频保留在本地，抽出的图片另存并关联原视频 ID，供后续视觉分析。
             if item.content_type in self.VIDEO_TYPES:
                 frames, frame_errors = self._extract_video_frames(target, item.media_id)
                 stored.extend(frames)
@@ -96,7 +102,9 @@ class MediaStorage:
     def _is_supported(cls, item: EmailMedia) -> bool:
         return item.content_type in cls.IMAGE_TYPES | cls.VIDEO_TYPES
 
-    def _extract_video_frames(self, video_path: Path, media_id: str) -> tuple[list[StoredMedia], list[str]]:
+    def _extract_video_frames(
+        self, video_path: Path, media_id: str
+    ) -> tuple[list[StoredMedia], list[str]]:
         try:
             import cv2
         except Exception as exc:
@@ -109,8 +117,13 @@ class MediaStorage:
             if frame_count <= 0:
                 return [], ["视频关键帧提取失败：视频没有可读取帧"]
             count = max(1, self.video_frame_count)
-            positions = sorted({min(frame_count - 1, int(frame_count * (i + 1) / (count + 1)))
-                                for i in range(count)})
+            # 在视频时间轴上均匀取样。短视频可能多次落在同一帧，先去重再解码。
+            positions = sorted(
+                {
+                    min(frame_count - 1, int(frame_count * (i + 1) / (count + 1)))
+                    for i in range(count)
+                }
+            )
             frames = []
             for number, position in enumerate(positions, 1):
                 capture.set(cv2.CAP_PROP_POS_FRAMES, position)

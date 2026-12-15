@@ -1,4 +1,5 @@
 """Evaluate sanitized runtime signals against configured alert thresholds."""
+
 import logging
 from collections import Counter
 from dataclasses import asdict
@@ -20,9 +21,7 @@ class AlertEngine:
         "reminder_cooldown_minutes": 60,
         "recovery_consecutive_checks": 2,
     }
-    ACCESS_OR_QUOTA_CODES = {
-        "authentication_failed", "access_denied", "quota_exhausted"
-    }
+    ACCESS_OR_QUOTA_CODES = {"authentication_failed", "access_denied", "quota_exhausted"}
     TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S.%f"
 
     def __init__(self, monitoring_store, mail_job_store, config, clock=None, logger=None):
@@ -66,6 +65,7 @@ class AlertEngine:
     def _imap(self, now):
         events = self._events(now=now, component="imap", operation="ingest")
         failures = []
+        # 从最新事件向前统计，遇到非失败结果即结束本轮连续失败计数。
         for event in reversed(events):
             if event.get("outcome") != "failure":
                 break
@@ -96,6 +96,7 @@ class AlertEngine:
         reference = succeeded_at
         source = "last_success"
         if reference is None:
+            # 首次收信成功前，从监控首次启动开始计算宽限时间，避免刚部署就触发超时告警。
             monitor = self.monitoring_store.get_heartbeat("monitor") or {}
             reference = self._parse_time(
                 monitor.get("first_started_at") or monitor.get("started_at")
@@ -123,17 +124,14 @@ class AlertEngine:
 
     def _llm_failure_rate(self, now):
         window = int(self.config["llm_window_minutes"])
-        events = self._events(
-            now=now, component="llm", since=now - timedelta(minutes=window)
-        )
+        events = self._events(now=now, component="llm", since=now - timedelta(minutes=window))
         total = len(events)
         failures = [event for event in events if event.get("outcome") == "failure"]
         failure_rate = len(failures) / total if total else 0.0
+        # 同时检查请求量和失败比例，避免低流量时一次偶发失败就触发告警。
         min_requests = int(self.config["llm_min_requests"])
         threshold = float(self.config["llm_failure_rate"])
-        error_counts = Counter(
-            event.get("error_code") or "unexpected_error" for event in failures
-        )
+        error_counts = Counter(event.get("error_code") or "unexpected_error" for event in failures)
         primary_error = error_counts.most_common(1)[0][0] if error_counts else ""
         return RuleEvaluation(
             rule_key="llm.failure_rate",
@@ -163,13 +161,15 @@ class AlertEngine:
             provider_events = [event for event in events if event.get("provider") == provider]
             latest = provider_events[-1]
             access_events = [
-                event for event in provider_events
+                event
+                for event in provider_events
                 if event.get("outcome") == "failure"
                 and event.get("error_code") in self.ACCESS_OR_QUOTA_CODES
             ]
             success_events = [
                 event for event in provider_events if event.get("outcome") == "success"
             ]
+            # 按服务商分别判断恢复情况，后续超时等其他故障不能证明鉴权或额度问题已解决。
             last_access = access_events[-1] if access_events else None
             last_success = success_events[-1] if success_events else None
             active = bool(
@@ -180,23 +180,26 @@ class AlertEngine:
                 )
             )
             display_event = last_access if active else latest
-            evaluations.append(RuleEvaluation(
-                rule_key=f"api.access_or_quota.{provider}",
-                active=active,
-                severity="critical",
-                title=f"{provider} API 鉴权或额度异常",
-                summary=(
-                    f"{provider} API 需要检查鉴权或额度"
-                    if active else f"{provider} API 鉴权及额度状态正常"
-                ),
-                current_value={
-                    "provider": provider,
-                    "error_code": display_event.get("error_code", ""),
-                    "http_status": display_event.get("http_status"),
-                    "last_outcome": latest.get("outcome", ""),
-                },
-                threshold={"access_or_quota_error": True},
-            ))
+            evaluations.append(
+                RuleEvaluation(
+                    rule_key=f"api.access_or_quota.{provider}",
+                    active=active,
+                    severity="critical",
+                    title=f"{provider} API 鉴权或额度异常",
+                    summary=(
+                        f"{provider} API 需要检查鉴权或额度"
+                        if active
+                        else f"{provider} API 鉴权及额度状态正常"
+                    ),
+                    current_value={
+                        "provider": provider,
+                        "error_code": display_event.get("error_code", ""),
+                        "http_status": display_event.get("http_status"),
+                        "last_outcome": latest.get("outcome", ""),
+                    },
+                    threshold={"access_or_quota_error": True},
+                )
+            )
         return evaluations
 
     def _mail_counts(self, now):
@@ -205,6 +208,7 @@ class AlertEngine:
         oldest_minutes = counts.get("oldest_awaiting_minutes")
         count_threshold = int(self.config["smtp_awaiting_count"])
         age_threshold = int(self.config["smtp_awaiting_age_minutes"])
+        # 待确认数量和最久等待时间都达到阈值才告警，给管理员留出核实时间。
         smtp = RuleEvaluation(
             rule_key="smtp.awaiting_confirmation",
             active=(
@@ -267,9 +271,11 @@ class AlertEngine:
                 result = evaluator(now_value)
                 evaluations.extend(result if isinstance(result, list) else [result])
             except Exception as exc:
+                # 单条规则异常时跳过本次判断，其他规则仍可触发告警或确认恢复。
                 self.logger.warning(
                     "Alert rule evaluation failed for %s: %s",
-                    name, exc.__class__.__name__,
+                    name,
+                    exc.__class__.__name__,
                 )
         return evaluations
 
@@ -283,8 +289,10 @@ class AlertEngine:
                 recovery_checks=recovery_checks,
                 reminder_cooldown_minutes=cooldown,
             )
-            results.append({
-                "evaluation": asdict(evaluation),
-                "notification_ids": notification_ids,
-            })
+            results.append(
+                {
+                    "evaluation": asdict(evaluation),
+                    "notification_ids": notification_ids,
+                }
+            )
         return results

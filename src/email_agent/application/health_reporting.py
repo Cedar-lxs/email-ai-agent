@@ -1,4 +1,5 @@
 """Sanitized health reporting that never changes business outcomes."""
+
 import inspect
 import logging
 import time
@@ -6,7 +7,6 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, TypeVar
 
 import httpx
-
 
 T = TypeVar("T")
 
@@ -43,8 +43,10 @@ def classify_error(exc: Exception) -> ClassifiedError:
         code = "connection_error"
     elif isinstance(exc, httpx.HTTPStatusError):
         status = int(exc.response.status_code)
+        # 响应正文仅用于辨别错误类型，告警摘要使用预定义文案，避免带出服务返回的敏感内容。
         body = exc.response.text[:20000].casefold()
         quota_words = ("quota", "balance", "insufficient", "credit", "余额", "额度")
+        # HTTP 429 既可能表示限流，也可能表示额度不足，需结合响应正文区分。
         explicit_quota = any(word in body for word in quota_words)
         if status == 401:
             code, access_or_quota = "authentication_failed", True
@@ -81,61 +83,87 @@ class HealthReporter:
         try:
             self.store.record_event(*args, **kwargs)
         except Exception as exc:
-            self.logger.warning(
-                "Health event persistence failed: %s", exc.__class__.__name__
-            )
+            # 监控写入失败时仅记录异常类型，避免影响原有邮件处理结果。
+            self.logger.warning("Health event persistence failed: %s", exc.__class__.__name__)
 
-    def success(self, component: str, operation: str, *, provider: str = "",
-                metadata: dict | None = None) -> None:
-        self._record(
-            component, operation, "success", provider=provider, metadata=metadata
-        )
+    def success(
+        self, component: str, operation: str, *, provider: str = "", metadata: dict | None = None
+    ) -> None:
+        self._record(component, operation, "success", provider=provider, metadata=metadata)
 
-    def failure(self, component: str, operation: str, exc: Exception, *,
-                provider: str = "", metadata: dict | None = None) -> ClassifiedError:
+    def failure(
+        self,
+        component: str,
+        operation: str,
+        exc: Exception,
+        *,
+        provider: str = "",
+        metadata: dict | None = None,
+    ) -> ClassifiedError:
         classified = classify_error(exc)
         safe_metadata = dict(metadata or {})
         safe_metadata["error_class"] = exc.__class__.__name__
         self._record(
-            component, operation, "failure", provider=provider,
-            error_code=classified.code, http_status=classified.http_status,
+            component,
+            operation,
+            "failure",
+            provider=provider,
+            error_code=classified.code,
+            http_status=classified.http_status,
             metadata=safe_metadata,
         )
         return classified
 
-    def track(self, component: str, operation: str, callback: Callable[[], T], *,
-              provider: str = "") -> T:
+    def track(
+        self, component: str, operation: str, callback: Callable[[], T], *, provider: str = ""
+    ) -> T:
         started = time.monotonic()
         try:
             result = callback()
         except Exception as exc:
             self.failure(
-                component, operation, exc, provider=provider,
+                component,
+                operation,
+                exc,
+                provider=provider,
                 metadata={"duration_ms": round((time.monotonic() - started) * 1000)},
             )
             raise
+        # 拿到协程时业务操作还没有完成，需改用 track_async 等待结果再记录成功。
         if inspect.isawaitable(result):
             raise TypeError("track received an awaitable; use track_async")
         self.success(
-            component, operation, provider=provider,
+            component,
+            operation,
+            provider=provider,
             metadata={"duration_ms": round((time.monotonic() - started) * 1000)},
         )
         return result
 
-    async def track_async(self, component: str, operation: str,
-                          callback: Callable[[], Awaitable[T]], *,
-                          provider: str = "") -> T:
+    async def track_async(
+        self,
+        component: str,
+        operation: str,
+        callback: Callable[[], Awaitable[T]],
+        *,
+        provider: str = "",
+    ) -> T:
         started = time.monotonic()
         try:
             result = await callback()
         except Exception as exc:
             self.failure(
-                component, operation, exc, provider=provider,
+                component,
+                operation,
+                exc,
+                provider=provider,
                 metadata={"duration_ms": round((time.monotonic() - started) * 1000)},
             )
             raise
         self.success(
-            component, operation, provider=provider,
+            component,
+            operation,
+            provider=provider,
             metadata={"duration_ms": round((time.monotonic() - started) * 1000)},
         )
         return result

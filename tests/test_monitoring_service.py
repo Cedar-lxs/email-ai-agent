@@ -56,9 +56,12 @@ class MonitoringServiceTests(unittest.TestCase):
         self.engine = NoopEngine()
         self.notifier = FakeNotifier()
         self.service = MonitoringService(
-            self.engine, self.store, self.notifier,
+            self.engine,
+            self.store,
+            self.notifier,
             {"dashboard_base_url": "http://127.0.0.1:8765"},
-            clock=self.clock, worker_id="monitor-a",
+            clock=self.clock,
+            worker_id="monitor-a",
         )
 
     def tearDown(self):
@@ -96,8 +99,12 @@ class MonitoringServiceTests(unittest.TestCase):
     def test_unconfigured_channel_leaves_regular_notifications_pending(self):
         self.store.apply_evaluation(self.evaluation(), 2, 60)
         service = MonitoringService(
-            self.engine, self.store, FakeNotifier(configured=False), {},
-            clock=self.clock, worker_id="monitor-b",
+            self.engine,
+            self.store,
+            FakeNotifier(configured=False),
+            {},
+            clock=self.clock,
+            worker_id="monitor-b",
         )
 
         result = service.run_once()
@@ -105,31 +112,36 @@ class MonitoringServiceTests(unittest.TestCase):
         self.assertFalse(result["configured"])
         self.assertEqual(result["claimed"], 0)
         self.assertEqual(
-            self.db.conn.execute(
-                "SELECT status FROM alert_notifications"
-            ).fetchone()[0],
+            self.db.conn.execute("SELECT status FROM alert_notifications").fetchone()[0],
             "pending",
         )
 
     def test_disabled_monitoring_does_not_evaluate_or_send(self):
         self.store.apply_evaluation(self.evaluation(), 2, 60)
         service = MonitoringService(
-            self.engine, self.store, self.notifier, {"enabled": False},
-            clock=self.clock, worker_id="monitor-disabled",
+            self.engine,
+            self.store,
+            self.notifier,
+            {"enabled": False},
+            clock=self.clock,
+            worker_id="monitor-disabled",
         )
 
         result = service.run_once()
 
-        self.assertEqual(result, {
-            "ok": True,
-            "enabled": False,
-            "configured": False,
-            "evaluated": 0,
-            "claimed": 0,
-            "sent": 0,
-            "failed": 0,
-            "cleanup": {"health_events": 0, "notifications": 0},
-        })
+        self.assertEqual(
+            result,
+            {
+                "ok": True,
+                "enabled": False,
+                "configured": False,
+                "evaluated": 0,
+                "claimed": 0,
+                "sent": 0,
+                "failed": 0,
+                "cleanup": {"health_events": 0, "notifications": 0},
+            },
+        )
         self.assertEqual(self.engine.calls, 0)
         self.assertEqual(self.notifier.messages, [])
 
@@ -152,9 +164,12 @@ class MonitoringServiceTests(unittest.TestCase):
         self.store.apply_evaluation(self.evaluation(), 2, 60)
         failure = DingTalkResult(False, 503, "http_error", "钉钉服务暂时不可用")
         service = MonitoringService(
-            self.engine, self.store, FakeNotifier(results=[failure]),
+            self.engine,
+            self.store,
+            FakeNotifier(results=[failure]),
             {"notification_retry_delays_seconds": [60]},
-            clock=self.clock, worker_id="monitor-c",
+            clock=self.clock,
+            worker_id="monitor-c",
         )
 
         result = service.run_once()
@@ -197,7 +212,10 @@ class MonitoringServiceTests(unittest.TestCase):
 
     def test_unconfigured_test_notification_does_not_create_records(self):
         service = MonitoringService(
-            self.engine, self.store, FakeNotifier(configured=False), {},
+            self.engine,
+            self.store,
+            FakeNotifier(configured=False),
+            {},
             clock=self.clock,
         )
         result = service.send_test_notification()
@@ -212,8 +230,12 @@ class MonitoringServiceTests(unittest.TestCase):
         self.store.claim_notifications("monitor-a", limit=1, lease_seconds=60)
         second_notifier = FakeNotifier()
         second = MonitoringService(
-            self.engine, self.store, second_notifier, {},
-            clock=self.clock, worker_id="monitor-b",
+            self.engine,
+            self.store,
+            second_notifier,
+            {},
+            clock=self.clock,
+            worker_id="monitor-b",
         )
 
         result = second.run_once()
@@ -240,9 +262,7 @@ class MonitoringServiceTests(unittest.TestCase):
         summary = self.service.summary()
         listed = self.service.list_alerts(["open"], 1, 20)
         detail = self.service.alert_detail(alert["id"])
-        acknowledged = self.service.acknowledge(
-            alert["id"], "admin", "正在检查邮箱连接"
-        )
+        acknowledged = self.service.acknowledge(alert["id"], "admin", "正在检查邮箱连接")
 
         self.assertEqual(summary["alerts"]["open"], 1)
         self.assertTrue(summary["dingtalk"]["configured"])

@@ -1,6 +1,5 @@
 import asyncio
 import inspect
-import io
 import sys
 import tempfile
 import unittest
@@ -29,16 +28,22 @@ class KnowledgeServiceTests(unittest.TestCase):
     @staticmethod
     def article(**overrides):
         data = {
-            "question_id": "NET-001", "title": "APP 绑定设备后显示离线",
-            "category": "网络连接", "product_type": "云网管交换机",
-            "applicable_models": ["通用"], "excluded_models": [],
+            "question_id": "NET-001",
+            "title": "APP 绑定设备后显示离线",
+            "category": "网络连接",
+            "product_type": "云网管交换机",
+            "applicable_models": ["通用"],
+            "excluded_models": [],
             "english_expressions": ["The device appears offline."],
             "chinese_expressions": ["设备显示离线"],
             "standard_question": "客户绑定设备后显示离线。",
-            "keywords": "设备离线，云管理，CLOUD", "conditions": ["绑定后显示离线。"],
-            "causes": ["设备无法连接互联网。"], "general_steps": ["检查设备供电。"],
+            "keywords": "设备离线，云管理，CLOUD",
+            "conditions": ["绑定后显示离线。"],
+            "causes": ["设备无法连接互联网。"],
+            "general_steps": ["检查设备供电。"],
             "model_solutions": [{"model": "GS105", "steps": ["开启 CLOUD 设置。"]}],
-            "risk": "重启会暂时中断网络。", "required_information": ["完整型号"],
+            "risk": "重启会暂时中断网络。",
+            "required_information": ["完整型号"],
             "escalation_conditions": ["处理后仍离线。"],
             "reply_restrictions": ["未确认型号时不得提供型号专用操作。"],
             "english_reply": "Please check the power and internet connection.",
@@ -85,7 +90,17 @@ class KnowledgeServiceTests(unittest.TestCase):
             directory = Path(root)
             retriever = LexicalKnowledgeRetriever(directory)
             service = KnowledgeService(directory, retriever)
-            self.assertEqual(service.upload([Upload("中文知识.md", "# GPS208\nGPS208 提供八个 POE 端口并支持标准网络供电。".encode())]), 1)
+            self.assertEqual(
+                service.upload(
+                    [
+                        Upload(
+                            "中文知识.md",
+                            "# GPS208\nGPS208 提供八个 POE 端口并支持标准网络供电。".encode(),
+                        )
+                    ]
+                ),
+                1,
+            )
             self.assertTrue((directory / "中文知识.md").is_file())
             self.assertEqual(service.delete(["中文知识.md"]), 1)
             with self.assertRaises(ValueError):
@@ -105,14 +120,22 @@ class KnowledgeServiceTests(unittest.TestCase):
 
             retriever.rebuild = tracked_rebuild
             service = KnowledgeService(directory, retriever)
-            count = service.upload([
-                Upload("型号A.md", "# GPS208\nGPS208 提供八个 POE 端口并支持标准网络供电。".encode()),
-                Upload("型号B.txt", "GPOE208 提供八个供电端口并支持标准网络设备连接。".encode()),
-            ])
+            count = service.upload(
+                [
+                    Upload(
+                        "型号A.md",
+                        "# GPS208\nGPS208 提供八个 POE 端口并支持标准网络供电。".encode(),
+                    ),
+                    Upload(
+                        "型号B.txt", "GPOE208 提供八个供电端口并支持标准网络设备连接。".encode()
+                    ),
+                ]
+            )
             self.assertEqual(count, 2)
             self.assertEqual(len(calls), 1)
-            self.assertEqual([path.name for path in service.list_files()],
-                             ["型号A.md", "型号B.txt"])
+            self.assertEqual(
+                [path.name for path in service.list_files()], ["型号A.md", "型号B.txt"]
+            )
             self.assertGreaterEqual(retriever.get_stats()["entries"], 2)
 
     def test_duplicate_batch_rolls_back_without_partial_files(self):
@@ -121,10 +144,12 @@ class KnowledgeServiceTests(unittest.TestCase):
             retriever = LexicalKnowledgeRetriever(directory)
             service = KnowledgeService(directory, retriever)
             with self.assertRaisesRegex(ValueError, "重名"):
-                service.upload([
-                    Upload("GPS208.md", b"# GPS208\nfirst content"),
-                    Upload("gps208.MD", b"# GPS208\nsecond content"),
-                ])
+                service.upload(
+                    [
+                        Upload("GPS208.md", b"# GPS208\nfirst content"),
+                        Upload("gps208.MD", b"# GPS208\nsecond content"),
+                    ]
+                )
             self.assertEqual(service.list_files(), [])
 
     def test_invalid_file_in_batch_rolls_back_all_files(self):
@@ -133,10 +158,12 @@ class KnowledgeServiceTests(unittest.TestCase):
             retriever = LexicalKnowledgeRetriever(directory)
             service = KnowledgeService(directory, retriever)
             with self.assertRaises(ValueError):
-                service.upload([
-                    Upload("valid.md", b"# GPS208\nvalid content"),
-                    Upload("invalid.exe", b"invalid"),
-                ])
+                service.upload(
+                    [
+                        Upload("valid.md", b"# GPS208\nvalid content"),
+                        Upload("invalid.exe", b"invalid"),
+                    ]
+                )
             self.assertEqual(service.list_files(), [])
 
 
@@ -146,8 +173,9 @@ class AsyncEmailServiceTests(unittest.IsolatedAsyncioTestCase):
 
     def test_mail_fetcher_connect_uses_configured_timeout(self):
         connection = Mock()
-        with patch("email_agent.infrastructure.mail_fetcher.imaplib.IMAP4_SSL",
-                   return_value=connection) as imap:
+        with patch(
+            "email_agent.infrastructure.mail_fetcher.imaplib.IMAP4_SSL", return_value=connection
+        ) as imap:
             fetcher = MailFetcher(
                 "imap.example.com", 993, "agent@example.com", "secret", timeout=12
             )
@@ -177,7 +205,9 @@ class AsyncEmailServiceTests(unittest.IsolatedAsyncioTestCase):
         agent.web_search_config = {"auto_send_low_risk": True}
 
         can_send = agent._can_auto_send(
-            True, False, attachment_errors=["broken.docx: invalid document"],
+            True,
+            False,
+            attachment_errors=["broken.docx: invalid document"],
         )
 
         self.assertFalse(can_send)
@@ -246,9 +276,7 @@ class AsyncEmailServiceTests(unittest.IsolatedAsyncioTestCase):
         agent.ingestion.ingest.return_value = SimpleNamespace(
             uid_validity="7", scanned_uids=[], discovered_job_ids=[]
         )
-        agent.worker = SimpleNamespace(
-            run_available=AsyncMock(return_value=[True, False])
-        )
+        agent.worker = SimpleNamespace(run_available=AsyncMock(return_value=[True, False]))
         agent._cleanup_expired_spool = Mock()
         agent.process_job_email_async = AsyncMock()
         agent._fetcher = Mock(return_value=fetcher)
@@ -278,7 +306,9 @@ class AsyncEmailServiceTests(unittest.IsolatedAsyncioTestCase):
         agent._process_email_async = process
         agent._record_failure = Mock()
         messages = [
-            SimpleNamespace(message_id=str(index), subject=f"subject {index}", sender="user@example.com")
+            SimpleNamespace(
+                message_id=str(index), subject=f"subject {index}", sender="user@example.com"
+            )
             for index in range(5)
         ]
 

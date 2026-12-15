@@ -7,6 +7,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 .venv/
@@ -18,12 +19,21 @@ drafts/
 logs/
 .worktrees/
 
+# 本机生成的交付文件、客户资料和历史快照
+/output/
+/outputs/
+/docs/contracts/
+/docs/archive/*.zip
+/*.docx
+
 # Frontend
 frontend/node_modules/
 frontend/dist/
+/.pnpm-store/
 
 # IDE and OS
 .vscode/
 .idea/
+.tools/
 .DS_Store
 Thumbs.db

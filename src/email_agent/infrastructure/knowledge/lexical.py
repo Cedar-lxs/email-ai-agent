@@ -1,4 +1,5 @@
 """兼容的关键词检索实现。"""
+
 from email_agent.domain.models import IndexStats, KnowledgeHit
 from email_agent.infrastructure.knowledge.loaders import KnowledgeBase
 
@@ -26,18 +27,29 @@ class LexicalKnowledgeRetriever:
         scored = []
         for entry in self.entries:
             text = f"{entry['question']}\n{entry['answer']}".lower()
+            # 这里用累加分排序，型号命中的权重高于单个中文词项，分数可以大于 1。
             score = sum(40 for value in identifiers if value in text)
-            score += sum(8 if term in entry["question"].lower() else 3
-                         for term in terms if term in text)
+            score += sum(
+                8 if term in entry["question"].lower() else 3 for term in terms if term in text
+            )
             if intent and intent.lower() in text:
                 score += 5
             if score:
                 scored.append((score, entry))
         scored.sort(key=lambda item: item[0], reverse=True)
-        return [KnowledgeHit(entry["answer"], entry["source"], entry["section"], score,
-                             {"chunk_id": entry["chunk_id"],
-                              "identifiers": entry["metadata"].get("identifiers", [])})
-                for score, entry in scored[:top_k]]
+        return [
+            KnowledgeHit(
+                entry["answer"],
+                entry["source"],
+                entry["section"],
+                score,
+                {
+                    "chunk_id": entry["chunk_id"],
+                    "identifiers": entry["metadata"].get("identifiers", []),
+                },
+            )
+            for score, entry in scored[:top_k]
+        ]
 
     def retrieve(self, query, top_k: int = 3) -> list[KnowledgeHit]:
         return self.search(query.combined_text, query.intent, top_k)

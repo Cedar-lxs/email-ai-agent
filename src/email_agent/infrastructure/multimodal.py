@@ -1,4 +1,5 @@
 """DeepSeek vision-based multimodal analysis for email media."""
+
 import base64
 import os
 import re
@@ -9,7 +10,6 @@ import httpx
 
 from email_agent.domain.models import MultimodalObservation, StoredMedia
 from email_agent.infrastructure.llm import AIProcessor
-
 
 MULTIMODAL_PROMPT = """You are a technical after-sales vision analyst.
 Analyze the customer email and attached/inline images. The images may show
@@ -83,14 +83,15 @@ class MultimodalAnalyzer:
         ).rstrip("/")
         self.model = str(multimodal.get("model", "deepseek-v4-flash-vision-exp"))
         self.timeout = float(multimodal.get("analysis_timeout", 90))
-        self.max_images = int(multimodal.get("max_images_per_request", multimodal.get("max_media_per_email", 8)))
+        self.max_images = int(
+            multimodal.get("max_images_per_request", multimodal.get("max_media_per_email", 8))
+        )
 
     @property
     def available(self) -> bool:
         return self.enabled and bool(self.api_key)
 
-    def analyze(self, subject: str, body: str,
-                media: list[StoredMedia]) -> MultimodalObservation:
+    def analyze(self, subject: str, body: str, media: list[StoredMedia]) -> MultimodalObservation:
         images = self._image_media(media)
         if not images:
             return MultimodalObservation(diagnostics=self._diagnostics(images))
@@ -117,8 +118,9 @@ class MultimodalAnalyzer:
                 errors=[error], diagnostics=self._diagnostics(images, errors=[error])
             )
 
-    async def analyze_async(self, subject: str, body: str,
-                            media: list[StoredMedia]) -> MultimodalObservation:
+    async def analyze_async(
+        self, subject: str, body: str, media: list[StoredMedia]
+    ) -> MultimodalObservation:
         images = self._image_media(media)
         if not images:
             return MultimodalObservation(diagnostics=self._diagnostics(images))
@@ -141,33 +143,42 @@ class MultimodalAnalyzer:
             response.raise_for_status()
             return self._observation_from_response(response.json(), images)
         except Exception as exc:
+            # 保留分析错误供审核和自动发送检查使用，避免把识别失败当作未发现风险。
             error = f"多模态分析失败：{exc}"
             return MultimodalObservation(
                 errors=[error], diagnostics=self._diagnostics(images, errors=[error])
             )
 
     def _payload(self, subject: str, body: str, images: list[StoredMedia]) -> dict:
-        content = [{
-            "type": "text",
-            "text": MULTIMODAL_PROMPT.format(subject=subject[:500], body=body[:3000]),
-        }]
-        for item in images[:self.max_images]:
-            content.append({
-                "type": "image_url",
-                "image_url": {"url": self._data_url(item)},
-            })
+        content = [
+            {
+                "type": "text",
+                "text": MULTIMODAL_PROMPT.format(subject=subject[:500], body=body[:3000]),
+            }
+        ]
+        for item in images[: self.max_images]:
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": self._data_url(item)},
+                }
+            )
         return {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": "You analyze technical support images and return strict JSON."},
+                {
+                    "role": "system",
+                    "content": "You analyze technical support images and return strict JSON.",
+                },
                 {"role": "user", "content": content},
             ],
             "temperature": 0.1,
             "max_tokens": 1200,
         }
 
-    def _observation_from_response(self, payload: dict,
-                                   images: list[StoredMedia]) -> MultimodalObservation:
+    def _observation_from_response(
+        self, payload: dict, images: list[StoredMedia]
+    ) -> MultimodalObservation:
         message = payload["choices"][0]["message"]
         content = message.get("content") or ""
         reasoning = message.get("reasoning_content") or ""
@@ -176,6 +187,7 @@ class MultimodalAnalyzer:
         json_parsed = False
         fallback_used = False
         response_text = content or reasoning
+        # 优先解析正式答复，缺失或格式错误时再尝试备用字段，并在诊断记录中标明来源。
         if content.strip():
             try:
                 data = AIProcessor._parse_json_object(content)
@@ -211,10 +223,11 @@ class MultimodalAnalyzer:
         except ValueError:
             return self._label_fields_from_text(reasoning), False
 
-    def _observation_from_data(self, data: dict,
-                               images: list[StoredMedia],
-                               diagnostics: dict | None = None) -> MultimodalObservation:
+    def _observation_from_data(
+        self, data: dict, images: list[StoredMedia], diagnostics: dict | None = None
+    ) -> MultimodalObservation:
         confidence = self._confidence(data.get("confidence", 0))
+        # 有铭牌字段但置信度为零时，采用业务默认值 0.85，便于下游区分空结果。
         if not confidence and self._has_label_fields(data):
             confidence = 0.85
         summary = str(data.get("summary", "")).strip() or self._summary_from_label_data(data)
@@ -248,9 +261,7 @@ class MultimodalAnalyzer:
             device_ids=fields["device_ids"],
             port_composition=fields["port_composition"],
             versions=fields["versions"],
-            switch_management_type=self._switch_management_type(
-                data.get("switch_management_type")
-            ),
+            switch_management_type=self._switch_management_type(data.get("switch_management_type")),
             label_text=fields["label_text"],
             fault_signals=fields["fault_signals"],
             connection_state=fields["connection_state"],
@@ -258,9 +269,15 @@ class MultimodalAnalyzer:
             risk_signals=fields["risk_signals"],
             needed_information=fields["needed_information"],
             confidence=confidence,
-            raw_items=[{"media_id": item.media_id, "filename": item.filename,
-                        "source": item.source, "derived_from": item.derived_from}
-                       for item in images],
+            raw_items=[
+                {
+                    "media_id": item.media_id,
+                    "filename": item.filename,
+                    "source": item.source,
+                    "derived_from": item.derived_from,
+                }
+                for item in images
+            ],
             diagnostics=diagnostics,
         )
 
@@ -289,11 +306,17 @@ class MultimodalAnalyzer:
     def _redact_preview(value: str) -> str:
         preview = str(value or "")
         preview = re.sub(r"Bearer\s+\S+", "Bearer [REDACTED]", preview, flags=re.I)
-        preview = re.sub(r"(?:api[_-]?key|authorization)\s*[:=]\s*\S+", "[REDACTED]", preview, flags=re.I)
+        preview = re.sub(
+            r"(?:api[_-]?key|authorization)\s*[:=]\s*\S+", "[REDACTED]", preview, flags=re.I
+        )
         return preview[:500]
 
     def _image_media(self, media: list[StoredMedia]) -> list[StoredMedia]:
-        return [item for item in media if item.content_type in self.IMAGE_TYPES and Path(item.path).is_file()]
+        return [
+            item
+            for item in media
+            if item.content_type in self.IMAGE_TYPES and Path(item.path).is_file()
+        ]
 
     @staticmethod
     def _data_url(item: StoredMedia) -> str:
@@ -334,23 +357,28 @@ class MultimodalAnalyzer:
     @classmethod
     def _label_fields_from_text(cls, text: str) -> dict:
         return {
-            "model_numbers": cls._unique(cls._matches(
-                text, r"\bModel\s*:\s*([A-Z0-9][A-Z0-9._-]{2,})"
-            )),
+            "model_numbers": cls._unique(
+                cls._matches(text, r"\bModel\s*:\s*([A-Z0-9][A-Z0-9._-]{2,})")
+            ),
             "device_ids": cls._unique(
                 cls._matches(text, r"\bDevice\s*ID\s*:\s*([A-Z0-9][A-Z0-9._-]{8,})")
-                + cls._matches(text, r"\bBarcode\s*(?:text|number)?\s*:\s*([A-Z0-9][A-Z0-9._-]{8,})")
+                + cls._matches(
+                    text, r"\bBarcode\s*(?:text|number)?\s*:\s*([A-Z0-9][A-Z0-9._-]{8,})"
+                )
             ),
-            "port_composition": cls._unique(cls._matches(
-                text, r"\bPort\s*:\s*([A-Z0-9*.+/\s-]+(?:Uplink|uplink))"
-            )),
-            "versions": cls._unique(cls._matches(
-                text, r"\bVer(?:sion)?\s*:?\s*([A-Z]?\d+(?:\.\d+)*)"
-            )),
+            "port_composition": cls._unique(
+                cls._matches(text, r"\bPort\s*:\s*([A-Z0-9*.+/\s-]+(?:Uplink|uplink))")
+            ),
+            "versions": cls._unique(
+                cls._matches(text, r"\bVer(?:sion)?\s*:?\s*([A-Z]?\d+(?:\.\d+)*)")
+            ),
             "switch_management_type": cls._management_type_from_text(text),
-            "label_text": cls._unique(cls._matches(
-                text, r"(Cloud-Managed\s+Gigabit\s+POE\s+Switch|Managed\s+Switch|Unmanaged\s+Switch|非管理型交换机|管理型交换机)"
-            )),
+            "label_text": cls._unique(
+                cls._matches(
+                    text,
+                    r"(Cloud-Managed\s+Gigabit\s+POE\s+Switch|Managed\s+Switch|Unmanaged\s+Switch|非管理型交换机|管理型交换机)",
+                )
+            ),
             "visible_text": cls._visible_label_lines(text),
             "confidence": cls._confidence_from_text(text),
         }
@@ -375,9 +403,20 @@ class MultimodalAnalyzer:
     @classmethod
     def _management_type_from_text(cls, text: str) -> str:
         lowered = str(text or "").lower()
+        # 先检查否定词，因为 unmanaged 和“非管理型”本身也包含管理型关键词。
         if any(term in lowered for term in ("unmanaged", "non-managed", "非管理", "傻瓜")):
             return "unmanaged"
-        if any(term in lowered for term in ("cloud-managed", "web managed", "smart managed", "managed switch", "管理型", "网管")):
+        if any(
+            term in lowered
+            for term in (
+                "cloud-managed",
+                "web managed",
+                "smart managed",
+                "managed switch",
+                "管理型",
+                "网管",
+            )
+        ):
             return "managed"
         return "unknown"
 
@@ -386,9 +425,17 @@ class MultimodalAnalyzer:
         lines = []
         for line in str(text or "").splitlines():
             stripped = line.strip(" -")
-            if any(term in stripped.lower() for term in (
-                "model:", "device id:", "port:", "ver:", "managed", "switch",
-            )):
+            if any(
+                term in stripped.lower()
+                for term in (
+                    "model:",
+                    "device id:",
+                    "port:",
+                    "ver:",
+                    "managed",
+                    "switch",
+                )
+            ):
                 lines.append(stripped.strip('"'))
         return cls._unique(lines)
 
@@ -414,7 +461,16 @@ class MultimodalAnalyzer:
 
     @classmethod
     def _has_label_fields(cls, data: dict) -> bool:
-        return any(
-            cls._list(data.get(field))
-            for field in ("model_numbers", "device_ids", "port_composition", "versions", "label_text")
-        ) or cls._switch_management_type(data.get("switch_management_type")) != "unknown"
+        return (
+            any(
+                cls._list(data.get(field))
+                for field in (
+                    "model_numbers",
+                    "device_ids",
+                    "port_composition",
+                    "versions",
+                    "label_text",
+                )
+            )
+            or cls._switch_management_type(data.get("switch_management_type")) != "unknown"
+        )

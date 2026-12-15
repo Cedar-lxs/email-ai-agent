@@ -1,4 +1,5 @@
 """博查 Web Search 客户端，仅提供临时的外部通用技术参考。"""
+
 import os
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -44,7 +45,10 @@ class BochaWebSearchClient:
             try:
                 response = httpx.post(
                     f"{self.api_base}/v1/web-search",
-                    headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                    },
                     json={"query": query[:800], "count": self.max_results, "summary": True},
                     timeout=self.timeout,
                 )
@@ -56,15 +60,20 @@ class BochaWebSearchClient:
         if payload is None:
             raise RuntimeError(f"博查 Web Search 请求失败：{last_error}") from last_error
         data = payload.get("data", payload)
-        pages = data.get("webPages", {}).get("value", data.get("web_pages", data.get("results", [])))
+        # 兼容服务返回的不同字段命名，统一提取标题、摘要和来源链接。
+        pages = data.get("webPages", {}).get(
+            "value", data.get("web_pages", data.get("results", []))
+        )
         if not isinstance(pages, list):
             return []
         results = []
-        for page in pages[:self.max_results]:
+        for page in pages[: self.max_results]:
             if not isinstance(page, dict):
                 continue
             title = str(page.get("name") or page.get("title") or "").strip()
-            snippet = str(page.get("snippet") or page.get("summary") or page.get("content") or "").strip()
+            snippet = str(
+                page.get("snippet") or page.get("summary") or page.get("content") or ""
+            ).strip()
             url = str(page.get("url") or page.get("link") or "").strip()
             if title and snippet and self._trusted_url(url):
                 results.append(WebSearchResult(title, snippet[:1200], url))
