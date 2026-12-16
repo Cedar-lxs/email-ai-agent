@@ -2,7 +2,6 @@
 
 import asyncio
 import os
-import re
 import sqlite3
 import subprocess
 import sys
@@ -24,9 +23,10 @@ from email_agent.application.mail_worker import MailJobWorker
 from email_agent.application.monitoring_service import MonitoringService
 from email_agent.application.review_service import ReviewService
 from email_agent.config import load_config
-from email_agent.domain.mail_jobs import DeliveryCancelledError, JobStatus
+from email_agent.domain.mail_jobs import DeliveryCancelledError, JobStatus, current_job_lease
 from email_agent.domain.mail_routing import reply_requires_manual_review, requires_manual_review
 from email_agent.domain.models import RetrievalQuery
+from email_agent.domain.web_query import public_search_text
 from email_agent.infrastructure.attachment_storage import (
     AttachmentStorage,
     format_attachment_context,
@@ -300,6 +300,10 @@ class EmailAgent:
                         f"邮件 {email.message_id} 处理{'成功' if completed else '失败'}"
                     )
                     return completed
+                except DeliveryUncertainError:
+                    # SMTP 可能已经接收。保留待确认决策，不能当作普通失败再次处理。
+                    self.logger.warning("邮件 %s 发送结果待人工核实", email.message_id)
+                    return False
                 except DeliveryCancelledError:
                     # 兼容入口也需保留已恢复的草稿，禁止再执行失败回写。
                     row = self.db.get_email(email.message_id)
@@ -313,8 +317,14 @@ class EmailAgent:
         tasks = [process_with_limit(email, i + 1, len(emails)) for i, email in enumerate(emails)]
         return await asyncio.gather(*tasks, return_exceptions=False)
 
+    def _check_processing_lease(self, job_id: str):
+        # 兼容直接调用的同步、异步入口。队列任务需在耗时操作后确认仍有权继续。
+        if current_job_lease.get() is not None:
+            self.mail_jobs.assert_processing_lease(job_id)
+
     async def _process_email_async(self, email, job_id: str = "") -> bool:
         """异步处理单封邮件"""
+        self._check_processing_lease(job_id)
         if email.sender.lower() == self.config["mail"]["account"].lower():
             self.db.mark_processed(
                 email.message_id,
@@ -369,11 +379,13 @@ class EmailAgent:
             multimodal_context,
             media_count,
         ) = await self._prepare_multimodal_async(email)
+        self._check_processing_lease(job_id)
         (
             stored_attachments,
             attachment_context,
             attachment_errors,
         ) = await self._prepare_attachments_async(email)
+        self._check_processing_lease(job_id)
 
         # 先保留附件和图片分析结果供人工核查。命中转人工条件后，跳过检索与回复生成。
         if self._needs_human(intent, f"{email.subject}\n{email.body_text}"):
@@ -504,6 +516,7 @@ class EmailAgent:
             self.logger.warning(f"邮件 {email.message_id} 回复生成失败，已转人工: {exc}")
             return True
 
+        self._check_processing_lease(job_id)
         # 意图白名单只做初筛。模式、证据来源和附件异常共同决定直接发送还是保存草稿。
         allowed = intent.intent in self.config["workflow"]["auto_reply_types"]
         review_required = reply_requires_manual_review(
@@ -537,7 +550,9 @@ class EmailAgent:
             try:
                 delivery_result = await asyncio.to_thread(self.delivery.send_prepared, delivery_id)
             except AutomaticDeliveryPaused:
-                self._record_paused_reply(email, intent, evidence, used_web_search, media_count)
+                self._record_paused_reply(
+                    email, intent, evidence, used_web_search, media_count, delivery_id
+                )
                 return True
             if delivery_result.outcome == SmtpOutcome.SAFE_FAILURE:
                 raise RuntimeError(f"SMTP 自动回复尚未发送: {delivery_result.detail}")
@@ -550,12 +565,14 @@ class EmailAgent:
                     used_web_search=used_web_search,
                     media_count=media_count,
                     blocking_reasons=["smtp_uncertain"],
+                    delivery_id=delivery_id,
                 )
                 raise DeliveryUncertainError("SMTP 发送结果未知，等待人工确认")
             self._save_decision_trace(
                 email,
                 "auto_sent",
                 intent,
+                delivery_id=delivery_id,
                 local_knowledge_hits=evidence.hit_count,
                 used_web_search=used_web_search,
                 media_count=media_count,
@@ -565,6 +582,7 @@ class EmailAgent:
                 "replied",
                 reply,
                 notes="使用博查行业通用参考自动发送" if used_web_search else "",
+                delivery_id=delivery_id,
             )
             if not job_id:
                 self.db.save_conversation(email.sender, email.message_id, "agent", reply)
@@ -812,7 +830,9 @@ class EmailAgent:
             try:
                 delivery_result = self.delivery.send_prepared(delivery_id)
             except AutomaticDeliveryPaused:
-                self._record_paused_reply(email, intent, evidence, used_web_search, media_count)
+                self._record_paused_reply(
+                    email, intent, evidence, used_web_search, media_count, delivery_id
+                )
                 return True
             if delivery_result.outcome == SmtpOutcome.SAFE_FAILURE:
                 raise RuntimeError(f"SMTP 自动回复尚未发送: {delivery_result.detail}")
@@ -825,12 +845,14 @@ class EmailAgent:
                     used_web_search=used_web_search,
                     media_count=media_count,
                     blocking_reasons=["smtp_uncertain"],
+                    delivery_id=delivery_id,
                 )
                 raise DeliveryUncertainError("SMTP 发送结果未知，等待人工确认")
             self._save_decision_trace(
                 email,
                 "auto_sent",
                 intent,
+                delivery_id=delivery_id,
                 local_knowledge_hits=evidence.hit_count,
                 used_web_search=used_web_search,
                 media_count=media_count,
@@ -840,6 +862,7 @@ class EmailAgent:
                 "replied",
                 reply,
                 notes="使用博查行业通用参考自动发送" if used_web_search else "",
+                delivery_id=delivery_id,
             )
             self.db.save_conversation(email.sender, email.message_id, "agent", reply)
             _safe_print(f"自动回复已发送，主题: {self.sender.build_reply_subject(email.subject)}")
@@ -912,7 +935,9 @@ class EmailAgent:
         self._save_decision_trace(email, "failed", blocking_reasons=["processing_failure"])
         self.db.mark_failed(email.message_id, str(exc))
 
-    def _record_paused_reply(self, email, intent, evidence, used_web_search, media_count):
+    def _record_paused_reply(
+        self, email, intent, evidence, used_web_search, media_count, delivery_id
+    ):
         # 投递事务已保存回复正文和任务状态。这里只补充审核依据，避免覆盖并发的人工编辑。
         self.mode = "semi_auto"
         self._save_decision_trace(
@@ -923,6 +948,7 @@ class EmailAgent:
             used_web_search=used_web_search,
             media_count=media_count,
             blocking_reasons=["semi_auto_mode"],
+            delivery_id=delivery_id,
         )
 
     def _save_decision_trace(
@@ -935,6 +961,7 @@ class EmailAgent:
         media_count: int = 0,
         blocking_reasons=None,
         signals=None,
+        delivery_id: str = "",
     ):
         """Persist only concise decision metadata, never customer content or model reasoning."""
         auto_reply_types = self.config.get("workflow", {}).get("auto_reply_types", [])
@@ -954,7 +981,8 @@ class EmailAgent:
             email.message_id,
             build_decision_trace(
                 action=action,
-                mode=self.mode,
+                # 并发任务可能在本封邮件等待 SMTP 回执时刷新了全局模式。
+                mode="full_auto" if action in {"auto_sent", "awaiting_confirmation"} else self.mode,
                 intent=intent_name,
                 sentiment=getattr(intent, "sentiment", "unknown"),
                 urgency=getattr(intent, "urgency", "unknown"),
@@ -967,6 +995,7 @@ class EmailAgent:
                 blocking_reasons=blocking_reasons,
                 signals=list(dict.fromkeys(trace_signals)),
             ),
+            delivery_id=delivery_id,
         )
 
     def _draft_blocking_reasons(
@@ -1087,31 +1116,26 @@ class EmailAgent:
 
     @staticmethod
     def _web_search_query(query: RetrievalQuery) -> str:
-        text = " ".join(
-            (
-                query.subject,
-                query.summary,
-                " ".join(query.keywords),
-                " ".join(query.identifiers),
-                query.text,
-            )
-        ).strip()
-        # 发送给外部搜索服务前，过滤常见邮箱地址、订单号及长号码，再限制查询长度。
-        text = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", "", text)
-        text = re.sub(r"\b(?:order|订单)\s*[:#-]?\s*[A-Za-z0-9-]{4,}\b", "", text, flags=re.I)
-        text = re.sub(r"\b(?:\+?\d[\d\s-]{7,}\d)\b", "", text)
-        return re.sub(r"\s+", " ", text).strip()[:800]
+        return public_search_text(query.subject, query.text, *query.keywords, *query.identifiers)
 
     def _search_web_context(self, query: RetrievalQuery) -> tuple[str, dict]:
         search_query = self._web_search_query(query)
+        if not search_query:
+            return "", {
+                "mode": "web_search_fallback",
+                "query": "",
+                "degraded_reason": "没有可公开检索的技术词，已跳过外部搜索",
+                "hits": [],
+            }
         try:
             results = self.web_search.search(search_query)
-        except Exception as exc:
-            self.logger.warning(f"博查 Web Search 失败: {exc}")
+        except Exception:
+            # 第三方异常可能回显请求内容和凭据，不写入日志或邮件审计记录。
+            self.logger.warning("博查 Web Search 请求失败")
             return "", {
                 "mode": "web_search_fallback",
                 "query": search_query,
-                "degraded_reason": f"Web Search 失败: {exc}",
+                "degraded_reason": "Web Search 请求失败",
                 "hits": [],
             }
         if not results:
@@ -1143,7 +1167,9 @@ class EmailAgent:
         if intent.intent not in set(self.web_search_config.get("allowed_intents", [])):
             return False
         # 客户原文已在分流阶段检查。外搜前再检查翻译后的问题，不将图片标签当作操作诉求。
-        return not requires_manual_review(f"{query.subject}\n{query.text}")
+        return not requires_manual_review(f"{query.subject}\n{query.text}") and bool(
+            self._web_search_query(query)
+        )
 
     async def _search_web_context_async(self, query: RetrievalQuery) -> tuple[str, dict]:
         # 搜索客户端是同步的。复用相同的脱敏、失败降级和审计逻辑，避免阻塞事件循环。

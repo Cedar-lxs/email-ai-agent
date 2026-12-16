@@ -6,6 +6,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from email_agent.domain.web_query import public_search_text
+
 
 @dataclass(frozen=True)
 class WebSearchResult:
@@ -37,10 +39,11 @@ class BochaWebSearchClient:
         return not host.endswith(("facebook.com", "instagram.com", "tiktok.com"))
 
     def search(self, query: str) -> list[WebSearchResult]:
-        if not self.available or not query.strip():
+        # 也保护直接使用客户端的调用方，避免绕开邮件处理层后发送任意原文。
+        query = public_search_text(query)
+        if not self.available or not query:
             return []
         payload = None
-        last_error = None
         for _ in range(self.retries + 1):
             try:
                 response = httpx.post(
@@ -55,10 +58,10 @@ class BochaWebSearchClient:
                 response.raise_for_status()
                 payload = response.json()
                 break
-            except (httpx.HTTPError, ValueError) as exc:
-                last_error = exc
+            except (httpx.HTTPError, ValueError):
+                continue
         if payload is None:
-            raise RuntimeError(f"博查 Web Search 请求失败：{last_error}") from last_error
+            raise RuntimeError("博查 Web Search 请求失败")
         data = payload.get("data", payload)
         # 兼容服务返回的不同字段命名，统一提取标题、摘要和来源链接。
         pages = data.get("webPages", {}).get(
@@ -76,5 +79,10 @@ class BochaWebSearchClient:
             ).strip()
             url = str(page.get("url") or page.get("link") or "").strip()
             if title and snippet and self._trusted_url(url):
-                results.append(WebSearchResult(title, snippet[:1200], url))
+                # 外部链接的查询参数和片段可能携带请求标识，不能带入回复上下文或审计。
+                parsed = urlparse(url)
+                if parsed.username is not None or parsed.password is not None:
+                    continue
+                source = parsed._replace(params="", query="", fragment="").geturl()
+                results.append(WebSearchResult(title, snippet[:1200], source))
         return results

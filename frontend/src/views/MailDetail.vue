@@ -18,12 +18,24 @@
               <span>{{ formatMailTime(mail.received_at, true) }}</span>
             </p>
           </div>
-          <el-tag :type="getStatusType(mail.status)" size="large">
-            {{ getStatusLabel(mail.status) }}
+          <el-tag :type="getStatusType(mailStatus)" size="large">
+            {{ getStatusLabel(mailStatus) }}
             <span v-if="mail.intent">· {{ mail.intent }}</span>
           </el-tag>
         </div>
       </el-card>
+
+      <el-alert
+        v-if="mailStatus === 'awaiting_confirmation'"
+        type="warning"
+        show-icon
+        :closable="false"
+        title="邮件可能已经发出，请先核实发送结果"
+      >
+        请核对邮箱的已发送记录，再前往
+        <router-link to="/operations">异常处理中心</router-link>
+        确认结果。核实前请勿重复发送。
+      </el-alert>
 
       <!-- 并排对比视图 -->
       <el-row :gutter="20" class="comparison-row">
@@ -51,7 +63,7 @@
             </template>
 
             <el-input
-              v-if="mail.status === 'draft_ready'"
+              v-if="mailStatus === 'draft_ready'"
               v-model="draftBody"
               type="textarea"
               :rows="20"
@@ -60,7 +72,7 @@
             />
             <div v-else class="mail-body readonly">{{ draftBody || '（无回复内容）' }}</div>
 
-            <div v-if="mail.status === 'draft_ready'" class="editor-actions">
+            <div v-if="mailStatus === 'draft_ready'" class="editor-actions">
               <el-button @click="handleSave" :loading="saving">
                 <el-icon><DocumentChecked /></el-icon>
                 保存修改
@@ -80,8 +92,8 @@
         </template>
         <el-descriptions :column="2" border size="small" class="decision-details">
           <el-descriptions-item label="最终动作">
-            <el-tag :type="getStatusType(decision.action || mail.status)" size="small">
-              {{ decisionActionLabel(decision.action || mail.status) }}
+            <el-tag :type="getStatusType(summary.action)" size="small">
+              {{ getStatusLabel(summary.action) }}
             </el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="本地知识">
@@ -96,15 +108,10 @@
           </el-descriptions-item>
           <el-descriptions-item label="阻断原因" :span="2">
             <div class="tag-list">
-              <el-tag
-                v-for="reason in decision.blocking_reasons || []"
-                :key="reason"
-                type="warning"
-                size="small"
-              >
+              <el-tag v-for="reason in summary.reasons" :key="reason" type="warning" size="small">
                 {{ reason }}
               </el-tag>
-              <span v-if="!(decision.blocking_reasons || []).length" class="muted">无</span>
+              <span v-if="!summary.reasons.length" class="muted">无</span>
             </div>
           </el-descriptions-item>
           <el-descriptions-item label="信号" :span="2">
@@ -276,7 +283,7 @@
           </el-card>
         </el-col>
 
-        <el-col :xs="24" :lg="8" v-if="mail.status === 'draft_ready'">
+        <el-col :xs="24" :lg="8" v-if="mailStatus === 'draft_ready'">
           <el-card class="action-card">
             <template #header>
               <div class="card-header">
@@ -348,7 +355,12 @@ import {
   VideoCamera
 } from '@element-plus/icons-vue'
 import { mailApi } from '@/api/mail'
-import { getStatusLabel, getStatusType, formatMailTime } from '@/utils/mailDisplay'
+import {
+  getDecisionSummary,
+  getStatusLabel,
+  getStatusType,
+  formatMailTime
+} from '@/utils/mailDisplay'
 
 const router = useRouter()
 const route = useRoute()
@@ -365,6 +377,9 @@ const retrieval = ref({})
 const media = ref([])
 const multimodal = ref({})
 const decision = ref({})
+const deliveryStatus = ref('')
+const mailStatus = computed(() => deliveryStatus.value || mail.value?.status)
+const summary = computed(() => getDecisionSummary(decision.value, mailStatus.value))
 const attachments = ref([])
 
 const replySubject = computed(() => {
@@ -431,6 +446,7 @@ const loadDetail = async () => {
     media.value = data.media || []
     multimodal.value = data.multimodal || {}
     decision.value = data.decision || {}
+    deliveryStatus.value = data.delivery_status || ''
     attachments.value = data.attachments || []
   } catch (error) {
     console.error('加载邮件详情失败:', error)
@@ -471,7 +487,10 @@ const handleApprove = async () => {
     ElMessage.success('邮件已成功发送')
     router.push('/mails')
   } catch (error) {
-    if (error !== 'cancel' && error !== 'close') {
+    if (error?.response?.data?.status === 'awaiting_confirmation') {
+      deliveryStatus.value = 'awaiting_confirmation'
+      await loadDetail()
+    } else if (error !== 'cancel' && error !== 'close') {
       console.error('发送失败:', error)
     }
   } finally {
@@ -538,14 +557,6 @@ const formatSize = (size) => {
   if (value >= 1024) return `${(value / 1024).toFixed(1)} KB`
   return `${value} B`
 }
-
-const decisionActionLabel = (action) =>
-  ({
-    auto_sent: '已自动发送',
-    draft_ready: '待审核',
-    escalated: '转人工',
-    skipped_self: '已跳过'
-  })[action] || getStatusLabel(action)
 
 const attachmentStatusLabel = (status) =>
   ({

@@ -1,6 +1,8 @@
 """收件任务与投递记录分别跟踪进度，避免把邮件处理完成误判为发送成功。"""
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from enum import Enum
 
 
@@ -20,6 +22,25 @@ class JobStatus(str, Enum):
 
 class DeliveryCancelledError(ValueError):
     """准备中的投递已撤销。旧执行者必须停止，不得提交给 SMTP。"""
+
+
+class JobLeaseLostError(ValueError):
+    """本轮领取已失效。迟到的处理结果不能覆盖当前任务。"""
+
+
+@dataclass(frozen=True)
+class JobLease:
+    """每次领取的身份随异步任务传递，写入方在自己的数据库事务内核验。"""
+
+    job_id: str
+    owner: str
+    _validate: Callable[[object, str, str], None] = field(repr=False, compare=False)
+
+    def assert_processing(self, conn) -> None:
+        self._validate(conn, self.job_id, self.owner)
+
+
+current_job_lease: ContextVar[JobLease | None] = ContextVar("current_job_lease", default=None)
 
 
 class DeliveryStatus(str, Enum):

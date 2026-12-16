@@ -11,8 +11,11 @@ from email_agent.domain.mail_jobs import (
     JOB_TRANSITIONS,
     DeliveryCancelledError,
     DeliveryStatus,
+    JobLease,
+    JobLeaseLostError,
     JobStatus,
     MailboxCursor,
+    current_job_lease,
     require_transition,
 )
 
@@ -678,20 +681,24 @@ class MailJobStore:
                 (business_message_id,),
             ).fetchone()
 
-    def claim_next(self, worker_id: str, lease_seconds: int):
-        now_value = self.clock()
-        now = self.timestamp(now_value)
-        lease = self.timestamp(now_value + timedelta(seconds=lease_seconds))
+    def claim_next(self, worker_id: str, lease_seconds: int, *, lease_owner=None, exclude_ids=()):
+        # 即使前面的处理耗时超过重试间隔，同一批也只尝试每封邮件一次。
+        excluded = tuple(exclude_ids)
+        placeholders = ",".join("?" for _ in excluded)
+        skip = f"AND id NOT IN ({placeholders})" if excluded else ""
         with self._connect() as conn:
             # 查询前取得写锁，确保选取任务和登记租约时不会被其他进程抢先领取。
             conn.execute("BEGIN IMMEDIATE")
+            now_value = self.clock()
+            now = self.timestamp(now_value)
+            lease = self.timestamp(now_value + timedelta(seconds=lease_seconds))
             row = conn.execute(
-                """
+                f"""
                 SELECT * FROM mail_jobs
-                WHERE status=? OR (status=? AND next_attempt_at<=?)
+                WHERE (status=? OR (status=? AND next_attempt_at<=?)) {skip}
                 ORDER BY created_at, imap_uid LIMIT 1
             """,
-                (JobStatus.PENDING.value, JobStatus.RETRY_WAIT.value, now),
+                (JobStatus.PENDING.value, JobStatus.RETRY_WAIT.value, now, *excluded),
             ).fetchone()
             if not row:
                 return None
@@ -703,7 +710,7 @@ class MailJobStore:
             """,
                 (
                     JobStatus.PROCESSING.value,
-                    worker_id,
+                    lease_owner or worker_id,
                     lease,
                     now,
                     row["id"],
@@ -722,14 +729,79 @@ class MailJobStore:
             )
             return conn.execute("SELECT * FROM mail_jobs WHERE id=?", (row["id"],)).fetchone()
 
-    def complete_job(self, job_id: str, target, actor: str = ""):
-        target_value = target.value if isinstance(target, JobStatus) else str(target)
-        now = self._now()
+    def processing_lease(self, job) -> JobLease:
+        return JobLease(job["id"], job["lease_owner"], self._assert_processing_owner)
+
+    def _assert_processing_owner(self, conn, job_id: str, owner: str) -> None:
+        # 使用业务写入持有的同一连接，避免通过检查后又被其他进程抢先回收。
+        valid = conn.execute(
+            """
+            SELECT 1 FROM mail_jobs WHERE id=? AND status='processing'
+                AND lease_owner=? AND lease_expires_at>?
+        """,
+            (job_id, owner, self._now()),
+        ).fetchone()
+        if not valid:
+            raise JobLeaseLostError("任务已过期或已转交，停止处理本轮结果")
+
+    def assert_processing_lease(self, job_id: str) -> None:
+        lease = current_job_lease.get()
+        if lease is None:
+            return
+        if lease.job_id != job_id:
+            raise JobLeaseLostError("当前任务与领取凭证不匹配")
+        with self._connect() as conn:
+            lease.assert_processing(conn)
+
+    def renew_processing_lease(self, job_id: str, owner: str, lease_seconds: int) -> bool:
+        # 草稿审批和 SMTP 投递有各自的生命周期。处理线程只续租尚未过期的 processing。
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            now_value = self.clock()
+            deadline = self.timestamp(now_value + timedelta(seconds=lease_seconds))
+            updated = conn.execute(
+                """
+                UPDATE mail_jobs SET lease_expires_at=?
+                WHERE id=? AND lease_owner=? AND status='processing' AND lease_expires_at>?
+            """,
+                (deadline, job_id, owner, self.timestamp(now_value)),
+            )
+            return updated.rowcount == 1
+
+    @staticmethod
+    def _check_claim(job, now, *, actor=None, allow_prepared=False):
+        """在写锁内核对本次领取。SMTP 连接明确失败时仍可由原进程安排重试。"""
+        lease = current_job_lease.get()
+        if lease is not None:
+            valid_status = job["status"] == JobStatus.PROCESSING.value or (
+                allow_prepared and job["status"] == JobStatus.SEND_PREPARED.value
+            )
+            if (
+                not valid_status
+                or lease.job_id != job["id"]
+                or lease.owner != job["lease_owner"]
+                or not job["lease_expires_at"]
+            ):
+                raise JobLeaseLostError("本次领取已失效，不能修改当前任务")
+        elif (
+            actor is not None
+            and job["lease_owner"]
+            and actor != job["lease_owner"]
+            and (actor or job["status"] == JobStatus.PROCESSING.value)
+        ):
+            raise JobLeaseLostError("任务已由其他进程领取")
+        if job["lease_expires_at"] and job["lease_expires_at"] <= now:
+            raise JobLeaseLostError("任务租约已到期")
+
+    def complete_job(self, job_id: str, target, actor: str = ""):
+        target_value = target.value if isinstance(target, JobStatus) else str(target)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = self._now()
             row = conn.execute("SELECT * FROM mail_jobs WHERE id=?", (job_id,)).fetchone()
             if not row:
                 raise KeyError(job_id)
+            self._check_claim(row, now, actor=actor)
             require_transition(row["status"], target_value, JOB_TRANSITIONS)
             # 这里记录自动处理结束的时间。生成草稿后仍可通过人工审核进入投递流程。
             finished_at = (
@@ -762,13 +834,30 @@ class MailJobStore:
             return conn.execute("SELECT * FROM mail_jobs WHERE id=?", (job_id,)).fetchone()
 
     def fail_job(self, job_id: str, error: str, max_attempts: int, retry_delays, actor: str = ""):
-        now_value = self.clock()
-        now = self.timestamp(now_value)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            now_value = self.clock()
+            now = self.timestamp(now_value)
             row = conn.execute("SELECT * FROM mail_jobs WHERE id=?", (job_id,)).fetchone()
             if not row:
                 raise KeyError(job_id)
+            self._check_claim(row, now, actor=actor, allow_prepared=True)
+            if row["status"] == JobStatus.SEND_PREPARED.value:
+                # 只有明确未提交给 SMTP 的投递才可继续普通重试。
+                # 已准备但尚未获知结果的记录保留独立租期，交给投递恢复流程。
+                delivery = conn.execute(
+                    """
+                    SELECT status, started_at FROM outbound_deliveries
+                    WHERE job_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1
+                """,
+                    (job_id,),
+                ).fetchone()
+                if (
+                    not delivery
+                    or delivery["status"] != DeliveryStatus.FAILED_SAFE.value
+                    or delivery["started_at"] is not None
+                ):
+                    return JobStatus.SEND_PREPARED
             attempts = int(row["attempt_count"])
             target = JobStatus.DEAD_LETTER if attempts >= max_attempts else JobStatus.RETRY_WAIT
             require_transition(row["status"], target.value, JOB_TRANSITIONS)
@@ -829,6 +918,8 @@ class MailJobStore:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             now, deadline = self._preparation_window()
+            if current_job_lease.get() is not None and not job_id:
+                raise JobLeaseLostError("队列任务的投递必须关联原任务")
             # 按客户原邮件去重，即使不同任务生成了不同的回复 ID，也要先检查历史投递。
             blocking = conn.execute(
                 """
@@ -849,6 +940,7 @@ class MailJobStore:
                 job = conn.execute("SELECT * FROM mail_jobs WHERE id=?", (job_id,)).fetchone()
                 if not job:
                     raise KeyError(job_id)
+                self._check_claim(job, now)
                 existing = conn.execute(
                     """
                     SELECT id FROM outbound_deliveries

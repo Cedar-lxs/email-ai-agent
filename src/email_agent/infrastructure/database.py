@@ -3,8 +3,11 @@
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+
+from ..domain.mail_jobs import JobLeaseLostError, current_job_lease
 
 
 class EmailDB:
@@ -41,6 +44,12 @@ class EmailDB:
                 decision_trace TEXT DEFAULT '',
                 attachment_manifest TEXT DEFAULT ''
             );
+            CREATE INDEX IF NOT EXISTS ix_processed_emails_received
+                ON processed_emails(received_at);
+            CREATE INDEX IF NOT EXISTS ix_processed_emails_status_received
+                ON processed_emails(status, received_at);
+            CREATE INDEX IF NOT EXISTS ix_processed_emails_sender_received
+                ON processed_emails(lower(sender), received_at);
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
@@ -105,6 +114,50 @@ class EmailDB:
         # 失败或等待重试的邮件仍需进入处理流程，不能仅凭记录存在就跳过。
         return row is not None and row["status"] not in {"failed", "retry"}
 
+    def _write_mail(
+        self,
+        sql: str,
+        params: tuple,
+        *,
+        message_id: str = "",
+        delivery_id: str = "",
+        outcome: str = "",
+    ):
+        """处理任务必须在同一个事务中验证领取凭证并写入，避免旧结果覆盖接管方。"""
+        lease = current_job_lease.get()
+        if lease is None:
+            # 人工审核和旧版同步入口不经过后台任务队列。
+            with self.conn:
+                self.conn.execute(sql, params)
+            return
+
+        # 附件提取在线程池执行。用独立连接，避免另一个线程提交尚未完成的校验事务。
+        with closing(sqlite3.connect(self.db_path, timeout=15)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if delivery_id:
+                # 进入投递阶段后，处理租约已经结束。只有本次投递及其任务结果都匹配时
+                # 才可补写审计信息，避免迟到的回执覆盖人工确认或后续投递的结果。
+                expected = {
+                    "auto_sent": ("accepted", "sent"),
+                    "awaiting_confirmation": ("uncertain", "awaiting_confirmation"),
+                    "draft_ready": ("cancelled", "draft_ready"),
+                }.get(outcome)
+                if (
+                    not expected
+                    or not conn.execute(
+                        """
+                    SELECT 1 FROM outbound_deliveries d JOIN mail_jobs j ON j.id=d.job_id
+                    WHERE d.id=? AND d.job_id=? AND d.business_message_id=?
+                      AND d.status=? AND j.status=?
+                    """,
+                        (delivery_id, lease.job_id, message_id, *expected),
+                    ).fetchone()
+                ):
+                    raise JobLeaseLostError("投递与当前任务不匹配或结果已变更，停止写入")
+            else:
+                lease.assert_processing(conn)
+            conn.execute(sql, params)
+
     def mark_processed(
         self,
         message_id: str,
@@ -117,7 +170,7 @@ class EmailDB:
         in_reply_to: str = "",
     ):
         # 重试时更新分析结果，但保留首次入库时间，避免同一封邮件跨天重复计入工单。
-        self.conn.execute(
+        self._write_mail(
             """
             INSERT INTO processed_emails
                 (message_id, subject, sender, received_at, intent, sentiment, status,
@@ -141,7 +194,6 @@ class EmailDB:
                 in_reply_to,
             ),
         )
-        self.conn.commit()
 
     def update_status(
         self,
@@ -150,10 +202,12 @@ class EmailDB:
         draft_text: str = "",
         draft_path: str = "",
         notes: str = "",
+        *,
+        delivery_id: str = "",
     ):
         replied_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S") if status == "replied" else None
         # 只更新状态时，空参数表示沿用原有草稿和备注。
-        self.conn.execute(
+        self._write_mail(
             """
             UPDATE processed_emails SET status=?,
                 draft_text=CASE WHEN ? != '' THEN ? ELSE draft_text END,
@@ -172,39 +226,65 @@ class EmailDB:
                 replied_at,
                 message_id,
             ),
+            message_id=message_id,
+            delivery_id=delivery_id,
+            outcome="auto_sent" if status == "replied" else "",
         )
-        self.conn.commit()
 
     def record_error(self, message_id: str, error: str, keep_status: bool = False):
         status_sql = "status=status" if keep_status else "status='failed'"
-        self.conn.execute(
+        self._write_mail(
             f"""
             UPDATE processed_emails SET {status_sql}, last_error=?,
                 retry_count=COALESCE(retry_count, 0)+1 WHERE message_id=?
         """,
             (error[:1000], message_id),
         )
-        self.conn.commit()
 
     def mark_failed(self, message_id: str, error: str):
         self.record_error(message_id, error)
 
     def get_pending_drafts(self):
-        return self.get_emails("draft_ready")
+        # 命令行需要列出全部待审邮件，只读取展示字段，避免同时加载正文和附件清单。
+        return self.conn.execute("""
+            SELECT message_id, sender, subject, draft_path
+            FROM processed_emails WHERE status='draft_ready'
+            ORDER BY received_at DESC, rowid DESC
+        """).fetchall()
 
-    def get_emails(self, status: str = "all", query: str = "", limit: int = 200):
-        sql = "SELECT * FROM processed_emails WHERE 1=1"
+    @staticmethod
+    def _email_filter(status: str, query: str) -> tuple[str, list[str]]:
+        """总数与当前页共用相同的状态筛选和关键词匹配范围。"""
+        clauses = []
         params = []
         if status and status != "all":
-            sql += " AND status=?"
+            clauses.append("status=?")
             params.append(status)
         if query.strip():
-            sql += " AND (subject LIKE ? OR sender LIKE ? OR intent LIKE ? OR original_body LIKE ?)"
+            clauses.append(
+                "(subject LIKE ? OR sender LIKE ? OR intent LIKE ? OR original_body LIKE ?)"
+            )
             pattern = f"%{query.strip()}%"
             params.extend([pattern] * 4)
-        sql += " ORDER BY received_at DESC LIMIT ?"
-        params.append(limit)
-        return self.conn.execute(sql, params).fetchall()
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        return where, params
+
+    def count_emails(self, status: str = "all", query: str = "") -> int:
+        where, params = self._email_filter(status, query)
+        return self.conn.execute(
+            f"SELECT COUNT(*) FROM processed_emails{where}", params
+        ).fetchone()[0]
+
+    def get_emails(self, status: str = "all", query: str = "", limit: int = 200, offset: int = 0):
+        where, params = self._email_filter(status, query)
+        # 收件时间只精确到秒，同秒入库按 rowid 倒序，避免相邻页出现重复记录。
+        return self.conn.execute(
+            f"""
+            SELECT * FROM processed_emails{where}
+            ORDER BY received_at DESC, rowid DESC LIMIT ? OFFSET ?
+            """,
+            (*params, limit, offset),
+        ).fetchall()
 
     def get_status_counts(self):
         return {
@@ -233,6 +313,12 @@ class EmailDB:
         """,
             (sender_email, limit),
         ).fetchall()
+
+    def count_customer_tickets(self, sender_email: str) -> int:
+        return self.conn.execute(
+            "SELECT COUNT(*) FROM processed_emails WHERE lower(sender) = lower(?)",
+            (sender_email.strip(),),
+        ).fetchone()[0]
 
     def get_customer_history(self, sender_email: str, limit: int = 20):
         """返回指定客户的历史工单摘要，最新工单在前。"""
@@ -319,39 +405,37 @@ class EmailDB:
         return found
 
     def save_retrieval_trace(self, message_id: str, trace: dict):
-        self.conn.execute(
+        self._write_mail(
             "UPDATE processed_emails SET retrieval_trace=? WHERE message_id=?",
             (json.dumps(trace, ensure_ascii=False), message_id),
         )
-        self.conn.commit()
 
     def save_media_manifest(self, message_id: str, manifest: list[dict]):
-        self.conn.execute(
+        self._write_mail(
             "UPDATE processed_emails SET media_manifest=? WHERE message_id=?",
             (json.dumps(manifest, ensure_ascii=False), message_id),
         )
-        self.conn.commit()
 
     def save_multimodal_trace(self, message_id: str, trace: dict):
-        self.conn.execute(
+        self._write_mail(
             "UPDATE processed_emails SET multimodal_trace=? WHERE message_id=?",
             (json.dumps(trace, ensure_ascii=False), message_id),
         )
-        self.conn.commit()
 
-    def save_decision_trace(self, message_id: str, trace: dict):
-        self.conn.execute(
+    def save_decision_trace(self, message_id: str, trace: dict, *, delivery_id: str = ""):
+        self._write_mail(
             "UPDATE processed_emails SET decision_trace=? WHERE message_id=?",
             (json.dumps(trace, ensure_ascii=False), message_id),
+            message_id=message_id,
+            delivery_id=delivery_id,
+            outcome=trace.get("action", ""),
         )
-        self.conn.commit()
 
     def save_attachment_manifest(self, message_id: str, manifest: list[dict]):
-        self.conn.execute(
+        self._write_mail(
             "UPDATE processed_emails SET attachment_manifest=? WHERE message_id=?",
             (json.dumps(manifest, ensure_ascii=False), message_id),
         )
-        self.conn.commit()
 
     @staticmethod
     def parse_retrieval_trace(row) -> dict:
@@ -393,11 +477,10 @@ class EmailDB:
         return value if isinstance(value, list) else []
 
     def save_conversation(self, sender_email: str, message_id: str, role: str, content: str):
-        self.conn.execute(
+        self._write_mail(
             """
             INSERT INTO conversation_history (sender_email, message_id, role, content)
             VALUES (?, ?, ?, ?)
         """,
             (sender_email, message_id, role, content),
         )
-        self.conn.commit()

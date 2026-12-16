@@ -165,6 +165,95 @@ class WebTests(unittest.TestCase):
             self.client.get("/api/mails?page=invalid", headers=self.auth_headers).status_code, 400
         )
 
+    def add_mail_batch(self):
+        # 同一秒批量收件时，每封邮件只在四个可搜索字段中的一个包含关键词。
+        rows = []
+        for index in range(1, 208):
+            fields = ["Link down", "user@example.test", "网络连接", "No link"]
+            fields[index % 4] = "needle"
+            rows.append((f"draft-{index}", "draft_ready", *fields))
+        rows.append(("sent", "replied", "needle", "user@example.test", "网络连接", "No link"))
+        with self.db.conn:
+            self.db.conn.execute(
+                "UPDATE processed_emails SET received_at='2025-01-02' WHERE message_id='m1'"
+            )
+            self.db.conn.executemany(
+                """
+                INSERT INTO processed_emails
+                    (message_id, status, subject, sender, intent, original_body, received_at)
+                VALUES (?, ?, ?, ?, ?, ?, '2025-01-01 12:00:00')
+                """,
+                rows,
+            )
+
+    def mail_page(self, **params):
+        result = self.client.get("/api/mails", query_string=params, headers=self.auth_headers)
+        self.assertEqual(result.status_code, 200)
+        return result.get_json()
+
+    def test_mail_search_pages_past_200_with_stable_order_and_filtered_total(self):
+        self.add_mail_batch()
+        ids = []
+        for page in (10, 11, 12):
+            result = self.mail_page(q="  needle  ", page=page, page_size=20)
+            self.assertEqual(result["total"], 207)
+            self.assertEqual((result["page"], result["page_size"]), (page, 20))
+            self.assertEqual(len(result["mails"]), {10: 20, 11: 7, 12: 0}[page])
+            ids.extend(row["message_id"] for row in result["mails"])
+        self.assertEqual(ids, [f"draft-{index}" for index in range(27, 0, -1)])
+        self.assertEqual(self.mail_page(status="all", q="needle")["total"], 208)
+        self.assertEqual(self.mail_page(status="replied", q="needle")["total"], 1)
+        self.assertEqual(self.mail_page(q="unknown-keyword")["total"], 0)
+
+    def test_mail_pages_use_all_matching_rows_and_preserve_bounds(self):
+        self.add_mail_batch()
+        result = self.mail_page(status="all", page=3, page_size=500)
+        self.assertEqual(result["total"], 209)
+        self.assertEqual(result["page_size"], 100)
+        self.assertEqual(len(result["mails"]), 9)
+        first = self.mail_page(status="invalid", page=0, page_size=0)
+        self.assertEqual(first["total"], 208)
+        self.assertEqual((first["page"], first["page_size"]), (1, 1))
+        self.assertEqual(first["mails"][0]["message_id"], "m1")
+        self.assertEqual(self.mail_page(page=10**30)["mails"], [])
+
+    def test_cli_draft_list_includes_every_pending_message(self):
+        self.add_mail_batch()
+        drafts = self.db.get_pending_drafts()
+        self.assertEqual(len(drafts), 208)
+        self.assertEqual(drafts[-1]["message_id"], "draft-1")
+        self.assertTrue({"message_id", "sender", "subject", "draft_path"} <= set(drafts[0].keys()))
+
+    def test_database_only_returns_requested_page_to_python(self):
+        self.add_mail_batch()
+        loaded = []
+        original = self.db.conn.row_factory
+
+        def count_mail_rows(cursor, values):
+            row = original(cursor, values)
+            if "message_id" in row.keys():
+                loaded.append(row["message_id"])
+            return row
+
+        self.db.conn.row_factory = count_mail_rows
+        try:
+            result = self.mail_page(status="all", page=5, page_size=3)
+        finally:
+            self.db.conn.row_factory = original
+        self.assertEqual(loaded, [row["message_id"] for row in result["mails"]])
+        self.assertEqual(len(loaded), 3)
+
+    def test_customer_history_counts_all_tickets_before_limiting_results(self):
+        self.add_mail_batch()
+        result = self.client.get(
+            "/api/customers/USER@example.test/history?limit=5", headers=self.auth_headers
+        )
+        self.assertEqual(result.status_code, 200)
+        data = result.get_json()
+        self.assertEqual(data["total"], 156)
+        self.assertEqual(len(data["tickets"]), 5)
+        self.assertEqual(data["tickets"][0]["message_id"], "sent")
+
     def test_repaired_message_is_accessible_and_deletable_via_api(self):
         self.db.conn.execute("""INSERT INTO processed_emails
             (message_id, subject, sender, received_at, status, original_body)

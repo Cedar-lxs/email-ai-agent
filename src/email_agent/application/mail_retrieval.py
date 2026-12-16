@@ -4,8 +4,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from email_agent.domain.mail_routing import requires_manual_review
 from email_agent.domain.models import MultimodalObservation, ParsedEmail, RetrievalQuery
 from email_agent.domain.repositories import KnowledgeContextFormatter, KnowledgeRetriever
+from email_agent.domain.web_query import public_search_text
 from email_agent.infrastructure.attachment_storage import StoredAttachment
 from email_agent.infrastructure.product_index import (
     ProductIndex,
@@ -75,19 +77,22 @@ class MailRetrieval:
             keywords=keywords,
             identifiers=tuple(local_ids),
         )
-        # 附件正文及产品资料全文仅供本地检索。外部查询保留原有关键词，
-        # 型号从邮件和图片中重新提取，避免直接复用含附件正文的本地查询。
-        web_query = RetrievalQuery(
-            text=translated["body"],
-            subject=translated["subject"],
-            summary=summary,
-            intent=intent,
-            keywords=keywords,
-            identifiers=tuple(dict.fromkeys(self.extract_identifiers(base_text) + visual_ids)),
-        )
         results = self.retriever.retrieve(local_query, self.top_k)
         # 先按 top_k 召回候选，再按置信度筛选。后续是否联网只看通过筛选的片段数。
         hits = [hit for hit in results if hit.score >= self.min_confidence]
+        # 外搜仅从邮件、译文及图片型号提取公开词，排除附件、OCR 和产品库补充的字段。
+        public_text = ""
+        if not hits and not requires_manual_review(
+            f"{translated['subject']}\n{translated['body']}"
+        ):
+            public_text = public_search_text(
+                translated["subject"],
+                translated["body"],
+                email.subject,
+                email.body_text,
+                *(observation.model_numbers if observation else []),
+            )
+        web_query = RetrievalQuery(text=public_text, intent=intent)
         trace = getattr(
             self.retriever,
             "last_trace",

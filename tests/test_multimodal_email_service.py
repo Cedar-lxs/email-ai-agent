@@ -354,7 +354,11 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("secret_token_ABC123", local_query.text)
         self.assertNotIn("secret_token_ABC123", web_query)
         self.assertNotIn("link state disconnected", web_query)
-        self.assertIn("diagnosis", web_query)
+        self.assertIn("diagnosis", local_query.keywords)
+        self.assertNotIn("diagnosis", web_query)
+        trace = self.db.parse_retrieval_trace(self.db.get_email("m1"))
+        self.assertEqual(trace["query"], web_query)
+        self.assertNotIn("diagnosis", str(trace))
 
     async def test_visual_risk_signals_escalate_before_reply_generation(self):
         observation = MultimodalObservation(

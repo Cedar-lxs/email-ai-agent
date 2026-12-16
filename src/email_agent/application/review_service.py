@@ -3,7 +3,12 @@
 from pathlib import Path
 
 from email_agent.application.delivery_service import DeliveryUncertainError
+from email_agent.domain.mail_jobs import DeliveryStatus
 from email_agent.infrastructure.mail_sender import MailSender, SmtpOutcome
+
+
+class PendingDeliveryError(ValueError):
+    """已有一笔结果待确认的投递，不能继续操作草稿。"""
 
 
 class ReviewService:
@@ -13,11 +18,17 @@ class ReviewService:
         self.sender = delivery.sender
         self.draft_dir = str(draft_dir)
 
+    def uncertain_delivery(self, message_id: str):
+        active = self.delivery.store.get_active_delivery_for_message(message_id)
+        return active if active and active["status"] == DeliveryStatus.UNCERTAIN.value else None
+
     def require_draft(self, message_id: str):
         row = self.db.get_email(message_id)
         if not row:
             raise ValueError(f"找不到邮件: {message_id}")
         # 每次操作都复核数据库状态，避免从过期审核页继续编辑或批准已处理的草稿。
+        if self.uncertain_delivery(message_id):
+            raise PendingDeliveryError("该邮件有待确认的投递，请先在异常处理中心核实发送结果")
         if row["status"] != "draft_ready":
             raise ValueError(f"邮件状态不是 draft_ready，而是 {row['status']}")
         return row

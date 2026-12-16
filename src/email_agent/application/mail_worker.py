@@ -6,7 +6,13 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from email_agent.domain.mail_jobs import DeliveryCancelledError, JobStatus
+from email_agent.domain.mail_jobs import (
+    DeliveryCancelledError,
+    JobLease,
+    JobLeaseLostError,
+    JobStatus,
+    current_job_lease,
+)
 
 
 @dataclass(frozen=True)
@@ -59,56 +65,96 @@ class MailJobWorker:
         return received_at < self.clock() - timedelta(days=self.lookback_days)
 
     async def run_available(self, handler) -> list[JobRunResult]:
-        # batch_size 限制本轮领取数量，max_concurrent 限制同时执行数量。等待执行也会消耗租期。
-        claimed = []
-        for _ in range(self.batch_size):
-            job = self.store.claim_next(self.worker_id, self.lease_seconds)
-            if not job:
-                break
-            claimed.append(dict(job))
+        # 每个并发槽一次只领取一封邮件。尚未开始的邮件保留在数据库中，不消耗租期。
+        claimed = set()
+        results = {}
 
-        semaphore = asyncio.Semaphore(self.max_concurrent)
+        async def consume():
+            while len(claimed) < self.batch_size:
+                # 同名进程或同一进程的下一次领取都不能复用旧凭证。
+                owner = f"{self.worker_id}/{uuid.uuid4().hex}"
+                job = self.store.claim_next(
+                    self.worker_id, self.lease_seconds, lease_owner=owner, exclude_ids=claimed
+                )
+                if not job:
+                    return
+                position = len(claimed)
+                claimed.add(job["id"])
+                results[position] = await self._execute(job, handler)
 
-        async def execute(job):
-            async with semaphore:
-                try:
-                    raw = self.spool.read(job["raw_path"])
-                    # 解析前核对收件时记录的摘要，避免对损坏或错配的邮件生成回复。
-                    if hashlib.sha256(raw).hexdigest() != job["raw_sha256"]:
-                        raise ValueError("原始邮件校验失败")
-                    message = self.parse_raw_email(raw)
-                    message.imap_uid = str(job["imap_uid"])
-                    if self._is_stale(message):
-                        target = JobStatus.SKIPPED_STALE
-                    else:
-                        target = await handler(message, job["id"])
-                    # 投递服务可能已更新任务状态，不能用处理函数的返回值覆盖发送结果。
-                    current = self.store.get_job(job["id"])["status"]
-                    if current == JobStatus.PROCESSING.value:
-                        self.store.complete_job(job["id"], target, actor=self.worker_id)
-                    final = self.store.get_job(job["id"])["status"]
-                    return JobRunResult(job["id"], JobStatus(final))
-                except asyncio.CancelledError:
-                    # 进程停止时将取消信号向上传递，未完成的任务交由租约恢复机制处理。
-                    raise
-                except DeliveryCancelledError as exc:
-                    # 另一进程可能已恢复草稿。迟到的任务只读取结果，避免重复入队。
-                    current = self.store.get_job(job["id"])["status"]
-                    return JobRunResult(job["id"], JobStatus(current), str(exc))
-                except Exception as exc:
-                    current = self.store.get_job(job["id"])["status"]
-                    # 邮件可能已被 SMTP 服务器接受，此时禁止进入普通失败重试流程。
-                    if current == JobStatus.AWAITING_CONFIRMATION.value:
-                        return JobRunResult(job["id"], JobStatus.AWAITING_CONFIRMATION, str(exc))
-                    status = self.store.fail_job(
-                        job["id"],
-                        str(exc),
-                        self.max_attempts,
-                        self.retry_delays,
-                        actor=self.worker_id,
-                    )
-                    return JobRunResult(job["id"], status, str(exc))
+        slots = min(self.batch_size, self.max_concurrent)
+        consumers = [asyncio.create_task(consume()) for _ in range(slots)]
+        try:
+            await asyncio.gather(*consumers)
+        finally:
+            for task in consumers:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*consumers, return_exceptions=True)
+        return [results[position] for position in sorted(results)]
 
-        if not claimed:
-            return []
-        return list(await asyncio.gather(*(execute(job) for job in claimed)))
+    async def _execute(self, job, handler) -> JobRunResult:
+        lease = self.store.processing_lease(job)
+        token = current_job_lease.set(lease)
+        try:
+            return await self._process(job, handler, lease)
+        except (JobLeaseLostError, DeliveryCancelledError) as exc:
+            # 任务已交给别的进程或已恢复为草稿，迟到的处理结果只用于诊断。
+            status = self.store.get_job(lease.job_id)["status"]
+            return JobRunResult(lease.job_id, JobStatus(status), str(exc))
+        finally:
+            current_job_lease.reset(token)
+
+    async def _process(self, job, handler, lease: JobLease) -> JobRunResult:
+        job_id = lease.job_id
+        try:
+            raw = self.spool.read(job["raw_path"])
+            # 解析前核对收件时记录的摘要，避免对损坏或错配的邮件生成回复。
+            if hashlib.sha256(raw).hexdigest() != job["raw_sha256"]:
+                raise ValueError("原始邮件校验失败")
+            message = self.parse_raw_email(raw)
+            message.imap_uid = str(job["imap_uid"])
+            if self._is_stale(message):
+                target = JobStatus.SKIPPED_STALE
+            else:
+                self.store.assert_processing_lease(job_id)
+                target = await self._handle_with_renewal(handler, message, lease)
+            # 投递阶段由投递账本负责，处理线程只结束仍归自己所有的 processing 任务。
+            current = self.store.get_job(job_id)["status"]
+            if current == JobStatus.PROCESSING.value:
+                current = self.store.complete_job(job_id, target, actor=self.worker_id)["status"]
+            return JobRunResult(job_id, JobStatus(current))
+        except (JobLeaseLostError, DeliveryCancelledError):
+            raise
+        except Exception as exc:
+            status = JobStatus(self.store.get_job(job_id)["status"])
+            if status in {JobStatus.PROCESSING, JobStatus.SEND_PREPARED}:
+                status = self.store.fail_job(
+                    job_id, str(exc), self.max_attempts, self.retry_delays, actor=self.worker_id
+                )
+            return JobRunResult(job_id, status, str(exc))
+
+    async def _handle_with_renewal(self, handler, message, lease: JobLease) -> JobStatus:
+        work = asyncio.create_task(handler(message, lease.job_id))
+        try:
+            while not work.done():
+                done, _ = await asyncio.wait({work}, timeout=self.lease_seconds / 3)
+                if done:
+                    break
+                renewed = await asyncio.to_thread(
+                    self.store.renew_processing_lease,
+                    lease.job_id,
+                    lease.owner,
+                    self.lease_seconds,
+                )
+                if not renewed:
+                    # 进入 SMTP 阶段后已有独立租约，等待投递结果，禁止延长发送超时。
+                    status = self.store.get_job(lease.job_id)["status"]
+                    if status in {JobStatus.PROCESSING.value, JobStatus.RETRY_WAIT.value}:
+                        raise JobLeaseLostError("当前任务续租失败，停止本轮处理")
+                    break
+            return await work
+        finally:
+            if not work.done():
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)

@@ -4,6 +4,8 @@ from pathlib import Path
 
 from flask import current_app, jsonify, request, send_file
 
+from email_agent.application.delivery_service import DeliveryUncertainError
+from email_agent.application.review_service import PendingDeliveryError
 from email_agent.domain.mail_jobs import DeliveryCancelledError
 from email_agent.web.auth import token_required
 
@@ -36,12 +38,12 @@ def get_mails():
     }:
         status = "draft_ready"
 
-    all_mails = agent.db.get_emails(status, query)
-    total = len(all_mails)
-
-    start = (page - 1) * page_size
-    end = start + page_size
-    mails = [dict(row) for row in all_mails[start:end]]
+    total = agent.db.count_emails(status, query)
+    offset = (page - 1) * page_size
+    mails = []
+    if offset < total:
+        rows = agent.db.get_emails(status, query, limit=page_size, offset=offset)
+        mails = [dict(row) for row in rows]
 
     return jsonify({"mails": mails, "total": total, "page": page, "page_size": page_size})
 
@@ -57,7 +59,10 @@ def get_mail_detail(message_id):
     if not mail:
         return jsonify({"error": "邮件不存在"}), 404
 
-    draft_body = review.draft_body(mail)
+    # 审核通过后或发送进程中断时，原决策可能仍是待审核。投递账本记录实际待核实的正文。
+    uncertain = review.uncertain_delivery(message_id)
+    delivery_status = "awaiting_confirmation" if uncertain else mail["status"]
+    draft_body = uncertain["body"] if uncertain else review.draft_body(mail)
     # 详情页展示处理当时保存的证据和决策。即使知识库已经更新，也不重新生成这封邮件的依据。
     retrieval = agent.db.parse_retrieval_trace(mail)
     media = agent.db.parse_media_manifest(mail)
@@ -69,6 +74,7 @@ def get_mail_detail(message_id):
     return jsonify(
         {
             "mail": dict(mail),
+            "delivery_status": delivery_status,
             "draft_body": draft_body,
             "retrieval": retrieval,
             "media": media,
@@ -121,6 +127,15 @@ def get_mail_attachment(message_id, attachment_id):
     return send_file(path, mimetype=record.get("content_type") or None)
 
 
+def _pending_confirmation():
+    return jsonify(
+        {
+            "status": "awaiting_confirmation",
+            "error": "发送结果待确认，请先在异常处理中心核实，勿重复发送",
+        }
+    ), 409
+
+
 @bp.post("/mails/<path:message_id>/save")
 @token_required
 def save_draft(message_id):
@@ -136,6 +151,8 @@ def save_draft(message_id):
     try:
         review.edit(message_id, body)
         return jsonify({"message": "草稿已保存"})
+    except (DeliveryUncertainError, PendingDeliveryError):
+        return _pending_confirmation()
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -156,6 +173,8 @@ def approve_mail(message_id):
             body=body,
         )
         return jsonify({"message": "邮件已发送"})
+    except (DeliveryUncertainError, PendingDeliveryError):
+        return _pending_confirmation()
     except DeliveryCancelledError as exc:
         return jsonify({"error": str(exc)}), 409
     except Exception as e:
@@ -177,6 +196,8 @@ def reject_mail(message_id):
     try:
         review.reject(message_id, reason)
         return jsonify({"message": "草稿已拒绝"})
+    except (DeliveryUncertainError, PendingDeliveryError):
+        return _pending_confirmation()
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -234,7 +255,7 @@ def get_stats():
 @bp.get("/customers/<path:sender_email>/history")
 @token_required
 def get_customer_history(sender_email):
-    """按发件人查询历史工单，最多返回 100 条。"""
+    """按发件人统计全部工单，最近的工单明细最多返回 100 条。"""
     try:
         limit = min(100, max(1, int(request.args.get("limit", 20))))
     except (TypeError, ValueError):
@@ -242,12 +263,13 @@ def get_customer_history(sender_email):
     sender_email = sender_email.strip()
     if not sender_email:
         return jsonify({"error": "Customer email is required"}), 400
-    rows = current_app.extensions["services"].agent.db.get_customer_history(sender_email, limit)
+    db = current_app.extensions["services"].agent.db
+    rows = db.get_customer_history(sender_email, limit)
     return jsonify(
         {
             "customer": sender_email,
             "tickets": [dict(row) for row in rows],
-            "total": len(rows),
+            "total": db.count_customer_tickets(sender_email),
         }
     )
 

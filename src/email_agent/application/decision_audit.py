@@ -17,7 +17,15 @@ _BUSINESS_INTENT_TERMS = (
     "保修",
     "投诉",
 )
-_ACTIONS = {"auto_sent", "draft_ready", "escalated", "failed", "skipped_self", "unknown"}
+_ACTIONS = {
+    "awaiting_confirmation",
+    "auto_sent",
+    "draft_ready",
+    "escalated",
+    "failed",
+    "skipped_self",
+    "unknown",
+}
 _MODES = {"semi_auto", "full_auto", "unknown"}
 _SENTIMENTS = {"neutral", "positive", "angry", "negative", "unknown"}
 _URGENCIES = {"low", "medium", "high", "unknown"}
@@ -29,6 +37,7 @@ _BLOCKING_REASONS = {
     "missing_knowledge",
     "reply_generation_failed",
     "processing_failure",
+    "smtp_uncertain",
     "semi_auto_mode",
     "intent_not_auto_allowed",
     "media_processing_error",
