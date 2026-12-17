@@ -256,6 +256,54 @@ class OperationsApiTests(unittest.TestCase):
         self.assertEqual(operations["total_attention"], 3)
         self.assertTrue(operations["oldest_attention_at"])
 
+    def test_escalated_uncertain_delivery_is_visible_and_can_still_be_confirmed(self):
+        delivery_id, job_id = self._uncertain_delivery()
+
+        def post(path):
+            return self.client.post(
+                "/api/operations/" + path,
+                headers=self.auth_headers,
+                json={"reason": "handover to supervisor"},
+            )
+
+        result = post(f"mail-jobs/{job_id}/escalate")
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.get_json()["job"]["status"], "awaiting_confirmation")
+        self.assertEqual(self.client.get("/api/mails?status=draft_ready").get_json()["total"], 0)
+        self.assertEqual(self.db.get_pending_drafts(), [])
+        mails = self.client.get("/api/mails?status=awaiting_confirmation").get_json()
+        self.assertEqual(mails["mails"][0]["status"], "awaiting_confirmation")
+        self.assertEqual(
+            self.client.get("/api/mails/stats").get_json()["counts"]["awaiting_confirmation"], 1
+        )
+        self.assertEqual(post(f"deliveries/{delivery_id}/confirm-sent").status_code, 200)
+        self.assertEqual(self.db.get_status_counts(), {"replied": 1})
+        self.sender.deliver_message.assert_not_called()
+
+    def test_legacy_transfer_restores_pending_confirmation_on_recovery(self):
+        delivery_id, job_id = self._uncertain_delivery()
+        with self.store._connect() as conn:
+            conn.execute("UPDATE mail_jobs SET status='escalated' WHERE id=?", (job_id,))
+            conn.execute("UPDATE processed_emails SET status='escalated'")
+        self.store.recover_expired()
+        self.store.recover_expired()
+        self.assertEqual(self.store.get_job(job_id)["status"], "awaiting_confirmation")
+        self.assertEqual(self.store.get_operation_counts()["awaiting_confirmation"], 1)
+        self.delivery.confirm_sent(delivery_id, "operator", "verified in sent mailbox")
+        self.assertEqual(self.store.get_job(job_id)["status"], "sent")
+        self.sender.deliver_message.assert_not_called()
+
+    def test_recovery_filter_matches_only_historical_handoffs(self):
+        job_id = self._dead_letter()
+        self.store.escalate_job(job_id, "operator", "manual transfer")
+        self.db.mark_processed("new", "Other", "sender@test", status="escalated")
+        with self.store._connect() as conn:
+            self.store._append_event(conn, job_id, "historical_review", "dead_letter", "escalated")
+        result = self.client.get("/api/mails?status=historical_review").get_json()
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["mails"][0]["message_id"], "dead@example.com")
+        self.assertEqual(self.db.count_emails("escalated"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

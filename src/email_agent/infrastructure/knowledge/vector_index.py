@@ -85,13 +85,25 @@ class SQLiteVectorIndex:
             "deleted": len(stale),
         }
 
-    def search(self, query_vector: list[float], limit: int = 20) -> list[tuple[float, dict]]:
+    def search(
+        self,
+        query_vector: list[float],
+        limit: int = 20,
+        *,
+        active_chunks: dict[str, KnowledgeChunk] | None = None,
+    ) -> list[tuple[float, dict]]:
         query_norm = math.sqrt(sum(value * value for value in query_vector)) or 1.0
         scored = []
         # 不同模型即使向量维度相同也不能直接比较，查询时先按模型筛选，再检查维度。
         for row in self.conn.execute(
             "SELECT * FROM vectors WHERE model=?", (self.embedding_client.model,)
         ):
+            # 向量同步失败会保留旧库。取前 N 条之前先排除已删除、已换版的片段。
+            active = active_chunks.get(row["chunk_id"]) if active_chunks is not None else None
+            if active_chunks is not None and (
+                not active or active.content_hash != row["content_hash"]
+            ):
+                continue
             values = array.array("f")
             values.frombytes(row["vector"])
             if len(values) != len(query_vector):
@@ -103,11 +115,13 @@ class SQLiteVectorIndex:
                     score,
                     {
                         "chunk_id": row["chunk_id"],
-                        "content": row["content"],
-                        "source": row["source"],
-                        "section": row["section"],
-                        "identifiers": json.loads(row["identifiers_json"]),
-                        "metadata": json.loads(row["metadata_json"]),
+                        "content": active.content if active else row["content"],
+                        "source": active.source if active else row["source"],
+                        "section": active.section if active else row["section"],
+                        "identifiers": list(active.identifiers)
+                        if active
+                        else json.loads(row["identifiers_json"]),
+                        "metadata": active.metadata if active else json.loads(row["metadata_json"]),
                     },
                 )
             )

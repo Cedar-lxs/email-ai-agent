@@ -1,4 +1,4 @@
-"""Sanitized health reporting that never changes business outcomes."""
+"""经过美化处理、却无法改变业务结果的健康状况报告."""
 
 import inspect
 import logging

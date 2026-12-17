@@ -1,4 +1,4 @@
-"""DeepSeek vision-based multimodal analysis for email media."""
+"""基于DeepSeek视觉能力的邮件媒体多模态分析。"""
 
 import base64
 import os

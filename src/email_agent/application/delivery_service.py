@@ -1,8 +1,10 @@
-"""Persist outbound replies before crossing the SMTP send boundary."""
+"""在跨越SMTP发送边界之前持久化出站回复."""
 
 import hashlib
 import uuid
 
+from email_agent.application.recipient_guard import recipient_details
+from email_agent.domain.mail_address import validate_recipient
 from email_agent.domain.mail_jobs import DeliveryCancelledError, DeliveryStatus
 from email_agent.infrastructure.mail_sender import SmtpOutcome
 
@@ -26,6 +28,32 @@ class DeliveryService:
         domain = str(getattr(self.sender, "account", "") or "local").partition("@")[2]
         return f"<ea-{uuid.uuid4().hex}@{domain or 'local'}>"
 
+    def _check_origin(self, job_id, message_id, recipient):
+        validate_recipient(recipient)
+        if job_id:
+            job = self.store.get_job(job_id)
+            if not job or job["message_id"] != message_id:
+                raise ValueError("原邮件与投递任务不匹配")
+            if job["account"] != self.sender.account or job["folder"] not in (
+                "INBOX",
+                "__manual_review__",
+            ):
+                raise ValueError("投递任务不属于当前邮箱或文件夹")
+        if self.store.account and self.store.account != self.sender.account:
+            raise ValueError("发信邮箱与运行目录不匹配")
+
+    def _check_delivery(self, delivery):
+        self._check_origin(
+            delivery["job_id"], delivery["business_message_id"], delivery["recipient"]
+        )
+        # 旧版生成的待发记录和授权重发也必须通过原始邮件头核对。
+        if self.store.spool is not None:
+            details = recipient_details(
+                self.store, delivery["business_message_id"], delivery["recipient"]
+            )
+            if details["address_warning"]:
+                raise ValueError(details["address_warning"])
+
     def prepare_reply(
         self,
         *,
@@ -37,7 +65,9 @@ class DeliveryService:
         in_reply_to,
         created_by,
         supersedes_id=None,
+        review_version=None,
     ):
+        self._check_origin(job_id, business_message_id, recipient)
         # 以原邮件标识关联投递记录，自动回复和人工批准共用同一条防重复发送规则。
         active = self.store.get_active_delivery_for_message(business_message_id)
         if active and active["status"] == DeliveryStatus.UNCERTAIN.value:
@@ -57,10 +87,12 @@ class DeliveryService:
             body_sha256=hashlib.sha256(body.encode("utf-8")).hexdigest(),
             created_by=created_by,
             supersedes_id=supersedes_id,
+            **({"review_version": review_version} if review_version is not None else {}),
         )
 
     def send_prepared(self, delivery_id: str, *, manual_approval: bool = False):
         delivery = self.store.require_delivery(delivery_id, DeliveryStatus.PREPARED)
+        self._check_delivery(delivery)
         # 从投递记录还原已确定的收件人、正文和 Message-ID，避免发送时再读取可变草稿。
         message = self.sender.build_reply_message(
             delivery["recipient"],
@@ -102,6 +134,7 @@ class DeliveryService:
         if not str(actor).strip() or not str(reason).strip():
             raise ValueError("授权重发必须填写操作者和原因")
         original = self.store.require_delivery(delivery_id, DeliveryStatus.UNCERTAIN)
+        self._check_delivery(original)
         # 授权重发会生成新的 Message-ID，并保留与原投递记录的关联，便于追溯。
         replacement_id = self.store.replace_uncertain_delivery(
             delivery_id,

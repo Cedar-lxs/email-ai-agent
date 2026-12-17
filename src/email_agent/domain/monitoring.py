@@ -1,4 +1,4 @@
-"""Domain values shared by runtime monitoring components."""
+"""运行时监控组件共用的域值."""
 
 from dataclasses import dataclass
 from enum import Enum
@@ -22,8 +22,12 @@ class NotificationKind(str, Enum):
 class NotificationStatus(str, Enum):
     PENDING = "pending"
     SENDING = "sending"
+    # 已进入外部提交阶段，超时后不能推断为未送达。
+    DISPATCHING = "dispatching"
     SENT = "sent"
     FAILED = "failed"
+    # 只保留审计，不能再被补发或计为发送成功。
+    SUPPRESSED = "suppressed"
 
 
 @dataclass(frozen=True)
@@ -44,3 +48,5 @@ class PendingNotification:
     alert_id: str | None
     kind: str
     payload: dict
+    lease_owner: str = ""
+    lease_token: int = 0

@@ -1,4 +1,4 @@
-"""Atomic local storage for raw RFC 822 messages."""
+"""原始 RFC 822 报文的原子化本地存储."""
 
 import hashlib
 import os
@@ -22,14 +22,34 @@ class RawMailSpool:
         self.clock = clock or datetime.now
 
     def _validated_path(self, value) -> Path:
-        path = Path(value).resolve()
-        if path == self.root or self.root not in path.parents:
+        raw = Path(value)
+        candidate = raw if raw.is_absolute() else self.root / raw
+        path = candidate.resolve()
+        if path == self.root or self.root not in path.parents or path != candidate:
             raise ValueError("邮件文件不在原始邮件暂存目录内")
         return path
 
+    def storage_key(self, path) -> str:
+        return self._validated_path(path).relative_to(self.root).as_posix()
+
+    def migration_key(self, value, digest: str) -> str:
+        path = Path(value)
+        if not path.is_absolute():
+            return self.storage_key(value)
+        if (
+            path.parent.parent.name != self.root.name
+            or not re.fullmatch(r"[0-9]{4}-[0-9]{2}", path.parent.name)
+            or path.suffix != ".eml"
+        ):
+            raise ValueError("原件路径无法安全迁移")
+        key = self.storage_key(self.root / path.parent.name / path.name)
+        if hashlib.sha256(self.read(key)).hexdigest() != digest:
+            raise ValueError("迁移原件的摘要不匹配")
+        return key
+
     def store(self, job_id: str, raw_bytes: bytes) -> StoredRawMail:
         safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(job_id))
-        month_dir = self.root / self.clock().strftime("%Y-%m")
+        month_dir = self._validated_path(self.clock().strftime("%Y-%m"))
         month_dir.mkdir(parents=True, exist_ok=True)
         target = month_dir / f"{safe_id}.eml"
         # 临时文件和目标文件放在同一目录，写入并刷盘后再原子替换，避免读到半封邮件。
@@ -65,7 +85,7 @@ class RawMailSpool:
         if not self.root.exists():
             return deleted
         for path in sorted(self.root.rglob("*.eml")):
-            resolved = path.resolve()
+            resolved = self._validated_path(path)
             if str(resolved) in referenced or resolved.stat().st_mtime > cutoff:
                 continue
             resolved.unlink()

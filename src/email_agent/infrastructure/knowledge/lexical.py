@@ -54,6 +54,10 @@ class LexicalKnowledgeRetriever:
     def retrieve(self, query, top_k: int = 3) -> list[KnowledgeHit]:
         return self.search(query.combined_text, query.intent, top_k)
 
+    def refresh_local(self) -> KnowledgeBase:
+        self.store = self.store.refreshed()
+        return self.store
+
     def rebuild(self) -> IndexStats:
         self.store = KnowledgeBase(str(self.knowledge_dir), self.chunk_size, self.chunk_overlap)
         stats = self.store.get_stats()

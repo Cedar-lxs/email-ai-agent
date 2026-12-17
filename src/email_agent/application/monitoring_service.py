@@ -1,8 +1,10 @@
-"""Orchestrate alert evaluation, durable delivery, and monitoring queries."""
+"""统筹告警评估、可靠投递以及监控查询。"""
 
 import json
 import uuid
 from datetime import datetime
+
+from email_agent.infrastructure.dingtalk import DingTalkResult
 
 
 class MonitoringService:
@@ -24,6 +26,13 @@ class MonitoringService:
         self.enabled = bool(source.get("enabled", True))
         self.clock = clock or datetime.now
         self.worker_id = worker_id or f"monitor-{uuid.uuid4().hex[:12]}"
+        self.recovery_window_minutes = max(1, int(source.get("reminder_cooldown_minutes", 60)))
+        self.lease_seconds = max(1, int(source.get("notification_lease_seconds", 60)))
+        timeout = getattr(notifier, "timeout_seconds", None)
+        retries = getattr(notifier, "retries", None)
+        if isinstance(timeout, int) and isinstance(retries, int):
+            # 预留连接、读写和重试所需时间，避免一次正常的慢请求耗尽租约。
+            self.lease_seconds = max(self.lease_seconds, 4 * timeout * (retries + 1) + 5)
 
     def _message(self, item) -> dict:
         payload = item.payload or {}
@@ -59,9 +68,20 @@ class MonitoringService:
         return {"title": title, "text": text}
 
     def _deliver(self, item):
-        result = self.notifier.send(self._message(item))
-        self.store.complete_notification(
+        message = self._message(item)
+        if item.lease_owner != self.worker_id or not self.store.begin_dispatch(
+            item, recovery_window_minutes=self.recovery_window_minutes
+        ):
+            return None
+        try:
+            result = self.notifier.send(message)
+        except Exception:
+            # 单条通知失败不能影响后续通知，不保存可能含地址及密钥的异常原文。
+            result = DingTalkResult(False, None, "transport_error", "钉钉通知发送失败")
+        recorded = self.store.complete_notification(
             item.id,
+            lease_owner=item.lease_owner,
+            lease_token=item.lease_token,
             ok=result.ok,
             response_code=result.response_code,
             error_code=result.error_code,
@@ -70,7 +90,7 @@ class MonitoringService:
                 "notification_retry_delays_seconds", [60, 300, 1800]
             ),
         )
-        return result
+        return result if recorded else None
 
     def run_once(self) -> dict:
         if not self.enabled:
@@ -87,20 +107,29 @@ class MonitoringService:
         self.store.start_heartbeat("monitor")
         sent = 0
         failed = 0
-        claimed = []
+        claimed = set()
         evaluation_results = []
         try:
             # 先持久化告警，再尝试通知。未配置钉钉时，工作台仍可以查看告警。
             evaluation_results = self.engine.evaluate_and_persist(now=self.clock())
             if self.notifier.configured:
-                # 按租约领取待发通知，避免手动检查和计划任务同时发送同一条提醒。
-                claimed = self.store.claim_notifications(
-                    self.worker_id,
-                    limit=int(self.config.get("notification_batch_size", 20)),
-                    lease_seconds=int(self.config.get("notification_lease_seconds", 60)),
-                )
-                for item in claimed:
+                # 每次只领取马上要发的那条。慢请求不消耗后续通知的租约。
+                limit = min(100, max(1, int(self.config.get("notification_batch_size", 20))))
+                while len(claimed) < limit:
+                    items = self.store.claim_notifications(
+                        self.worker_id,
+                        limit=1,
+                        lease_seconds=self.lease_seconds,
+                        recovery_window_minutes=self.recovery_window_minutes,
+                        exclude_ids=claimed,
+                    )
+                    if not items:
+                        break
+                    item = items[0]
+                    claimed.add(item.id)
                     result = self._deliver(item)
+                    if result is None:
+                        continue
                     if result.ok:
                         sent += 1
                     else:
@@ -174,7 +203,7 @@ class MonitoringService:
         test_item = self.store.claim_notification(
             notification_id,
             self.worker_id,
-            lease_seconds=int(self.config.get("notification_lease_seconds", 60)),
+            lease_seconds=self.lease_seconds,
         )
         if test_item is None:
             return {
@@ -183,6 +212,12 @@ class MonitoringService:
                 "safe_summary": "测试通知暂时无法发送",
             }
         result = self._deliver(test_item)
+        if result is None:
+            return {
+                "ok": False,
+                "error_code": "notification_lease_lost",
+                "safe_summary": "测试通知已失去领取凭证，请核对状态",
+            }
         return {
             "ok": result.ok,
             "response_code": result.response_code,

@@ -27,7 +27,27 @@ class KnowledgeBase:
         self.chunks: list[KnowledgeChunk] = []
         self.load_errors: list[str] = []
         self._seen_hashes: set[str] = set()
+        self.revision = self._source_revision()
         self._load()
+
+    def _source_revision(self):
+        """仅检查受支持文件的元数据，避免每封邮件都重新解析文档或计算向量。"""
+        files = []
+        for path in sorted(self.knowledge_dir.rglob("*")):
+            if path.suffix.lower() in self.SUPPORTED_SUFFIXES and path.is_file():
+                info = path.stat()
+                files.append((path, info.st_ino, info.st_size, info.st_mtime_ns))
+        return tuple(files)
+
+    def is_current(self) -> bool:
+        return self.revision == self._source_revision()
+
+    def refreshed(self):
+        if self.is_current():
+            return self
+        return KnowledgeBase(
+            self.knowledge_dir, self.chunk_size, self.chunk_overlap, self.min_chunk_chars
+        )
 
     def _load(self):
         self.entries, self.chunks, self.load_errors, self._seen_hashes = [], [], [], set()

@@ -42,6 +42,9 @@ class ParsedEmail:
     imap_uid: str = ""
     media: list[EmailMedia] = field(default_factory=list)
     attachments: list[EmailAttachment] = field(default_factory=list)
+    # Reply-To 单独保留供核对。地址有歧义时仍需建档，但禁止直接投递。
+    reply_to: str = ""
+    address_error: str = ""
 
 
 @dataclass(frozen=True)
@@ -50,6 +53,7 @@ class IngestionResult:
     discovered_job_ids: tuple[str, ...]
     scanned_uids: tuple[int, ...]
     uid_validity: str
+    deferred_uids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

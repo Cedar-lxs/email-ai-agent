@@ -1,4 +1,4 @@
-"""Windows Task Scheduler integration for mail and independent monitoring."""
+"""邮件及独立监控功能与Windows任务计划程序集成。"""
 
 import subprocess
 from datetime import datetime, timedelta

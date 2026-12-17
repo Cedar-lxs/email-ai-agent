@@ -1,4 +1,4 @@
-"""Build concise, safe records of email processing decisions."""
+"""建立简洁、安全的邮件处理决策记录。"""
 
 _BUSINESS_INTENT_TERMS = (
     "business",
@@ -30,6 +30,7 @@ _MODES = {"semi_auto", "full_auto", "unknown"}
 _SENTIMENTS = {"neutral", "positive", "angry", "negative", "unknown"}
 _URGENCIES = {"low", "medium", "high", "unknown"}
 _BLOCKING_REASONS = {
+    "recipient_unverified",
     "self_message",
     "business_or_high_risk",
     "visual_risk",

@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from collections.abc import Iterable
 
 from email_agent.domain.models import IntentResult
 
@@ -46,8 +47,17 @@ def requires_manual_review(text: str) -> bool:
     return bool(_BUSINESS.search(normalized) or _RISKY_OPERATION.search(normalized))
 
 
-def reply_requires_manual_review(intent: IntentResult, *texts: str) -> bool:
+def reply_requires_manual_review(
+    intent: IntentResult, *texts: str, attachment_texts: Iterable[str] = ()
+) -> bool:
     """低风险技术类可继续检索和起草，模型要求人工确认时仍须阻止自动发送。"""
-    return intent.needs_human is not False or any(
-        requires_manual_review(text) for text in texts if text
-    )
+    # 缺少风险级别时允许生成草稿，但不把未识别的情绪和紧急程度当成低风险。
+    if (
+        intent.needs_human is not False
+        or intent.sentiment not in ("positive", "neutral", "negative")
+        or intent.urgency not in ("low", "medium")
+        or any(requires_manual_review(text) for text in texts if text)
+    ):
+        return True
+    # 模型只能看到限定长度的上下文。另逐份筛查已提取的文本，避免后面的附件被遮住。
+    return any(requires_manual_review(text) for text in attachment_texts if text)

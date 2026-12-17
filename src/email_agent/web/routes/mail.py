@@ -1,12 +1,13 @@
 """邮件查询、附件下载、草稿审核和客户工单统计。"""
 
+from io import BytesIO
 from pathlib import Path
 
 from flask import current_app, jsonify, request, send_file
 
 from email_agent.application.delivery_service import DeliveryUncertainError
+from email_agent.application.recipient_guard import recipient_details, verified_original
 from email_agent.application.review_service import PendingDeliveryError
-from email_agent.domain.mail_jobs import DeliveryCancelledError
 from email_agent.web.auth import token_required
 
 from .blueprint import bp
@@ -28,6 +29,8 @@ def get_mails():
 
     if status not in {
         "draft_ready",
+        "awaiting_confirmation",
+        "historical_review",
         "replied",
         "escalated",
         "rejected",
@@ -59,10 +62,7 @@ def get_mail_detail(message_id):
     if not mail:
         return jsonify({"error": "邮件不存在"}), 404
 
-    # 审核通过后或发送进程中断时，原决策可能仍是待审核。投递账本记录实际待核实的正文。
-    uncertain = review.uncertain_delivery(message_id)
-    delivery_status = "awaiting_confirmation" if uncertain else mail["status"]
-    draft_body = uncertain["body"] if uncertain else review.draft_body(mail)
+    delivery_status, draft_body, draft_version = review.review_snapshot(mail)
     # 详情页展示处理当时保存的证据和决策。即使知识库已经更新，也不重新生成这封邮件的依据。
     retrieval = agent.db.parse_retrieval_trace(mail)
     media = agent.db.parse_media_manifest(mail)
@@ -76,14 +76,38 @@ def get_mail_detail(message_id):
             "mail": dict(mail),
             "delivery_status": delivery_status,
             "draft_body": draft_body,
+            "draft_version": draft_version,
             "retrieval": retrieval,
             "media": media,
             "multimodal": multimodal,
             "decision": decision,
             "attachments": attachments,
             "reply_subject": reply_subject,
+            **recipient_details(getattr(agent, "mail_jobs", None), message_id, mail["sender"]),
         }
     )
+
+
+@bp.get("/mails/<path:message_id>/original")
+@token_required
+def download_original(message_id):
+    """原件强制下载，绝不在工作台同源页面执行原始 HTML。"""
+    agent = current_app.extensions["services"].agent
+    if not agent.db.get_email(message_id):
+        return jsonify({"error": "邮件不存在"}), 404
+    try:
+        raw = verified_original(getattr(agent, "mail_jobs", None), message_id)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 404
+    response = send_file(
+        BytesIO(raw),
+        as_attachment=True,
+        download_name="original.eml",
+        mimetype="application/octet-stream",
+    )
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @bp.get("/mails/<path:message_id>/media/<media_id>")
@@ -136,23 +160,37 @@ def _pending_confirmation():
     ), 409
 
 
+def _review_payload():
+    """仅省略字段才沿用旧草稿，解析失败或版本类型异常时不能继续审批。"""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return None
+    if "draft_version" in data and not isinstance(data["draft_version"], str):
+        return None
+    return data
+
+
 @bp.post("/mails/<path:message_id>/save")
 @token_required
 def save_draft(message_id):
     """保存人工编辑的回复正文。"""
     review = current_app.extensions["services"].review
 
-    data = request.get_json(silent=True) or {}
+    data = _review_payload()
+    if data is None:
+        return jsonify({"error": "草稿请求格式无效"}), 400
     body = data.get("body", "")
 
-    if not body.strip():
+    if not isinstance(body, str) or not body.strip():
         return jsonify({"error": "回复内容不能为空"}), 400
 
     try:
-        review.edit(message_id, body)
-        return jsonify({"message": "草稿已保存"})
+        saved, version = review.save_edit(message_id, body, version=data.get("draft_version"))
+        return jsonify({"message": "草稿已保存", "draft_body": saved, "draft_version": version})
     except (DeliveryUncertainError, PendingDeliveryError):
         return _pending_confirmation()
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 409
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -162,20 +200,24 @@ def save_draft(message_id):
 def approve_mail(message_id):
     """提交审核结果，未提供正文时沿用已保存的草稿。"""
     review = current_app.extensions["services"].review
-    data = request.get_json(silent=True) or {}
-    # 缺少正文时使用已保存的草稿。显式提交空字符串时保留原值，让审核服务拒绝空回复。
-    body = data["body"] if "body" in data else None
+    data = _review_payload()
+    if data is None:
+        return jsonify({"error": "审批请求格式无效，请重新核对草稿"}), 400
+    body = data.get("body")
+    if "body" in data and (not isinstance(body, str) or not body.strip()):
+        return jsonify({"error": "回复内容不能为空"}), 400
 
     try:
         review.approve(
             message_id,
             actor=request.current_auth.username,
             body=body,
+            version=data.get("draft_version"),
         )
         return jsonify({"message": "邮件已发送"})
     except (DeliveryUncertainError, PendingDeliveryError):
         return _pending_confirmation()
-    except DeliveryCancelledError as exc:
+    except ValueError as exc:
         return jsonify({"error": str(exc)}), 409
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -187,17 +229,20 @@ def reject_mail(message_id):
     """拒绝草稿时要求审核人给出原因。"""
     review = current_app.extensions["services"].review
 
-    data = request.get_json(silent=True) or {}
-    reason = data.get("reason", "").strip()
-
-    if not reason:
+    data = _review_payload()
+    if data is None:
+        return jsonify({"error": "拒绝请求格式无效"}), 400
+    reason = data.get("reason", "")
+    if not isinstance(reason, str) or not reason.strip():
         return jsonify({"error": "请填写拒绝原因"}), 400
 
     try:
-        review.reject(message_id, reason)
+        review.reject(message_id, reason.strip(), version=data.get("draft_version"))
         return jsonify({"message": "草稿已拒绝"})
     except (DeliveryUncertainError, PendingDeliveryError):
         return _pending_confirmation()
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 409
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -208,15 +253,23 @@ def delete_mails():
     """删除所选邮件并返回实际删除的邮件 ID。"""
     review = current_app.extensions["services"].review
 
-    data = request.get_json(silent=True) or {}
+    data = _review_payload()
+    if data is None:
+        return jsonify({"error": "删除请求格式无效"}), 400
     message_ids = data.get("message_ids", [])
 
-    if not message_ids:
+    if (
+        not isinstance(message_ids, list)
+        or not message_ids
+        or not all(isinstance(item, str) and item for item in message_ids)
+    ):
         return jsonify({"error": "未选择邮件"}), 400
 
     try:
-        deleted = review.delete(message_ids)
+        deleted = review.delete(message_ids, version=data.get("draft_version"), draft_only=True)
         return jsonify({"message": f"已删除 {len(deleted)} 封邮件", "deleted": deleted})
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 409
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 

@@ -54,6 +54,8 @@
 
         <el-select v-model="currentStatus" @change="handleSearch" style="width: 150px">
           <el-option label="待审核" value="draft_ready" />
+          <el-option label="待确认发送" value="awaiting_confirmation" />
+          <el-option label="历史补核" value="historical_review" />
           <el-option label="已发送" value="replied" />
           <el-option label="转人工" value="escalated" />
           <el-option label="已拒绝" value="rejected" />
@@ -61,6 +63,13 @@
         </el-select>
       </div>
 
+      <el-alert
+        v-if="currentStatus === 'historical_review'"
+        title="这些历史邮件已转人工。请先核对原邮箱的已发送记录，再决定是否需要回复。"
+        type="warning"
+        :closable="false"
+        show-icon
+      />
       <el-table
         v-loading="loading"
         :data="mails"

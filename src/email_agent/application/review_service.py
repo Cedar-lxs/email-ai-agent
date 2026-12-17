@@ -4,7 +4,7 @@ from pathlib import Path
 
 from email_agent.application.delivery_service import DeliveryUncertainError
 from email_agent.domain.mail_jobs import DeliveryStatus
-from email_agent.infrastructure.mail_sender import MailSender, SmtpOutcome
+from email_agent.infrastructure.mail_sender import MailSender, SmtpOutcome, normalize_customer_terms
 
 
 class PendingDeliveryError(ValueError):
@@ -22,61 +22,130 @@ class ReviewService:
         active = self.delivery.store.get_active_delivery_for_message(message_id)
         return active if active and active["status"] == DeliveryStatus.UNCERTAIN.value else None
 
+    def validate_address(self, message_id: str) -> str:
+        from email_agent.application.recipient_guard import validate_review_recipient
+
+        return validate_review_recipient(self.db, self.delivery.store, message_id)
+
     def require_draft(self, message_id: str):
         row = self.db.get_email(message_id)
         if not row:
             raise ValueError(f"找不到邮件: {message_id}")
         # 每次操作都复核数据库状态，避免从过期审核页继续编辑或批准已处理的草稿。
-        if self.uncertain_delivery(message_id):
+        active = self.delivery.store.get_active_delivery_for_message(message_id)
+        if active and active["status"] == DeliveryStatus.UNCERTAIN.value:
             raise PendingDeliveryError("该邮件有待确认的投递，请先在异常处理中心核实发送结果")
+        if active:
+            raise ValueError("已登记投递，请刷新后核对发送状态")
         if row["status"] != "draft_ready":
             raise ValueError(f"邮件状态不是 draft_ready，而是 {row['status']}")
         return row
 
     @staticmethod
     def draft_body(row) -> str:
-        # 优先读取磁盘上的最新编辑内容，文件缺失时回退到数据库中的正文。
-        path = Path(row["draft_path"] or "")
-        if path.is_file():
-            return MailSender.read_draft_body(path)
-        return row["draft_text"] or ""
+        return MailSender.draft_body(row)
 
-    def edit(self, message_id: str, body: str):
-        row = self.require_draft(message_id)
-        body = body.strip()
+    def review_snapshot(self, row):
+        """已登记投递时展示冻结的正文，不能再展示可变草稿。"""
+        store = self.delivery.store
+        delivery = store.get_active_delivery_for_message(row["message_id"])
+        if delivery:
+            status = {
+                DeliveryStatus.UNCERTAIN.value: "awaiting_confirmation",
+                DeliveryStatus.ACCEPTED.value: "replied",
+            }.get(delivery["status"], delivery["status"])
+            return status, delivery["body"], None
+        body = self.draft_body(row)
+        version = store.review_version(row, body) if row["status"] == "draft_ready" else None
+        return row["status"], body, version
+
+    @staticmethod
+    def _validated_body(body: str) -> str:
+        if not isinstance(body, str):
+            raise ValueError("回复正文必须是文本")
+        body = normalize_customer_terms(body.strip().replace("\r\n", "\n").replace("\r", "\n"))
         if not body or len(body) > 50000:
             raise ValueError("回复正文不能为空且不能超过 50000 字符")
+        return body
+
+    def _discard_file(self, path):
+        if not path:
+            return
+        try:
+            file = Path(path)
+            if file.parent.resolve() == Path(self.draft_dir).resolve() and file.is_file():
+                file.unlink()
+        except OSError:
+            # 草稿已经换版或删除，清理旧副本失败不改变数据库提交结果。
+            pass
+
+    def _save(self, row, body, version):
+        # 新文件成功写入后再以版本校验切换引用。竞争失败不能覆盖已批准的文件。
+        message_id = row["message_id"]
         path = self.sender.save_draft(
             row["sender"],
             row["subject"],
             body,
             self.draft_dir,
             message_id=message_id,
-            filepath=row["draft_path"] or "",
         )
-        self.db.update_status(message_id, "draft_ready", body, path, "人工已编辑")
+        try:
+            new_version = self.delivery.store.save_review_edit(message_id, version, body, path)
+        except Exception:
+            self._discard_file(path)
+            raise
+        self._discard_file(row["draft_path"])
+        return path, new_version
+
+    def save_edit(self, message_id: str, body: str, *, version: str | None = None):
+        row = self.require_draft(message_id)
+        body = self._validated_body(body)
+        if version is None:
+            version = self.delivery.store.review_version(row)
+        _, new_version = self._save(row, body, version)
+        return body, new_version
+
+    def edit(self, message_id: str, body: str):
+        row = self.require_draft(message_id)
+        version = self.delivery.store.review_version(row)
+        path, _ = self._save(row, self._validated_body(body), version)
         return path
 
-    def approve(self, message_id: str, actor: str = "cli", body: str | None = None):
-        # 审核页允许修改后直接批准，需先保存本次提交的正文再准备投递。
-        if body is not None:
-            self.edit(message_id, body)
+    def approve(
+        self,
+        message_id: str,
+        actor: str = "cli",
+        body: str | None = None,
+        *,
+        version: str | None = None,
+    ):
+        recipient = self.validate_address(message_id)
         row = self.require_draft(message_id)
-        body = self.draft_body(row)
+        if recipient != row["sender"]:
+            raise ValueError("收件人已变更，请重新核对原邮件")
+        previous = self.draft_body(row)
+        current = self.delivery.store.review_version(row, previous)
+        if version is not None and version != current:
+            raise ValueError("草稿已被修改，请刷新后重新审核")
+        # 直接使用审核人确认的正文，后续绝不从可变文件重新加载作为投递内容。
+        body = self._validated_body(previous if body is None else body)
         # 为尚未关联队列任务的旧草稿补建任务，沿用统一的投递审计流程。
         job = self.delivery.store.ensure_review_job(
             message_id,
             getattr(self.sender, "account", "") or "manual-review",
             actor,
         )
+        if body != previous or body != row["draft_text"]:
+            _, current = self._save(row, body, current)
         delivery_id = self.delivery.prepare_reply(
             job_id=job["id"],
             business_message_id=message_id,
-            recipient=row["sender"],
+            recipient=recipient,
             subject=row["subject"],
             body=body,
             in_reply_to=message_id,
             created_by=actor,
+            review_version=current,
         )
         result = self.delivery.send_prepared(delivery_id, manual_approval=True)
         # 仅在确认未提交给 SMTP 时恢复待审核状态。结果未知的投递需先核实。
@@ -89,9 +158,16 @@ class ReviewService:
         if result.outcome == SmtpOutcome.UNCERTAIN:
             raise DeliveryUncertainError("SMTP 发送结果未知，等待人工确认")
 
-    def reject(self, message_id: str, reason: str = "人工拒绝"):
-        self.require_draft(message_id)
-        self.db.update_status(message_id, "rejected", notes=reason)
+    def reject(self, message_id: str, reason: str = "人工拒绝", *, version: str | None = None):
+        row = self.require_draft(message_id)
+        if version is None:
+            version = self.delivery.store.review_version(row)
+        self.delivery.store.reject_review(message_id, reason, version)
 
-    def delete(self, message_ids: list[str]) -> list[str]:
-        return self.db.delete_emails(message_ids)
+    def delete(
+        self, message_ids: list[str], *, version: str | None = None, draft_only: bool = False
+    ) -> list[str]:
+        rows = self.delivery.store.delete_reviews(message_ids, version, draft_only=draft_only)
+        for row in rows:
+            self._discard_file(row["draft_path"])
+        return [row["message_id"] for row in rows]

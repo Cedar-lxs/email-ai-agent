@@ -306,7 +306,14 @@ const kindLabel = (kind) =>
     kind
   ] || kind
 const notificationLabel = (status) =>
-  ({ pending: '待发送', sending: '发送中', sent: '已发送', failed: '发送失败' })[status] || status
+  ({
+    pending: '待发送',
+    sending: '发送中',
+    dispatching: '提交中',
+    sent: '已发送',
+    failed: '发送失败',
+    suppressed: '已停止补发'
+  })[status] || status
 const compact = (value) => JSON.stringify(value || {})
 const parseTime = (value) => new Date(String(value || '').replace(' ', 'T'))
 const formatTime = (value) => {

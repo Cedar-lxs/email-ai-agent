@@ -1,4 +1,4 @@
-"""Safe local storage and bounded text extraction for ordinary email attachments."""
+"""适用于普通邮件附件的安全本地存储与受限文本提取。"""
 
 import hashlib
 import re
@@ -38,7 +38,7 @@ class AttachmentStorage:
         self.config = config or {}
         self.max_attachments_per_email = int(self.config.get("max_attachments_per_email", 8))
         self.max_attachment_bytes = int(self.config.get("max_attachment_bytes", 10 * 1024 * 1024))
-        self.max_extracted_chars = int(self.config.get("max_extracted_chars", 12000))
+        self.max_extracted_chars = max(0, int(self.config.get("max_extracted_chars", 12000)))
 
     def save(
         self, message_id: str, attachments: list[EmailAttachment]
@@ -120,23 +120,27 @@ class AttachmentStorage:
 
     def _extract(self, item: EmailAttachment, path: Path) -> tuple[str, str, str]:
         content_type = item.content_type.lower().split(";", 1)[0].strip()
+        # 探测上限之外的一个字符。超限时仍保留预览，同时阻止普通邮件直接发送。
+        probe_limit = self.max_extracted_chars + 1
         try:
             if content_type in self.PDF_TYPES:
-                text = self._extract_pdf(path, self.max_extracted_chars)
+                text = self._extract_pdf(path, probe_limit)
             elif content_type in self.DOCX_TYPES:
-                text = self._extract_docx(path, self.max_extracted_chars)
+                text = self._extract_docx(path, probe_limit)
             elif content_type in self.XLSX_TYPES:
-                text = self._extract_xlsx(path, self.max_extracted_chars)
+                text = self._extract_xlsx(path, probe_limit)
             elif content_type in self.TEXT_TYPES or path.suffix.lower() in {".csv", ".txt"}:
-                text = path.read_bytes()[: self.max_extracted_chars * 4].decode(
-                    "utf-8", errors="replace"
-                )
+                text = item.data[: probe_limit * 4].decode("utf-8", errors="replace")
             else:
                 # 未支持的格式只登记元数据，和解析器执行失败分开记录。
                 return "", "metadata_only", ""
         except Exception as exc:
             return "", "extraction_failed", str(exc)
-        return text[: self.max_extracted_chars], "extracted", ""
+        if len(text) > self.max_extracted_chars:
+            return text[: self.max_extracted_chars], "extracted", "附件提取文本已截断"
+        if "\ufffd" in text or "\x00" in text:
+            return text, "extracted", "附件含无法正确解码的内容"
+        return text, "extracted", ""
 
     @staticmethod
     def _extract_pdf(path: Path, max_chars: int) -> str:
@@ -184,12 +188,15 @@ class AttachmentStorage:
     @staticmethod
     def _extract_docx(path: Path, max_chars: int) -> str:
         from docx import Document
+        from docx.oxml.ns import qn
+        from docx.text.paragraph import Paragraph
 
         document = Document(str(path))
         lines = []
         total = 0
-        for paragraph in document.paragraphs:
-            text = paragraph.text
+        # document.paragraphs 不含表格。按文档顺序读取所有正文段落，包含嵌套单元格。
+        for node in document.element.body.iter(qn("w:p")):
+            text = Paragraph(node, document).text
             if not text:
                 continue
             remaining = max_chars - total
@@ -211,12 +218,17 @@ class AttachmentStorage:
             for worksheet in workbook.worksheets:
                 if total >= max_chars:
                     break
-                header = f"[{worksheet.title}]"
-                rows.append(header[: max_chars - total])
-                total += len(rows[-1])
+                # 只有工作表名时仍视为空附件，避免无可读内容的工作簿自动通过。
+                include_title = True
                 for row in worksheet.iter_rows(values_only=True):
                     if total >= max_chars:
                         break
+                    if not any(value is not None and str(value).strip() for value in row):
+                        continue
+                    if include_title:
+                        rows.append(f"[{worksheet.title}]"[: max_chars - total])
+                        total += len(rows[-1])
+                        include_title = False
                     line = ",".join("" if value is None else str(value) for value in row)
                     rows.append(line[: max_chars - total])
                     total += len(rows[-1])

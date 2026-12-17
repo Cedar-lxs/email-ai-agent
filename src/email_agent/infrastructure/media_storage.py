@@ -1,4 +1,4 @@
-"""Local storage for email media used by multimodal analysis."""
+"""用于多模态分析的邮件媒体本地存储."""
 
 import hashlib
 import re

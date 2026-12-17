@@ -69,7 +69,10 @@ def escalate_mail_job(job_id):
         row = current_app.extensions["services"].agent.mail_jobs.escalate_job(
             job_id, request.current_auth.username, _operation_reason()
         )
-        return jsonify({"message": "任务已转人工", "job": dict(row)})
+        message = "任务已转人工"
+        if row["status"] == "awaiting_confirmation":
+            message = "已记录人工交接，发送结果仍需核实"
+        return jsonify({"message": message, "job": dict(row)})
     except KeyError:
         return jsonify({"error": "任务不存在"}), 404
     except ValueError as exc:

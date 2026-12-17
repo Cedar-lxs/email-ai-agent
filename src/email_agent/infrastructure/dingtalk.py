@@ -1,4 +1,4 @@
-"""Safe DingTalk robot transport with optional request signing."""
+"""支持可选请求签名的钉钉机器人安全传输。"""
 
 import base64
 import hashlib

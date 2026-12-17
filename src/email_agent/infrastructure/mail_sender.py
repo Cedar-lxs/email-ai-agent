@@ -4,12 +4,14 @@ SMTP 模块：通过阿里企业邮箱发送回复
 
 import re
 import smtplib
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr
 from enum import Enum
+from pathlib import Path
 
 from email_agent.domain.mail_jobs import DeliveryCancelledError
 
@@ -141,8 +143,6 @@ class MailSender:
         filepath: str = "",
     ) -> str:
         """保存结构化待审核草稿；可使用固定路径覆盖人工编辑版本。"""
-        from pathlib import Path
-
         Path(draft_dir).mkdir(parents=True, exist_ok=True)
 
         if filepath:
@@ -150,7 +150,8 @@ class MailSender:
         else:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             safe_address = re.sub(r"[^a-zA-Z0-9_.-]", "_", to_address.replace("@", "_at_"))
-            target = Path(draft_dir) / f"{timestamp}_{safe_address}.txt"
+            # 两个审核窗口可以在同一时刻保存，必须先写各自的文件再竞争数据库中的版本。
+            target = Path(draft_dir) / f"{timestamp}_{safe_address[:100]}_{uuid.uuid4().hex}.txt"
 
         reply_subject = self.build_reply_subject(subject)
         body = normalize_customer_terms(body)
@@ -171,10 +172,25 @@ class MailSender:
     def read_draft_body(filepath) -> str:
         """读取草稿分隔线之间的人工可编辑正文。"""
         text = filepath.read_text(encoding="utf-8")
-        parts = text.split("\n---\n")
-        if len(parts) < 3:
+        # 技术说明可能自己使用 Markdown 分隔线，只识别文件最外层的两条。
+        _, opening, rest = text.partition("\n---\n")
+        body, closing, _ = rest.rpartition("\n---\n")
+        if not opening or not closing:
             raise ValueError(f"草稿格式无效: {filepath}")
-        return parts[1].strip()
+        return body.strip()
+
+    @staticmethod
+    def draft_body(row) -> str:
+        """兼容旧版磁盘草稿。已发送邮件只取已确认的正文，避免误读后改的文件。"""
+        if row["status"] == "draft_ready" and row["draft_path"]:
+            path = Path(row["draft_path"])
+            try:
+                if path.is_file():
+                    return MailSender.read_draft_body(path)
+            except FileNotFoundError:
+                # 另一个审核窗口已提交新文件并移除旧文件，当前行仍有原快照。
+                pass
+        return row["draft_text"] or ""
 
     @staticmethod
     def build_reply_subject(original_subject: str) -> str:

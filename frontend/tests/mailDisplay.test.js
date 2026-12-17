@@ -8,6 +8,9 @@ import {
 } from '../src/utils/mailDisplay.js'
 
 test('邮件列表和详情使用统一的审核状态', () => {
+  assert.equal(getStatusLabel('prepared'), '准备发送')
+  assert.equal(getStatusLabel('sending'), '发送中')
+  assert.equal(getDecisionSummary({ action: 'draft_ready' }, 'sending').action, 'sending')
   assert.equal(getStatusLabel('draft_ready'), '待审核')
   assert.equal(getStatusType('draft_ready'), 'warning')
   assert.equal(getStatusLabel('replied'), '已发送')

@@ -152,24 +152,56 @@ class AIProcessor:
     # 意图识别
     # ============================================================
 
+    @staticmethod
+    def _validated_intent(data: dict) -> IntentResult:
+        """分类与风险标记必须明确，其余元数据出现时也须符合分类协议。"""
+        intent = data.get("intent")
+        if intent not in (
+            "技术参数咨询",
+            "安装配置",
+            "使用指导",
+            "故障排查",
+            "网络连接",
+            "软件固件",
+            "兼容性问题",
+            "其他技术问题",
+            "业务问题",
+        ):
+            # 不能把缺失的分类和非空摘要组合成可自动发送的“其他技术问题”。
+            raise ValueError("意图分类缺失或不在允许范围内")
+        sentiment = data.get("sentiment", "unknown")
+        urgency = data.get("urgency", "unknown")
+        language = data.get("source_language", "unknown")
+        summary = data.get("summary", "")
+        keywords = data.get("keywords", [])
+        if (
+            sentiment not in ("positive", "neutral", "negative", "angry", "unknown")
+            or urgency not in ("low", "medium", "high", "unknown")
+            or language not in ("en", "zh", "other", "unknown")
+            or not isinstance(summary, str)
+            or not isinstance(keywords, list)
+            or not all(isinstance(word, str) for word in keywords)
+            or not isinstance(data.get("needs_human"), bool)
+        ):
+            raise ValueError("意图分析字段缺失或格式无效")
+        return IntentResult(
+            intent=intent,
+            sentiment=sentiment,
+            urgency=urgency,
+            summary=summary,
+            keywords=keywords,
+            needs_human=data["needs_human"],
+            source_language=language,
+        )
+
     def analyze_intent(self, subject: str, body: str) -> IntentResult:
         """分析邮件意图和情绪"""
         logger.info(f"开始意图识别: subject='{subject[:50]}...'")
         prompt = INTENT_PROMPT.format(subject=subject, body=body[:2000])
-        response = self._call_llm(prompt, max_tokens=300)
-
         try:
+            response = self._call_llm(prompt, max_tokens=300)
             data = self._load_json_with_retry(response, "意图识别", max_tokens=300)
-            result = IntentResult(
-                intent=data.get("intent", "其他"),
-                sentiment=data.get("sentiment", "neutral"),
-                urgency=data.get("urgency", "low"),
-                summary=data.get("summary", ""),
-                keywords=data.get("keywords", []),
-                # 只有明确返回布尔值 false 才能放行，缺失或格式异常时交由人工确认。
-                needs_human=data.get("needs_human") is not False,
-                source_language=data.get("source_language", "unknown"),
-            )
+            result = self._validated_intent(data)
             logger.info(
                 f"意图识别完成: intent={result.intent}, sentiment={result.sentiment}, "
                 f"language={result.source_language}, needs_human={result.needs_human}"
@@ -177,7 +209,7 @@ class AIProcessor:
             return result
         except (ValueError, KeyError, TypeError) as e:
             # 解析失败，回退到默认值
-            logger.warning(f"意图解析失败: {e}, 原始返回: {response[:200]}")
+            logger.warning(f"意图解析失败: {e}")
             return IntentResult(
                 intent="其他",
                 sentiment="neutral",
@@ -191,20 +223,10 @@ class AIProcessor:
         """异步分析邮件意图和情绪"""
         logger.info(f"开始异步意图识别: subject='{subject[:50]}...'")
         prompt = INTENT_PROMPT.format(subject=subject, body=body[:2000])
-        response = await self._call_llm_async(prompt, max_tokens=300)
-
         try:
+            response = await self._call_llm_async(prompt, max_tokens=300)
             data = await self._load_json_with_retry_async(response, "意图识别", max_tokens=300)
-            result = IntentResult(
-                intent=data.get("intent", "其他"),
-                sentiment=data.get("sentiment", "neutral"),
-                urgency=data.get("urgency", "low"),
-                summary=data.get("summary", ""),
-                keywords=data.get("keywords", []),
-                # 只有明确返回布尔值 false 才能放行，缺失或格式异常时交由人工确认。
-                needs_human=data.get("needs_human") is not False,
-                source_language=data.get("source_language", "unknown"),
-            )
+            result = self._validated_intent(data)
             logger.info(f"异步意图识别完成: intent={result.intent}, sentiment={result.sentiment}")
             return result
         except (ValueError, KeyError, TypeError) as e:
@@ -284,6 +306,17 @@ class AIProcessor:
     # 回复生成
     # ============================================================
 
+    def _validated_reply(self, reply: str) -> str:
+        # 重试或英文改写也可能被截断。最终校验要忽略模板自动补上的落款。
+        normalized = self._normalize_signature(normalize_customer_terms(reply))
+        if self._contains_chinese(normalized):
+            raise ValueError("AI 回复未能转换为纯英文")
+        if not self.has_reply_body(normalized):
+            raise ValueError("AI 返回了空回复，未生成草稿")
+        if self._looks_incomplete(normalized):
+            raise ValueError("AI 回复正文仍不完整，需人工核对")
+        return normalized
+
     def generate_reply(
         self,
         subject: str,
@@ -321,13 +354,7 @@ class AIProcessor:
                 ENGLISH_REWRITE_PROMPT.format(text=reply),
                 max_tokens=self.reply_max_tokens,
             ).strip()
-        normalized = self._normalize_signature(normalize_customer_terms(reply))
-        if self._contains_chinese(normalized):
-            logger.error("AI 回复转换后仍包含中文")
-            raise ValueError("AI 回复未能转换为纯英文")
-        if not self.has_reply_body(normalized):
-            logger.error("AI 返回了空回复")
-            raise ValueError("AI 返回了空回复，未生成草稿")
+        normalized = self._validated_reply(reply)
         logger.info(f"回复生成完成，长度: {len(normalized)} 字符")
         return normalized
 
@@ -373,13 +400,7 @@ class AIProcessor:
                     max_tokens=self.reply_max_tokens,
                 )
             ).strip()
-        normalized = self._normalize_signature(normalize_customer_terms(reply))
-        if self._contains_chinese(normalized):
-            logger.error("异步AI回复转换后仍包含中文")
-            raise ValueError("AI 回复未能转换为纯英文")
-        if not self.has_reply_body(normalized):
-            logger.error("异步AI返回了空回复")
-            raise ValueError("AI 返回了空回复，未生成草稿")
+        normalized = self._validated_reply(reply)
         logger.info(f"异步回复生成完成，长度: {len(normalized)} 字符")
         return normalized
 
@@ -466,12 +487,32 @@ class AIProcessor:
             resp.raise_for_status()
             return await self._completion_content_async(resp, messages, max_tokens, client)
 
-    def _completion_content(self, response, messages: list, max_tokens: int) -> str:
+    @staticmethod
+    def _completion_choice(response) -> dict:
         payload = response.json()
-        choice = payload["choices"][0]
-        content = choice.get("message", {}).get("content") or ""
-        if content.strip() or choice.get("finish_reason") != "length":
-            return content
+        choices = payload.get("choices") if isinstance(payload, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ValueError("模型响应缺少有效候选文本")
+        return choices[0]
+
+    @staticmethod
+    def _completion_text(choice: dict) -> str:
+        # 即使已返回非空内容，截断、过滤和工具调用也不等于生成了完整回复。
+        if choice.get("finish_reason") != "stop":
+            raise ValueError("模型未正常结束生成")
+        message = choice.get("message")
+        if (
+            not isinstance(message, dict)
+            or message.get("refusal")
+            or not isinstance(message.get("content"), str)
+        ):
+            raise ValueError("模型未返回有效文本")
+        return message["content"]
+
+    def _completion_content(self, response, messages: list, max_tokens: int) -> str:
+        choice = self._completion_choice(response)
+        if choice.get("finish_reason") != "length":
+            return self._completion_text(choice)
         logger.warning("响应被截断，使用更大token重试")
         retry_tokens = max(max_tokens * 2, self.reasoning_retry_tokens)
         retry = httpx.post(
@@ -486,17 +527,14 @@ class AIProcessor:
             timeout=120.0,
         )
         retry.raise_for_status()
-        return retry.json()["choices"][0]["message"].get("content") or ""
+        return self._completion_text(self._completion_choice(retry))
 
     async def _completion_content_async(
         self, response, messages: list, max_tokens: int, client
     ) -> str:
-        payload = response.json()
-        choice = payload["choices"][0]
-        content = choice.get("message", {}).get("content") or ""
-        # 仅当正文为空且达到长度上限时才增加令牌预算，非空答复由调用方检查完整性。
-        if content.strip() or choice.get("finish_reason") != "length":
-            return content
+        choice = self._completion_choice(response)
+        if choice.get("finish_reason") != "length":
+            return self._completion_text(choice)
         logger.warning("异步响应被截断，使用更大token重试")
         retry_tokens = max(max_tokens * 2, self.reasoning_retry_tokens)
         retry = await client.post(
@@ -511,7 +549,7 @@ class AIProcessor:
             timeout=120.0,
         )
         retry.raise_for_status()
-        return retry.json()["choices"][0]["message"].get("content") or ""
+        return self._completion_text(self._completion_choice(retry))
 
     def _call_deepseek(self, messages: list, max_tokens: int) -> str:
         """DeepSeek 专用（其实就是 OpenAI 兼容接口）"""
@@ -520,6 +558,25 @@ class AIProcessor:
     async def _call_deepseek_async(self, messages: list, max_tokens: int) -> str:
         """异步 DeepSeek 调用"""
         return await self._call_openai_async(messages, max_tokens)
+
+    @staticmethod
+    def _claude_text(response) -> str:
+        payload = response.json()
+        if not isinstance(payload, dict) or payload.get("stop_reason") != "end_turn":
+            raise ValueError("Claude 未正常结束生成")
+        blocks = payload.get("content") or []
+        if (
+            not isinstance(blocks, list)
+            or not blocks
+            or any(
+                not isinstance(block, dict)
+                or block.get("type") != "text"
+                or not isinstance(block.get("text"), str)
+                for block in blocks
+            )
+        ):
+            raise ValueError("Claude 未返回有效文本")
+        return "\n".join(block["text"] for block in blocks)
 
     def _call_claude(self, messages: list, max_tokens: int) -> str:
         """Anthropic Claude API"""
@@ -539,7 +596,7 @@ class AIProcessor:
             timeout=60.0,
         )
         resp.raise_for_status()
-        return resp.json()["content"][0]["text"]
+        return self._claude_text(resp)
 
     async def _call_claude_async(self, messages: list, max_tokens: int) -> str:
         """异步 Anthropic Claude API"""
@@ -560,7 +617,7 @@ class AIProcessor:
                 timeout=60.0,
             )
             resp.raise_for_status()
-            return resp.json()["content"][0]["text"]
+            return self._claude_text(resp)
 
     @staticmethod
     def _is_primarily_chinese(text: str) -> bool:
@@ -623,7 +680,7 @@ class AIProcessor:
 
     @staticmethod
     def _looks_incomplete(text: str) -> bool:
-        value = text.strip().lower()
+        value = text.strip().lower().removesuffix("\ntechnical support").rstrip()
         if not value:
             return True
         incomplete_endings = (",", ":", ";", " and", " or", " next", " first", " then")

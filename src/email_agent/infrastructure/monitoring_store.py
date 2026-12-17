@@ -1,7 +1,8 @@
-"""SQLite persistence for health events, alerts, and notification leases."""
+"""健康事件、告警与通知租约的 SQLite 持久化存储."""
 
 import json
 import sqlite3
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -32,6 +33,7 @@ class MonitoringStore:
     def __init__(self, db, clock=None):
         self.db = db
         self.clock = clock or datetime.now
+        self._legacy_claims = threading.local()
         self._init_schema()
 
     @staticmethod
@@ -460,6 +462,9 @@ class MonitoringStore:
                             row["id"],
                         ),
                     )
+            if created:
+                # 新提醒或新一轮故障取代之前未提交的通知，停用通道时同样保留审计。
+                self._suppress_obsolete(conn, now)
         return created
 
     def acknowledge_alert(self, alert_id: str, actor: str, reason: str):
@@ -484,6 +489,7 @@ class MonitoringStore:
             """,
                 (now, actor, reason, now, alert_id),
             )
+            self._suppress_obsolete(conn, now)
             updated = conn.execute(
                 "SELECT * FROM monitor_alerts WHERE id=?", (alert_id,)
             ).fetchone()
@@ -576,17 +582,76 @@ class MonitoringStore:
         with self._connect() as conn:
             return self._queue_notification(conn, None, NotificationKind.TEST.value, payload, now)
 
+    @staticmethod
+    def _suppress_obsolete(conn, now, *, recovery_cutoff=None, sending_id=None):
+        """核对告警当前状态，跳过已处理、已有更新或超过时限的历史通知。"""
+        # 其他进程可能已提交 HTTP 请求，不抢占尚未到期的发送。领取者提交前可检查自己。
+        conn.execute(
+            """
+            UPDATE alert_notifications AS n
+            SET status='suppressed', next_attempt_at=NULL, lease_owner=NULL,
+                lease_expires_at=NULL, error_code='obsolete_notification',
+                error_summary='告警状态已变更或通知已过期，停止补发', updated_at=:now
+            WHERE (n.status='pending'
+                OR (n.status='failed' AND n.next_attempt_at IS NOT NULL)
+                OR (n.status='sending' AND (n.lease_expires_at<=:now OR n.id=:sending_id)))
+              AND n.kind IN ('triggered','reminder','recovered')
+              AND NOT EXISTS (
+                SELECT 1 FROM monitor_alerts a WHERE a.id=n.alert_id AND (
+                    (n.kind IN ('triggered','reminder') AND a.status='open'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM alert_notifications newer
+                            WHERE newer.alert_id=n.alert_id AND newer.rowid>n.rowid
+                        ))
+                    OR (n.kind='recovered' AND a.status='resolved'
+                        AND (:cutoff IS NULL OR n.created_at>=:cutoff)
+                        AND NOT EXISTS (
+                            SELECT 1 FROM monitor_alerts newer
+                            WHERE newer.rule_key=a.rule_key AND newer.rowid>a.rowid
+                        ))
+                )
+              )
+            """,
+            {"now": now, "sending_id": sending_id, "cutoff": recovery_cutoff},
+        )
+
     def claim_notifications(
-        self, worker_id: str, limit: int = 20, lease_seconds: int = 60
+        self,
+        worker_id: str,
+        limit: int = 20,
+        lease_seconds: int = 60,
+        *,
+        notification_id: str | None = None,
+        exclude_ids=(),
+        recovery_window_minutes: int = 60,
     ) -> list[PendingNotification]:
-        now_value = self._now_value()
-        now = self.timestamp(now_value)
-        lease = self.timestamp(now_value + timedelta(seconds=max(1, int(lease_seconds))))
+        if not worker_id:
+            raise ValueError("通知领取人不能为空")
+        excluded = tuple(exclude_ids)
+        placeholders = ",".join("?" for _ in excluded)
+        skip = f"AND id NOT IN ({placeholders})" if excluded else ""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            # 告警通知允许在发送租约到期后重新领取，避免进程退出导致通知永久滞留。
-            rows = conn.execute(
+            # 在拿到写锁之后再计算租约。等待其他事务期间，旧告警可能已被处理。
+            current = self._now_value()
+            now = self.timestamp(current)
+            lease = self.timestamp(current + timedelta(seconds=max(1, int(lease_seconds))))
+            cutoff = self.timestamp(
+                current - timedelta(minutes=max(1, int(recovery_window_minutes)))
+            )
+            self._suppress_obsolete(conn, now, recovery_cutoff=cutoff)
+            # 已提交请求但回执丢失，保留不确定结果供核实。只有提交前的领取可以被接管。
+            conn.execute(
                 """
+                UPDATE alert_notifications SET status='failed', next_attempt_at=NULL,
+                    lease_owner=NULL, lease_expires_at=NULL, updated_at=?,
+                    error_code='delivery_unknown', error_summary='发送结果未知，已停止自动补发'
+                WHERE status='dispatching' AND lease_expires_at<=?
+                """,
+                (now, now),
+            )
+            rows = conn.execute(
+                f"""
                 SELECT * FROM alert_notifications
                 WHERE (
                     status='pending'
@@ -594,68 +659,103 @@ class MonitoringStore:
                     OR (status='sending' AND lease_expires_at IS NOT NULL AND lease_expires_at<=?)
                 )
                 AND (next_attempt_at IS NULL OR next_attempt_at<=?)
-                ORDER BY created_at, id LIMIT ?
-            """,
-                (now, now, now, min(100, max(1, int(limit)))),
-            ).fetchall()
+                AND (? IS NULL OR id=?) {skip}
+                ORDER BY created_at, rowid
+                """,
+                (now, now, now, notification_id, notification_id, *excluded),
+            )
             claimed = []
             for row in rows:
+                try:
+                    payload = json.loads(row["payload_json"])
+                    if not isinstance(payload, dict):
+                        raise ValueError("通知内容格式错误")
+                except (TypeError, ValueError, RecursionError):
+                    # 保留损坏的记录，隔离单条异常，继续处理其余通知。
+                    conn.execute(
+                        """
+                        UPDATE alert_notifications SET status='suppressed', updated_at=?,
+                            lease_owner=NULL, lease_expires_at=NULL, next_attempt_at=NULL,
+                            error_code='invalid_payload', error_summary='通知内容损坏，已停止补发'
+                        WHERE id=?
+                        """,
+                        (now, row["id"]),
+                    )
+                    continue
+                # 领取次数单调递增，兼容旧库。相同 worker 再次接管也不能复用旧令牌。
+                token = int(row["attempt_count"]) + 1
                 conn.execute(
                     """
                     UPDATE alert_notifications SET status='sending', lease_owner=?,
-                        lease_expires_at=?, attempt_count=attempt_count+1, updated_at=?
+                        lease_expires_at=?, attempt_count=?, updated_at=?
                     WHERE id=?
-                """,
-                    (worker_id, lease, now, row["id"]),
+                    """,
+                    (worker_id, lease, token, now, row["id"]),
                 )
                 claimed.append(
                     PendingNotification(
                         id=row["id"],
                         alert_id=row["alert_id"],
                         kind=row["kind"],
-                        payload=json.loads(row["payload_json"] or "{}"),
+                        payload=payload,
+                        lease_owner=worker_id,
+                        lease_token=token,
                     )
                 )
-            return claimed
+                if len(claimed) >= min(100, max(1, int(limit))):
+                    break
+        # 旧的同步调用只传 id。仅兼容本线程最近一批、从未被接管的首次领取。
+        self._legacy_claims.items = {
+            item.id: (item.lease_owner, item.lease_token)
+            for item in claimed
+            if item.lease_token == 1
+        }
+        return claimed
 
     def claim_notification(
         self, notification_id: str, worker_id: str, lease_seconds: int = 60
     ) -> PendingNotification | None:
-        now_value = self._now_value()
-        now = self.timestamp(now_value)
-        lease = self.timestamp(now_value + timedelta(seconds=max(1, int(lease_seconds))))
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                """
-                SELECT * FROM alert_notifications
-                WHERE id=?
-                  AND (
-                    status='pending'
-                    OR (status='failed' AND next_attempt_at IS NOT NULL
-                        AND next_attempt_at<=?)
-                    OR (status='sending' AND lease_expires_at IS NOT NULL
-                        AND lease_expires_at<=?)
-                  )
-                  AND (next_attempt_at IS NULL OR next_attempt_at<=?)
-            """,
-                (notification_id, now, now, now),
-            ).fetchone()
-            if row is None:
-                return None
+        items = self.claim_notifications(
+            worker_id, limit=1, lease_seconds=lease_seconds, notification_id=notification_id
+        )
+        return items[0] if items else None
+
+    @staticmethod
+    def _owns_notification(conn, notification_id, owner, token, now):
+        return (
             conn.execute(
                 """
-                UPDATE alert_notifications SET status='sending', lease_owner=?,
-                    lease_expires_at=?, attempt_count=attempt_count+1, updated_at=?
-                WHERE id=?
+            SELECT 1 FROM alert_notifications
+            WHERE id=? AND status IN ('sending','dispatching') AND lease_owner=?
+              AND attempt_count=? AND lease_expires_at>?
             """,
-                (worker_id, lease, now, notification_id),
+                (notification_id, owner, token, now),
+            ).fetchone()
+            is not None
+        )
+
+    def begin_dispatch(
+        self, item: PendingNotification, *, recovery_window_minutes: int = 60
+    ) -> bool:
+        """发送前再校验告警和领取令牌，网络请求不占用数据库写锁。"""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self._now_value()
+            now = self.timestamp(current)
+            cutoff = self.timestamp(
+                current - timedelta(minutes=max(1, int(recovery_window_minutes)))
             )
-            return PendingNotification(
-                id=row["id"],
-                alert_id=row["alert_id"],
-                kind=row["kind"],
-                payload=json.loads(row["payload_json"] or "{}"),
+            self._suppress_obsolete(conn, now, recovery_cutoff=cutoff, sending_id=item.id)
+            return (
+                conn.execute(
+                    """
+                UPDATE alert_notifications SET status='dispatching', updated_at=?
+                WHERE id=? AND status='sending' AND lease_owner=?
+                  AND attempt_count=? AND lease_expires_at>?
+                """,
+                    (now, item.id, item.lease_owner, item.lease_token, now),
+                ).rowcount
+                == 1
             )
 
     def complete_notification(
@@ -667,31 +767,34 @@ class MonitoringStore:
         error_code: str = "",
         safe_summary: str = "",
         retry_delays_seconds=None,
-    ):
-        now_value = self._now_value()
-        now = self.timestamp(now_value)
+        lease_owner: str | None = None,
+        lease_token: int | None = None,
+    ) -> bool:
+        if lease_owner is None and lease_token is None:
+            lease_owner, lease_token = getattr(self._legacy_claims, "items", {}).pop(
+                notification_id, (None, None)
+            )
         retry_delays = [max(1, int(value)) for value in (retry_delays_seconds or [])]
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT * FROM alert_notifications WHERE id=?", (notification_id,)
-            ).fetchone()
-            if not row:
-                raise KeyError(notification_id)
+            current = self._now_value()
+            now = self.timestamp(current)
+            # 检查和回写在同一写事务内完成，迟到的结果不能改动已发送或已移交的记录。
+            if not self._owns_notification(conn, notification_id, lease_owner, lease_token, now):
+                return False
             next_attempt = None
             status = NotificationStatus.SENT.value if ok else NotificationStatus.FAILED.value
-            attempts = int(row["attempt_count"] or 0)
             # 每个重试间隔只用一次。用尽后保留失败记录，下一轮不再自动领取。
-            if not ok and attempts <= len(retry_delays):
+            if not ok and lease_token <= len(retry_delays):
                 next_attempt = self.timestamp(
-                    now_value + timedelta(seconds=retry_delays[attempts - 1])
+                    current + timedelta(seconds=retry_delays[lease_token - 1])
                 )
             conn.execute(
                 """
                 UPDATE alert_notifications SET status=?, next_attempt_at=?,
                     lease_owner=NULL, lease_expires_at=NULL, response_code=?,
                     error_code=?, error_summary=?, sent_at=?, updated_at=? WHERE id=?
-            """,
+                """,
                 (
                     status,
                     next_attempt,
@@ -703,12 +806,14 @@ class MonitoringStore:
                     notification_id,
                 ),
             )
+            return True
 
     def notification_channel_status(self) -> dict:
         with self._connect() as conn:
             row = conn.execute("""
                 SELECT status, error_code, error_summary, updated_at
-                FROM alert_notifications ORDER BY updated_at DESC, id DESC LIMIT 1
+                FROM alert_notifications WHERE status<>'suppressed'
+                ORDER BY updated_at DESC, id DESC LIMIT 1
             """).fetchone()
         return dict(row) if row else {}
 

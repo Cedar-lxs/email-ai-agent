@@ -1,6 +1,8 @@
 // 列表和详情沿用同一套状态名称与标签颜色。未知状态保留后端原值，便于排查。
 const statusMap = {
   draft_ready: { label: '待审核', type: 'warning' },
+  prepared: { label: '准备发送', type: 'warning' },
+  sending: { label: '发送中', type: 'warning' },
   awaiting_confirmation: { label: '待确认发送', type: 'warning' },
   auto_sent: { label: '已自动发送', type: 'success' },
   replied: { label: '已发送', type: 'success' },
@@ -15,6 +17,7 @@ export const getStatusLabel = (status) => statusMap[status]?.label ?? status
 export const getStatusType = (status) => statusMap[status]?.type ?? ''
 
 const reasonLabels = {
+  recipient_unverified: '收件地址需人工核对',
   smtp_uncertain: 'SMTP 发送结果待核实',
   business_or_high_risk: '业务诉求或风险待审核',
   visual_risk: '图片存在风险信号',
@@ -33,6 +36,7 @@ const reasonLabels = {
 }
 
 export function getDecisionSummary(decision, status) {
+  if (['prepared', 'sending'].includes(status)) return { action: status, reasons: [] }
   // 投递账本同时覆盖人工发送和中断恢复。旧记录中缺失的决策不能据此推断为发送失败。
   const action = decision.action
   if (status === 'awaiting_confirmation') {

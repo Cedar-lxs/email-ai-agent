@@ -68,7 +68,7 @@ web_search:
   timeout: 15
   max_results: 3
   retries: 1
-  auto_send_low_risk: true
+  auto_send_low_risk: false
   allowed_intents:
     - "安装配置"
     - "使用指导"

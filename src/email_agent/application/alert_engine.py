@@ -1,4 +1,4 @@
-"""Evaluate sanitized runtime signals against configured alert thresholds."""
+"""对照配置好的告警阈值，评估经过清洗的运行时信号."""
 
 import logging
 from collections import Counter

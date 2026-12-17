@@ -1,4 +1,4 @@
-"""Structured product facts distilled from the local knowledge directory."""
+"""从本地知识库提取得到的结构化产品信息。"""
 
 from __future__ import annotations
 

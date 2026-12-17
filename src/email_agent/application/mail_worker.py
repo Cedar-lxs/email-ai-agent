@@ -1,4 +1,4 @@
-"""Lease and execute durable mail jobs from the local raw-message spool."""
+"""任务执行"""
 
 import asyncio
 import hashlib
@@ -64,7 +64,7 @@ class MailJobWorker:
             return False
         return received_at < self.clock() - timedelta(days=self.lookback_days)
 
-    async def run_available(self, handler) -> list[JobRunResult]:
+    async def run_available(self, handler, *, account=None, folder="INBOX") -> list[JobRunResult]:
         # 每个并发槽一次只领取一封邮件。尚未开始的邮件保留在数据库中，不消耗租期。
         claimed = set()
         results = {}
@@ -74,7 +74,12 @@ class MailJobWorker:
                 # 同名进程或同一进程的下一次领取都不能复用旧凭证。
                 owner = f"{self.worker_id}/{uuid.uuid4().hex}"
                 job = self.store.claim_next(
-                    self.worker_id, self.lease_seconds, lease_owner=owner, exclude_ids=claimed
+                    self.worker_id,
+                    self.lease_seconds,
+                    lease_owner=owner,
+                    exclude_ids=claimed,
+                    account=account,
+                    folder=folder,
                 )
                 if not job:
                     return
@@ -114,6 +119,9 @@ class MailJobWorker:
                 raise ValueError("原始邮件校验失败")
             message = self.parse_raw_email(raw)
             message.imap_uid = str(job["imap_uid"])
+            # INTERNALDATE 代表邮箱收到该邮件的时间，优先于发件人填写的 Date。
+            if job["received_at"]:
+                message.received_at = job["received_at"]
             if self._is_stale(message):
                 target = JobStatus.SKIPPED_STALE
             else:

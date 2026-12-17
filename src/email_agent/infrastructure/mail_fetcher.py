@@ -8,10 +8,12 @@ import email
 import hashlib
 import imaplib
 import re
-from datetime import date
+from datetime import date, timezone
 from email.header import decode_header
+from email.parser import BytesHeaderParser
 from email.utils import parsedate_to_datetime
 
+from email_agent.domain.mail_address import parse_reply_address
 from email_agent.domain.models import EmailAttachment, EmailMedia, ParsedEmail
 
 
@@ -84,17 +86,59 @@ class MailFetcher:
             raise RuntimeError("IMAP UID 搜索结果无效") from exc
 
     def fetch_uid(self, uid: int) -> bytes:
+        """保留只需要原文字节的调用方式。"""
+        return self.fetch_uid_with_date(uid)[0]
+
+    def fetch_uid_with_date(self, uid: int) -> tuple[bytes, str]:
         # 使用 PEEK 拉取原文，避免下载时就被标为已读。后续由任务流程单独同步已读状态。
-        status, data = self._conn.uid("FETCH", str(int(uid)), "(BODY.PEEK[])")
+        try:
+            status, data = self._conn.uid("FETCH", str(int(uid)), "(INTERNALDATE BODY.PEEK[])")
+        except imaplib.IMAP4.error as exc:
+            # 少数服务器拒绝组合属性。仅在命令格式被拒绝时回退，断线仍由队列补拉。
+            if isinstance(exc, imaplib.IMAP4.abort) or "BAD" not in str(exc).upper():
+                raise
+            status, data = self._conn.uid("FETCH", str(int(uid)), "(BODY.PEEK[])")
         if status != "OK" or not data or not isinstance(data[0], tuple):
             raise RuntimeError(f"IMAP UID {uid} 拉取失败")
         raw = data[0][1]
         if not isinstance(raw, bytes):
             raise RuntimeError(f"IMAP UID {uid} 邮件内容无效")
-        return raw
+        return raw, self._internal_date(data)
+
+    @staticmethod
+    def _local_time(value: str) -> str:
+        """先按原时区解析，再转为与本机任务时钟一致的本地时间。"""
+        try:
+            parsed = parsedate_to_datetime(value)
+            # 邮件头中的 -0000 表示 UTC 时刻，标准库解析后不保留该时区。
+            if parsed.tzinfo is None and re.search(r"\s-0000(?:\s|$)", value):
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone()
+            return parsed.strftime("%Y-%m-%d %H:%M:%S")
+        except (ValueError, TypeError, OSError, OverflowError, IndexError):
+            return ""
+
+    @classmethod
+    def _internal_date(cls, data) -> str:
+        # 服务端可在正文前或后返回属性。只解析协议元数据，不从客户正文中读取日期。
+        fields = [data[0][0]]
+        if len(data) > 1 and isinstance(data[1], bytes):
+            fields.append(data[1])
+        metadata = b" ".join(value for value in fields if isinstance(value, bytes))
+        match = re.search(rb'\bINTERNALDATE\s+"([^"]+)"', metadata, re.IGNORECASE)
+        if not match:
+            return ""
+        return cls._local_time(match.group(1).decode("ascii", errors="replace"))
 
     def mark_uid_seen(self, uid: int):
-        status, _ = self._conn.uid("STORE", str(int(uid)), "+FLAGS", "\\Seen")
+        try:
+            status, _ = self._conn.uid("STORE", str(int(uid)), "+FLAGS", "\\Seen")
+        except imaplib.IMAP4.error as exc:
+            if isinstance(exc, imaplib.IMAP4.abort) or "BAD" not in str(exc).upper():
+                raise
+            # 仅在服务端拒绝原命令格式后尝试带括号的标记列表，仍然只追加已读标记。
+            status, _ = self._conn.uid("STORE", str(int(uid)), "+FLAGS.SILENT", r"(\Seen)")
         if status != "OK":
             raise RuntimeError(f"IMAP UID {uid} 标记已读失败")
 
@@ -118,13 +162,14 @@ class MailFetcher:
         emails = []
 
         for eid in email_ids:
-            status, msg_data = self._conn.fetch(eid, "(BODY.PEEK[])")
+            status, msg_data = self._conn.fetch(eid, "(INTERNALDATE BODY.PEEK[])")
             if status != "OK":
                 continue
 
             raw_email = msg_data[0][1]
             parsed = self._parse_raw_email(raw_email)
             if parsed:
+                parsed.received_at = self._internal_date(msg_data) or parsed.received_at
                 parsed.imap_uid = eid.decode("ascii", errors="ignore")
                 emails.append(parsed)
 
@@ -149,25 +194,26 @@ class MailFetcher:
         # --- 主题 ---
         subject = self._decode_mime_str(msg.get("Subject", "(无主题)"))
 
-        # --- 发件人 ---
-        sender_name, sender_addr = self._parse_sender(msg.get("From", ""))
+        address = parse_reply_address(msg)
 
         # --- Message-ID ---
-        message_id = msg.get("Message-ID", "").strip("<>")
+        message_id = str(msg.get("Message-ID", "")).strip().strip("<>")
         if not message_id:
             # 缺少 Message-ID 时使用原始字节的摘要，保证重复解析同一封邮件得到相同标识。
             digest = hashlib.sha256(raw_bytes).hexdigest()[:32]
             message_id = f"generated-{digest}@local"
 
-        # --- 接收时间 ---
-        date_str = msg.get("Date", "")
-        try:
-            received_at = parsedate_to_datetime(date_str).strftime("%Y-%m-%d %H:%M:%S")
-        except Exception:
-            received_at = date_str
+        # 旧任务可能只有原文，缺少服务器记录的收件时间时才使用 Date。
+        received_at = self._local_time(str(msg.get("Date", "")))
 
         # --- References / In-Reply-To ---
-        in_reply_to = msg.get("In-Reply-To", "").strip("<>")
+        parents = msg.get_all("In-Reply-To", [])
+        if parents:
+            parent = str(parents[0]).strip() if len(parents) == 1 else ""
+            in_reply_to = parent.strip("<>") if re.fullmatch(r"<[^<>\s]+>|[^<>\s]+", parent) else ""
+        else:
+            references = re.findall(r"<([^<>\s]+)>", str(msg.get("References", "")))
+            in_reply_to = references[-1] if references else ""
 
         # --- 正文 ---
         body_text = ""
@@ -225,8 +271,10 @@ class MailFetcher:
         return ParsedEmail(
             message_id=message_id,
             subject=subject,
-            sender=sender_addr,
-            sender_name=sender_name,
+            sender=address.address,
+            sender_name=address.display_name,
+            reply_to=address.reply_to,
+            address_error=address.error,
             body_text=body_text.strip(),
             body_html=body_html,
             received_at=received_at,
@@ -241,7 +289,8 @@ class MailFetcher:
 
     @staticmethod
     def extract_message_id(raw_bytes: bytes, raw_sha256: str = "") -> str:
-        msg = email.message_from_bytes(raw_bytes)
+        # 入队阶段只取头部。正文或嵌套附件损坏时由独立的处理任务负责重试。
+        msg = BytesHeaderParser().parsebytes(raw_bytes)
         message_id = str(msg.get("Message-ID", "")).strip().strip("<>")
         if message_id:
             return message_id
@@ -387,16 +436,6 @@ class MailFetcher:
         if not raw:
             return ""
         return self._decode_mime_str(raw).strip()
-
-    def _parse_sender(self, from_header: str) -> tuple:
-        """解析发件人：返回 (显示名, 邮箱地址)"""
-        # 格式通常是：周周 <zhouzhou@example.com>
-        match = re.match(r"(.*?)\s*<?([\w.+-]+@[\w-]+\.[\w.]+)>?", from_header)
-        if match:
-            name = self._decode_mime_str(match.group(1).strip().strip('"'))
-            addr = match.group(2)
-            return name, addr
-        return from_header, from_header
 
     def _strip_html(self, html: str) -> str:
         """简单去除 HTML 标签，获取纯文本"""

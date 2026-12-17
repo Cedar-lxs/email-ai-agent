@@ -17,6 +17,11 @@
               <span style="margin: 0 12px">|</span>
               <span>{{ formatMailTime(mail.received_at, true) }}</span>
             </p>
+            <p v-if="replyTo" class="mail-meta">指定回复地址　{{ replyTo }}</p>
+            <p v-if="recipient && mailStatus === 'draft_ready'" class="mail-meta">
+              {{ addressWarning ? '原件发件地址' : '最终收件人' }}　
+              <strong>{{ recipient }}</strong>
+            </p>
           </div>
           <el-tag :type="getStatusType(mailStatus)" size="large">
             {{ getStatusLabel(mailStatus) }}
@@ -24,6 +29,32 @@
           </el-tag>
         </div>
       </el-card>
+
+      <el-alert
+        v-if="mailStatus === 'escalated' && mail.notes"
+        :title="mail.notes"
+        type="info"
+        :closable="false"
+        show-icon
+      />
+      <el-alert
+        v-if="addressWarning && mailStatus !== 'replied'"
+        type="warning"
+        show-icon
+        :closable="false"
+        title="收件地址需人工核实，已暂停工作台发送"
+        :description="addressWarning"
+      />
+      <el-alert
+        v-if="sending || stale"
+        type="warning"
+        show-icon
+        :closable="false"
+        :title="sending ? '投递已登记，暂不可修改或撤销' : '请重新核对最新邮件状态'"
+      >
+        <span v-if="stale">请先复制需要保留的内容，刷新会重新加载服务器上的正文。</span>
+        <el-button link type="primary" @click="loadDetail">刷新邮件</el-button>
+      </el-alert>
 
       <el-alert
         v-if="mailStatus === 'awaiting_confirmation'"
@@ -45,7 +76,14 @@
               <div class="card-header">
                 <span class="section-index">01</span>
                 <h3>客户原始邮件</h3>
-                <small>原文只读</small>
+                <el-link
+                  v-if="originalAvailable"
+                  :href="mailApi.originalUrl(mail.message_id)"
+                  type="primary"
+                >
+                  下载原始邮件
+                </el-link>
+                <small v-else>原文只读</small>
               </div>
             </template>
             <div class="mail-body readonly">{{ mail.original_body || '（无正文）' }}</div>
@@ -57,7 +95,7 @@
             <template #header>
               <div class="card-header">
                 <span class="section-index">02</span>
-                <h3>回复草稿</h3>
+                <h3>{{ replyHeading }}</h3>
                 <small>{{ replySubject }}</small>
               </div>
             </template>
@@ -65,6 +103,7 @@
             <el-input
               v-if="mailStatus === 'draft_ready'"
               v-model="draftBody"
+              :readonly="busy"
               type="textarea"
               :rows="20"
               placeholder="编辑回复内容..."
@@ -73,7 +112,7 @@
             <div v-else class="mail-body readonly">{{ draftBody || '（无回复内容）' }}</div>
 
             <div v-if="mailStatus === 'draft_ready'" class="editor-actions">
-              <el-button @click="handleSave" :loading="saving">
+              <el-button @click="handleSave" :loading="saving" :disabled="busy">
                 <el-icon><DocumentChecked /></el-icon>
                 保存修改
               </el-button>
@@ -297,6 +336,7 @@
                 type="primary"
                 size="large"
                 :loading="approving"
+                :disabled="!canApprove"
                 @click="handleApprove"
                 style="width: 100%"
               >
@@ -316,7 +356,7 @@
               <el-button
                 type="danger"
                 :loading="rejecting"
-                :disabled="!rejectReason.trim()"
+                :disabled="busy || !rejectReason.trim()"
                 @click="handleReject"
                 style="width: 100%"
               >
@@ -328,7 +368,7 @@
 
               <el-popconfirm title="确认永久删除此邮件及草稿？" @confirm="handleDelete">
                 <template #reference>
-                  <el-button type="danger" text style="width: 100%">
+                  <el-button type="danger" text style="width: 100%" :disabled="busy">
                     <el-icon><Delete /></el-icon>
                     删除邮件
                   </el-button>
@@ -369,6 +409,25 @@ const loading = ref(false)
 const saving = ref(false)
 const approving = ref(false)
 const rejecting = ref(false)
+const deleting = ref(false)
+const stale = ref(false)
+const draftVersion = ref(null)
+const recipient = ref('')
+const replyTo = ref('')
+const addressWarning = ref('')
+const originalAvailable = ref(false)
+const busy = computed(
+  () =>
+    loading.value ||
+    saving.value ||
+    approving.value ||
+    rejecting.value ||
+    deleting.value ||
+    stale.value
+)
+const canApprove = computed(
+  () => !busy.value && !addressWarning.value && !!recipient.value && !!draftVersion.value
+)
 
 const mail = ref(null)
 const draftBody = ref('')
@@ -379,6 +438,12 @@ const multimodal = ref({})
 const decision = ref({})
 const deliveryStatus = ref('')
 const mailStatus = computed(() => deliveryStatus.value || mail.value?.status)
+const sending = computed(() => ['prepared', 'sending'].includes(mailStatus.value))
+const replyHeading = computed(() => {
+  if (mailStatus.value === 'replied') return '已发送正文'
+  if (sending.value || mailStatus.value === 'awaiting_confirmation') return '投递正文'
+  return '回复草稿'
+})
 const summary = computed(() => getDecisionSummary(decision.value, mailStatus.value))
 const attachments = ref([])
 
@@ -442,6 +507,12 @@ const loadDetail = async () => {
     mail.value = data.mail
     // 草稿使用独立的编辑状态，审核时可随时对照未改动的客户原文。
     draftBody.value = data.draft_body || ''
+    draftVersion.value = data.draft_version
+    recipient.value = data.resolved_recipient || ''
+    replyTo.value = data.reply_to || ''
+    addressWarning.value = data.address_warning || ''
+    originalAvailable.value = !!data.original_available
+    stale.value = false
     retrieval.value = data.retrieval || {}
     media.value = data.media || []
     multimodal.value = data.multimodal || {}
@@ -456,49 +527,63 @@ const loadDetail = async () => {
   }
 }
 
+const handleConflict = async (error) => {
+  if (error?.response?.data?.status === 'awaiting_confirmation') {
+    deliveryStatus.value = 'awaiting_confirmation'
+    await loadDetail()
+  } else if (error?.response?.status === 409 || !error?.response || error.response.status >= 500) {
+    // 不覆盖未保存的本地修改，也不允许持有旧版本的页面再次发信。
+    stale.value = true
+  }
+}
+
 const handleSave = async () => {
+  if (busy.value) return
   saving.value = true
   try {
-    await mailApi.saveDraft(mail.value.message_id, draftBody.value)
+    const result = await mailApi.saveDraft(
+      mail.value.message_id,
+      draftBody.value,
+      draftVersion.value
+    )
+    draftBody.value = result.draft_body
+    draftVersion.value = result.draft_version
     ElMessage.success('草稿已保存')
   } catch (error) {
-    console.error('保存失败:', error)
+    await handleConflict(error)
   } finally {
     saving.value = false
   }
 }
 
 const handleApprove = async () => {
+  if (!canApprove.value) return
   if (!draftBody.value.trim()) {
     ElMessage.warning('回复内容不能为空')
     return
   }
 
+  approving.value = true
   try {
-    await ElMessageBox.confirm(`确认发送给 ${mail.value.sender}？`, '确认操作', {
+    await ElMessageBox.confirm(`确认发送给 ${recipient.value}？`, '确认操作', {
       confirmButtonText: '确认发送',
       cancelButtonText: '取消',
       type: 'warning'
     })
 
-    approving.value = true
     // 审批时一并提交编辑框的最新正文，用户无需先单独保存草稿。
-    await mailApi.approve(mail.value.message_id, draftBody.value)
+    await mailApi.approve(mail.value.message_id, draftBody.value, draftVersion.value)
     ElMessage.success('邮件已成功发送')
     router.push('/mails')
   } catch (error) {
-    if (error?.response?.data?.status === 'awaiting_confirmation') {
-      deliveryStatus.value = 'awaiting_confirmation'
-      await loadDetail()
-    } else if (error !== 'cancel' && error !== 'close') {
-      console.error('发送失败:', error)
-    }
+    if (error !== 'cancel' && error !== 'close') await handleConflict(error)
   } finally {
     approving.value = false
   }
 }
 
 const handleReject = async () => {
+  if (busy.value) return
   if (!rejectReason.value.trim()) {
     ElMessage.warning('请填写拒绝原因')
     return
@@ -506,23 +591,27 @@ const handleReject = async () => {
 
   rejecting.value = true
   try {
-    await mailApi.reject(mail.value.message_id, rejectReason.value)
+    await mailApi.reject(mail.value.message_id, rejectReason.value, draftVersion.value)
     ElMessage.success('草稿已拒绝')
     router.push('/mails')
   } catch (error) {
-    console.error('拒绝失败:', error)
+    await handleConflict(error)
   } finally {
     rejecting.value = false
   }
 }
 
 const handleDelete = async () => {
+  if (busy.value) return
+  deleting.value = true
   try {
-    await mailApi.delete([mail.value.message_id])
+    await mailApi.delete([mail.value.message_id], draftVersion.value)
     ElMessage.success('已删除')
     router.push('/mails')
   } catch (error) {
-    console.error('删除失败:', error)
+    await handleConflict(error)
+  } finally {
+    deleting.value = false
   }
 }
 
@@ -587,7 +676,8 @@ onMounted(() => {
   margin-bottom: 20px;
 }
 
-.info-card {
+.info-card,
+.detail-content > .el-alert {
   margin-bottom: 20px;
 }
 
@@ -605,9 +695,14 @@ onMounted(() => {
 }
 
 .mail-meta {
+  overflow-wrap: anywhere;
   margin: 0;
   color: #65758b;
   font-size: 14px;
+}
+
+.mail-meta + .mail-meta {
+  margin-top: 6px;
 }
 
 .comparison-row {

@@ -36,6 +36,7 @@ class HybridKnowledgeRetriever:
         return self.store.load_errors
 
     def _build_bm25(self):
+        self._active_chunks = {chunk.chunk_id: chunk for chunk in self.store.chunks}
         self.documents, self.doc_freq = [], Counter()
         for entry in self.entries:
             tokens = self._tokens(f"{entry['question']} {entry['answer']}")
@@ -54,10 +55,14 @@ class HybridKnowledgeRetriever:
         # 先计算本地候选，向量服务不可用时仍按原置信度门槛筛选 BM25 结果。
         lexical = self._bm25(text, identifiers, self.lexical_candidates)
         vector, degraded = [], ""
-        if self.embedding_client and self.vector_index and self.embedding_client.available:
+        if not self._active_chunks:
+            degraded = "本地知识库没有有效片段，已跳过向量查询"
+        elif self.embedding_client and self.vector_index and self.embedding_client.available:
             try:
                 vector = self.vector_index.search(
-                    self.embedding_client.embed_query(text), self.vector_candidates
+                    self.embedding_client.embed_query(text),
+                    self.vector_candidates,
+                    active_chunks=self._active_chunks,
                 )
             except Exception as exc:
                 degraded = f"向量召回不可用，已降级到 BM25: {exc}"
@@ -265,6 +270,14 @@ class HybridKnowledgeRetriever:
             tokens.extend(sequence[i : i + 3] for i in range(max(0, len(sequence) - 2)))
         return tokens
 
+    def refresh_local(self) -> KnowledgeBase:
+        """常驻收件进程只刷新本地资料，避免与管理端并发发起整库向量请求。"""
+        current = self.store.refreshed()
+        if current is not self.store:
+            self.store = current
+            self._build_bm25()
+        return current
+
     def rebuild(self) -> IndexStats:
         new_store = KnowledgeBase(str(self.knowledge_dir), self.chunk_size, self.chunk_overlap)
         # 任一文件解析失败就保留现有知识库，避免用不完整的数据替换在线索引。
@@ -284,6 +297,11 @@ class HybridKnowledgeRetriever:
                     "error": str(exc),
                     "preserved_vectors": self.vector_index.count(),
                 }
+        elif getattr(self.embedding_client, "disabled_reason", ""):
+            # 已配置的服务因鉴权等错误被暂停，仍需保留故障状态，等待真正重建成功。
+            self.last_rebuild = {"status": "degraded", "error": "向量服务已暂停"}
+        else:
+            self.last_rebuild = {"status": "local_only"}
         self.store = new_store
         self._build_bm25()
         return IndexStats(len(self.entries), len({e["source"] for e in self.entries}))

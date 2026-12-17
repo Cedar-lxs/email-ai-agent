@@ -1,7 +1,9 @@
-"""Durably ingest IMAP messages by UID before business processing."""
+"""邮件接收"""
 
+import imaplib
 import uuid
 from datetime import datetime, timedelta
+from email.errors import MessageError
 
 from email_agent.domain.models import IngestionResult
 from email_agent.infrastructure.mail_fetcher import MailFetcher
@@ -41,17 +43,44 @@ class MailIngestionService:
 
         discovered = []
         scanned = []
+        deferred = []
         # IMAP 的 SINCE 条件按日期筛选，工作进程再根据邮件时间判断是否超过回溯期限。
         cutoff_date = (self.clock() - timedelta(days=self.lookback_days)).date()
         # 按 UID 从小到大分批扫描，避免游标推进后跳过本批未处理的较小 UID。
-        uids = sorted(int(uid) for uid in fetcher.search_uids(after_uid, since_date=cutoff_date))
-        for uid in uids[: self.batch_size]:
-            raw = fetcher.fetch_uid(uid)
+        uids = sorted(
+            {
+                int(uid)
+                for uid in fetcher.search_uids(after_uid, since_date=cutoff_date)
+                if int(uid) > after_uid
+            }
+        )
+        # 补拉独立限额，即使批次大小为 1，坏邮件也不能耗尽新邮件的名额。
+        retries = self.store.due_fetch_uids(
+            self.account, self.folder, uid_validity, max(1, self.batch_size // 4)
+        )
+        fetch_with_date = getattr(fetcher, "fetch_uid_with_date", None)
+        for uid in uids[: self.batch_size] + retries:
+            try:
+                if fetch_with_date is None:
+                    raw, received_at = fetcher.fetch_uid(uid), ""
+                else:
+                    raw, received_at = fetch_with_date(uid)
+            except Exception as exc:
+                self.store.defer_uid(self.account, self.folder, uid_validity, uid, "fetch")
+                deferred.append(uid)
+                # 已断线时只登记正在拉取的 UID。其余邮件在下次连接时优先处理。
+                if isinstance(exc, (imaplib.IMAP4.abort, OSError, EOFError)):
+                    break
+                continue
             job_id = uuid.uuid4().hex
             # 先保存原文，再登记任务。写入失败时游标留在原处，下轮仍能拉取这封邮件。
             stored = self.spool.store(job_id, raw)
             # 缺少 Message-ID 时使用原文摘要生成稳定标识，重复拉取同一原文仍能识别。
-            message_id = MailFetcher.extract_message_id(raw, stored.sha256)
+            try:
+                message_id = MailFetcher.extract_message_id(raw, stored.sha256)
+            except (MessageError, ValueError, TypeError, RecursionError):
+                # 原文已落盘，畸形头也需留下可追踪的任务，不能堵住同一批后续邮件。
+                message_id = f"generated-{stored.sha256[:32]}@local"
             row, created = self.store.record_discovery(
                 job_id=job_id,
                 account=self.account,
@@ -61,6 +90,7 @@ class MailIngestionService:
                 message_id=message_id,
                 raw_path=stored.path,
                 raw_sha256=stored.sha256,
+                received_at=received_at,
             )
             if created:
                 discovered.append(row["id"])
@@ -68,4 +98,4 @@ class MailIngestionService:
                 # 同一 UID 已登记，只清理本轮新写的副本，保留已有任务引用的原文。
                 self.spool.discard(stored.path)
             scanned.append(uid)
-        return IngestionResult(tuple(discovered), tuple(scanned), uid_validity)
+        return IngestionResult(tuple(discovered), tuple(scanned), uid_validity, tuple(deferred))

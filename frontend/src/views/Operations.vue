@@ -310,6 +310,10 @@ const eventLabels = {
   dead_lettered: '进入死信',
   dead_letter_requeued: '重新进入队列',
   operator_escalated: '人工转交',
+  confirmation_restored: '恢复待确认状态',
+  duplicate_skipped: '重复任务已关联原件',
+  historical_review: '历史邮件转人工补核',
+  raw_mail_restored: '原始邮件已找回',
   delivery_prepared: '准备发送',
   delivery_started: '开始 SMTP 发送',
   delivery_accepted: '确认发送成功',
@@ -488,7 +492,11 @@ const submitAction = async () => {
     // 确认已发送只更新账本。确认未发送并授权重发后，后端才会再次发送邮件。
     if (type === 'confirm') await operationsApi.confirmSent(delivery.id, cleanReason)
     if (type === 'resend') await operationsApi.authorizeResend(delivery.id, cleanReason)
-    ElMessage.success(actionConfig.value.confirmText + '成功')
+    ElMessage.success(
+      type === 'escalate' && job.status === 'awaiting_confirmation'
+        ? '已记录人工交接，发送结果仍需核实'
+        : actionConfig.value.confirmText + '成功'
+    )
     reasonVisible.value = false
     drawerVisible.value = false
     await refreshAll()

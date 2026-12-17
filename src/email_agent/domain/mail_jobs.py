@@ -18,6 +18,7 @@ class JobStatus(str, Enum):
     AWAITING_CONFIRMATION = "awaiting_confirmation"
     DEAD_LETTER = "dead_letter"
     SKIPPED_STALE = "skipped_stale"
+    DUPLICATE = "duplicate"
 
 
 class DeliveryCancelledError(ValueError):
@@ -70,6 +71,7 @@ TERMINAL_JOB_STATUSES = {
     JobStatus.SENT,
     JobStatus.DEAD_LETTER,
     JobStatus.SKIPPED_STALE,
+    JobStatus.DUPLICATE,
 }
 
 JOB_TRANSITIONS = {
@@ -82,6 +84,7 @@ JOB_TRANSITIONS = {
         JobStatus.ESCALATED,
         JobStatus.DEAD_LETTER,
         JobStatus.SKIPPED_STALE,
+        JobStatus.DUPLICATE,
     },
     JobStatus.SEND_PREPARED: {
         JobStatus.SENDING,
@@ -98,7 +101,7 @@ JOB_TRANSITIONS = {
         JobStatus.SENT,
         JobStatus.ESCALATED,
     },
-    JobStatus.DEAD_LETTER: {JobStatus.PENDING, JobStatus.ESCALATED},
+    JobStatus.DEAD_LETTER: {JobStatus.PENDING, JobStatus.ESCALATED, JobStatus.DUPLICATE},
 }
 
 DELIVERY_TRANSITIONS = {

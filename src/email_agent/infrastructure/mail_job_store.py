@@ -1,5 +1,6 @@
 """Transactional SQLite repository for durable mail processing."""
 
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -18,14 +19,60 @@ from email_agent.domain.mail_jobs import (
     current_job_lease,
     require_transition,
 )
+from email_agent.infrastructure.mail_sender import MailSender
 
 
 class MailJobStore:
     def __init__(self, db, clock=None, *, prepared_lease_seconds: int = 600):
         self.db = db
         self.clock = clock or datetime.now
+        self.account = None
+        self.spool = None
         self.prepared_lease = timedelta(seconds=max(1, int(prepared_lease_seconds)))
         self._init_schema()
+
+    def bind_mailbox(self, account, spool):
+        """业务表的主键只有 Message-ID，一份运行库只能服务一个邮箱。"""
+        if not account or not account.strip():
+            raise ValueError("邮箱账号不能为空")
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            other = conn.execute(
+                """
+                SELECT 1 FROM app_settings WHERE key='mailbox_owner' AND value<>?
+                UNION ALL SELECT 1 FROM mailbox_cursors WHERE account<>?
+                UNION ALL SELECT 1 FROM mail_jobs WHERE account<>? LIMIT 1
+                """,
+                (account, account, account),
+            ).fetchone()
+            if other:
+                raise ValueError("运行目录已关联其他邮箱，请为当前邮箱指定独立的运行目录")
+            conn.execute(
+                "INSERT OR IGNORE INTO app_settings (key,value,updated_at) VALUES ('mailbox_owner',?,?)",
+                (account, self._now()),
+            )
+        self.account = account
+        self.spool = spool
+        self._migrate_raw_paths()
+
+    def _migrate_raw_paths(self):
+        """旧库只重定位到当前暂存目录内摘要一致的文件，不读取旧目录的内容。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id,raw_path,raw_sha256 FROM mail_jobs WHERE account=? AND raw_path<>''",
+                (self.account,),
+            ).fetchall()
+            for row in rows:
+                try:
+                    key = self.spool.migration_key(row["raw_path"], row["raw_sha256"])
+                except (ValueError, OSError, RuntimeError):
+                    # 原件缺失时保持旧引用，供人工核实。清理器也不得删除未核实文件。
+                    continue
+                if key != row["raw_path"]:
+                    conn.execute(
+                        "UPDATE mail_jobs SET raw_path=? WHERE id=? AND raw_path=?",
+                        (key, row["id"], row["raw_path"]),
+                    )
 
     @staticmethod
     def timestamp(value: datetime) -> str:
@@ -88,6 +135,18 @@ class MailJobStore:
                     ON mail_jobs(status, next_attempt_at, created_at);
                 CREATE INDEX IF NOT EXISTS ix_mail_jobs_message_id
                     ON mail_jobs(message_id);
+                CREATE TABLE IF NOT EXISTS imap_retries (
+                    account TEXT NOT NULL,
+                    folder TEXT NOT NULL,
+                    uid_validity TEXT NOT NULL,
+                    imap_uid INTEGER NOT NULL,
+                    operation TEXT NOT NULL,
+                    attempts INTEGER NOT NULL,
+                    retry_at TEXT NOT NULL,
+                    PRIMARY KEY (account, folder, uid_validity, imap_uid, operation)
+                );
+                CREATE INDEX IF NOT EXISTS ix_imap_retries_due
+                    ON imap_retries(account, folder, uid_validity, operation, retry_at);
                 CREATE TABLE IF NOT EXISTS outbound_deliveries (
                     id TEXT PRIMARY KEY,
                     job_id TEXT,
@@ -135,6 +194,16 @@ class MailJobStore:
                 CREATE INDEX IF NOT EXISTS ix_job_events_job
                     ON mail_job_events(job_id, id);
             """)
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(mail_jobs)")}
+            if "received_at" not in columns:
+                conn.execute(
+                    "ALTER TABLE mail_jobs ADD COLUMN received_at TEXT NOT NULL DEFAULT ''"
+                )
+            if "seen_hold" not in columns:
+                conn.execute(
+                    "ALTER TABLE mail_jobs ADD COLUMN seen_hold INTEGER NOT NULL DEFAULT 0"
+                )
 
     def _append_event(
         self,
@@ -223,10 +292,57 @@ class MailJobStore:
             (account, folder, uid_validity, int(uid), now),
         )
 
+    def defer_uid(self, account, folder, uid_validity, uid, operation):
+        """先持久化单封失败的补拉凭据，再在同一事务内越过它。"""
+        if operation not in {"fetch", "seen"}:
+            raise ValueError("未知 IMAP 操作")
+        key = (account, folder, str(uid_validity), int(uid))
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """SELECT attempts FROM imap_retries
+                   WHERE account=? AND folder=? AND uid_validity=? AND imap_uid=? AND operation=?""",
+                (*key, operation),
+            ).fetchone()
+            attempts = row["attempts"] + 1 if row else 1
+            delay = (60, 300, 1800, 3600)[min(attempts - 1, 3)]
+            retry_at = self.timestamp(self.clock() + timedelta(seconds=delay))
+            conn.execute(
+                "INSERT OR REPLACE INTO imap_retries VALUES (?,?,?,?,?,?,?)",
+                (*key, operation, attempts, retry_at),
+            )
+            if operation == "fetch":
+                self._advance_cursor(conn, *key, self._now())
+
+    def due_fetch_uids(self, account, folder, uid_validity, limit):
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT imap_uid FROM imap_retries
+                   WHERE account=? AND folder=? AND uid_validity=? AND operation='fetch'
+                     AND retry_at<=?
+                   ORDER BY retry_at, imap_uid LIMIT ?""",
+                (account, folder, uid_validity, self._now(), limit),
+            ).fetchall()
+        return [row["imap_uid"] for row in rows]
+
     def record_discovery(
-        self, *, job_id, account, folder, uid_validity, imap_uid, message_id, raw_path, raw_sha256
+        self,
+        *,
+        job_id,
+        account,
+        folder,
+        uid_validity,
+        imap_uid,
+        message_id,
+        raw_path,
+        raw_sha256,
+        received_at="",
     ):
         now = self._now()
+        if self.account is not None and (account != self.account or folder != "INBOX"):
+            raise ValueError("收件任务不属于当前邮箱或文件夹")
+        if self.spool is not None:
+            raw_path = self.spool.storage_key(raw_path)
         # 任务登记与游标推进在同一事务内提交，防止游标越过尚未入队的邮件。
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -243,8 +359,8 @@ class MailJobStore:
                     """
                     INSERT INTO mail_jobs
                         (id, account, folder, uid_validity, imap_uid, message_id,
-                         raw_path, raw_sha256, status, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         raw_path, raw_sha256, status, created_at, updated_at, received_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                     (
                         job_id,
@@ -258,6 +374,7 @@ class MailJobStore:
                         JobStatus.PENDING.value,
                         now,
                         now,
+                        received_at,
                     ),
                 )
                 self._append_event(
@@ -269,6 +386,11 @@ class MailJobStore:
                     metadata={"imap_uid": int(imap_uid), "uid_validity": uid_validity},
                 )
             self._advance_cursor(conn, account, folder, uid_validity, imap_uid, now)
+            conn.execute(
+                """DELETE FROM imap_retries WHERE account=? AND folder=? AND uid_validity=?
+                   AND imap_uid=? AND operation='fetch'""",
+                (account, folder, uid_validity, imap_uid),
+            )
             row_id = job_id if created else existing["id"]
             row = conn.execute("SELECT * FROM mail_jobs WHERE id=?", (row_id,)).fetchone()
         return row, created
@@ -474,6 +596,28 @@ class MailJobStore:
                 raise KeyError(job_id)
             if row["status"] not in allowed:
                 raise ValueError(f"任务状态 {row['status']} 不能转人工")
+            # 转交不能覆盖已回复的客户记录，也不能把未确认投递移出核对队列。
+            if row["status"] == JobStatus.AWAITING_CONFIRMATION.value:
+                self._append_event(
+                    conn, job_id, "operator_escalated", row["status"], row["status"], actor, reason
+                )
+                return row
+            if not row["message_id"]:
+                raise ValueError("缺少邮件标识，保留异常任务")
+            # 解析失败和老版本遗留的任务可能没有业务行，在同一事务中补齐最小工单。
+            conn.execute(
+                """INSERT INTO processed_emails
+                       (message_id,subject,sender,received_at,first_processed_at,status,original_body)
+                   VALUES (?,?,'',?,?,'pending',?)
+                   ON CONFLICT(message_id) DO NOTHING""",
+                (
+                    row["message_id"],
+                    f"待核实原件 · UID {row['imap_uid']}",
+                    row["received_at"] or row["created_at"],
+                    now,
+                    "尚未解析邮件正文，请下载原始邮件或在原邮箱核对。",
+                ),
+            )
             require_transition(row["status"], JobStatus.ESCALATED.value, JOB_TRANSITIONS)
             conn.execute(
                 """
@@ -483,13 +627,15 @@ class MailJobStore:
             """,
                 (JobStatus.ESCALATED.value, now, now, job_id),
             )
-            conn.execute(
+            updated = conn.execute(
                 """
                 UPDATE processed_emails SET status='escalated', notes=?
-                WHERE message_id=?
+                WHERE message_id=? AND status IN ('pending','failed','retry','escalated')
             """,
                 (f"人工转交: {reason}"[:1000], row["message_id"]),
             )
+            if updated.rowcount != 1:
+                raise ValueError("关联工单状态已变化，暂不转交，请先核实原件")
             self._append_event(
                 conn,
                 job_id,
@@ -510,6 +656,80 @@ class MailJobStore:
                 (message_id,),
             ).fetchall()
 
+    @staticmethod
+    def review_version(mail, body: str | None = None) -> str:
+        """旧草稿可能直接在文件中编辑，版本必须反映审核人实际看到的正文。"""
+        fields = ("message_id", "sender", "subject", "draft_path", "draft_text", "status")
+        values = [mail[name] for name in fields]
+        values.append(MailSender.draft_body(mail) if body is None else body)
+        return hashlib.sha256(json.dumps(values, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+    @classmethod
+    def _require_review(cls, conn, message_id, version):
+        # 必须在写事务内复查投递状态和版本，页面加载时的判断不能阻止另一窗口抢先提交。
+        row = conn.execute(
+            "SELECT * FROM processed_emails WHERE message_id=?", (message_id,)
+        ).fetchone()
+        if not row or row["status"] != "draft_ready":
+            raise ValueError("草稿已处理或删除，请刷新邮件状态")
+        if conn.execute(
+            """
+            SELECT 1 FROM outbound_deliveries WHERE business_message_id=?
+                AND status IN ('prepared','sending','uncertain','accepted')
+            """,
+            (message_id,),
+        ).fetchone():
+            raise ValueError("已登记投递，请刷新后核对发送状态")
+        if version is not None and version != cls.review_version(row):
+            raise ValueError("草稿已被修改，请刷新后重新审核")
+        return row
+
+    def save_review_edit(self, message_id: str, version: str, body: str, path: str) -> str:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = self._require_review(conn, message_id, version)
+            conn.execute(
+                """
+                UPDATE processed_emails SET draft_text=?, draft_path=?, notes='人工已编辑'
+                WHERE message_id=?
+                """,
+                (body, path, message_id),
+            )
+            # 返回本次提交的版本，避免提交后再查询时误取另一窗口的新版本。
+            return self.review_version(dict(row, draft_text=body, draft_path=path), body)
+
+    def reject_review(self, message_id: str, reason: str, version: str | None):
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_review(conn, message_id, version)
+            conn.execute(
+                "UPDATE processed_emails SET status='rejected', notes=? WHERE message_id=?",
+                (reason, message_id),
+            )
+
+    def delete_reviews(self, message_ids, version, *, draft_only):
+        """批量删除先整批校验，任何一封正在投递则保留整批。投递账本始终保留。"""
+        rows = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for message_id in dict.fromkeys(message_ids):
+                row = conn.execute(
+                    "SELECT message_id, status, draft_path FROM processed_emails WHERE message_id=?",
+                    (message_id,),
+                ).fetchone()
+                if not row:
+                    if version is not None:
+                        raise ValueError("草稿已删除，请刷新邮件状态")
+                    continue
+                # 兼容原有后台清理已办结记录的入口。审核页面只能删除未投递草稿。
+                if draft_only or row["status"] != "replied" or version is not None:
+                    self._require_review(conn, message_id, version)
+                rows.append(row)
+            params = [(row["message_id"],) for row in rows]
+            conn.executemany("DELETE FROM conversation_history WHERE message_id=?", params)
+            conn.executemany("DELETE FROM processed_emails WHERE message_id=?", params)
+        return rows
+
     def ensure_review_job(self, message_id: str, account: str, actor: str):
         """Return the current job, or create an audited job for a legacy draft."""
         now = self._now()
@@ -529,6 +749,8 @@ class MailJobStore:
                 (message_id,),
             ).fetchone()
             if row:
+                if row["account"] != account:
+                    raise ValueError("草稿不属于当前邮箱，请切回原账号处理")
                 return row
 
             # 历史草稿缺少 IMAP 来源，用独立文件夹和负数 UID 补登记，避免占用真实邮箱的编号。
@@ -600,14 +822,22 @@ class MailJobStore:
                 reason,
             )
 
-    def jobs_ready_to_mark_seen(self):
+    def jobs_ready_to_mark_seen(self, *, account=None, folder="INBOX", limit=20):
+        # 未解决的死信仍在人工处置队列，不能从收件箱的未读列表中隐去。
         with self._connect() as conn:
-            return conn.execute("""
-                SELECT * FROM mail_jobs
-                WHERE status IN ('draft_ready','escalated','sent','dead_letter','skipped_stale')
-                  AND seen_at IS NULL
-                ORDER BY created_at, imap_uid
-            """).fetchall()
+            return conn.execute(
+                """
+                SELECT j.* FROM mail_jobs j LEFT JOIN imap_retries r
+                  ON r.account=j.account AND r.folder=j.folder AND r.uid_validity=j.uid_validity
+                 AND r.imap_uid=j.imap_uid AND r.operation='seen'
+                WHERE j.status IN ('draft_ready','escalated','sent','skipped_stale','duplicate')
+                  AND j.seen_hold=0
+                  AND j.seen_at IS NULL AND j.folder=? AND (? IS NULL OR j.account=?)
+                  AND (r.retry_at IS NULL OR r.retry_at<=?)
+                ORDER BY COALESCE(r.retry_at,j.created_at), j.imap_uid LIMIT ?
+                """,
+                (folder, account or self.account, account or self.account, self._now(), limit),
+            ).fetchall()
 
     def record_seen(self, job_id: str, result: str):
         now = self._now()
@@ -621,6 +851,11 @@ class MailJobStore:
                 UPDATE mail_jobs SET seen_at=?, seen_result=?, updated_at=? WHERE id=?
             """,
                 (now, str(result)[:100], now, job_id),
+            )
+            conn.execute(
+                """DELETE FROM imap_retries WHERE account=? AND folder=? AND uid_validity=?
+                   AND imap_uid=? AND operation='seen'""",
+                (row["account"], row["folder"], row["uid_validity"], row["imap_uid"]),
             )
             self._append_event(
                 conn,
@@ -638,14 +873,19 @@ class MailJobStore:
 
     def spool_cleanup_candidates(self, retention_days: int):
         cutoff = self.timestamp(self.clock() - timedelta(days=max(0, int(retention_days))))
-        # 死信和待确认任务仍可能需要核查原文，保留期只适用于下列已处理状态。
+        # 草稿和转人工记录可能尚未办结，原件还是复核历史收件地址的唯一依据。
         with self._connect() as conn:
             return conn.execute(
                 """
-                SELECT * FROM mail_jobs
-                WHERE status IN ('draft_ready','escalated','sent','skipped_stale')
-                  AND raw_path != '' AND updated_at<=?
-                ORDER BY updated_at
+                SELECT j.* FROM mail_jobs j
+                WHERE (j.status IN ('sent','skipped_stale','duplicate') OR (
+                    j.status IN ('draft_ready','escalated') AND EXISTS (
+                        SELECT 1 FROM processed_emails p
+                        WHERE p.message_id=j.message_id AND p.status IN ('replied','rejected','skipped_self')
+                    )
+                ))
+                  AND j.raw_path != '' AND j.updated_at<=?
+                ORDER BY j.updated_at
             """,
                 (cutoff,),
             ).fetchall()
@@ -681,7 +921,16 @@ class MailJobStore:
                 (business_message_id,),
             ).fetchone()
 
-    def claim_next(self, worker_id: str, lease_seconds: int, *, lease_owner=None, exclude_ids=()):
+    def claim_next(
+        self,
+        worker_id: str,
+        lease_seconds: int,
+        *,
+        lease_owner=None,
+        exclude_ids=(),
+        account=None,
+        folder="INBOX",
+    ):
         # 即使前面的处理耗时超过重试间隔，同一批也只尝试每封邮件一次。
         excluded = tuple(exclude_ids)
         placeholders = ",".join("?" for _ in excluded)
@@ -695,10 +944,19 @@ class MailJobStore:
             row = conn.execute(
                 f"""
                 SELECT * FROM mail_jobs
-                WHERE (status=? OR (status=? AND next_attempt_at<=?)) {skip}
+                WHERE (status=? OR (status=? AND next_attempt_at<=?))
+                  AND folder=? AND (? IS NULL OR account=?) {skip}
                 ORDER BY created_at, imap_uid LIMIT 1
             """,
-                (JobStatus.PENDING.value, JobStatus.RETRY_WAIT.value, now, *excluded),
+                (
+                    JobStatus.PENDING.value,
+                    JobStatus.RETRY_WAIT.value,
+                    now,
+                    folder,
+                    account or self.account,
+                    account or self.account,
+                    *excluded,
+                ),
             ).fetchone()
             if not row:
                 return None
@@ -802,6 +1060,15 @@ class MailJobStore:
             if not row:
                 raise KeyError(job_id)
             self._check_claim(row, now, actor=actor)
+            # 正常 SMTP 成功已在投递事务内结束任务。处理器返回 SENT 而任务仍
+            # 在 processing 时，仅允许引用已经办结的原件，不为重复件伪造发信。
+            if target_value in (JobStatus.SENT.value, JobStatus.DUPLICATE.value):
+                if not conn.execute(
+                    "SELECT 1 FROM processed_emails WHERE message_id=? AND status='replied'",
+                    (row["message_id"],),
+                ).fetchone():
+                    raise ValueError("非法状态转换，缺少已回复的原件，不能跳过投递")
+                target_value = JobStatus.DUPLICATE.value
             require_transition(row["status"], target_value, JOB_TRANSITIONS)
             # 这里记录自动处理结束的时间。生成草稿后仍可通过人工审核进入投递流程。
             finished_at = (
@@ -813,6 +1080,7 @@ class MailJobStore:
                     JobStatus.SENT.value,
                     JobStatus.DEAD_LETTER.value,
                     JobStatus.SKIPPED_STALE.value,
+                    JobStatus.DUPLICATE.value,
                 }
                 else None
             )
@@ -826,7 +1094,7 @@ class MailJobStore:
             self._append_event(
                 conn,
                 job_id,
-                "completed",
+                "duplicate_skipped" if target_value == JobStatus.DUPLICATE.value else "completed",
                 row["status"],
                 target_value,
                 actor,
@@ -913,6 +1181,7 @@ class MailJobStore:
         created_by,
         in_reply_to="",
         supersedes_id=None,
+        review_version=None,
     ):
         delivery_id = uuid.uuid4().hex
         with self._connect() as conn:
@@ -936,6 +1205,13 @@ class MailJobStore:
                 if blocking["status"] == DeliveryStatus.UNCERTAIN.value:
                     raise ValueError("该邮件存在待确认投递，必须先人工确认")
                 raise ValueError("该邮件已经存在活动投递记录")
+            if review_version is not None:
+                # 复核通过与冻结收件人、正文必须共用同一把写锁，直到 prepared 提交。
+                review = self._require_review(conn, business_message_id, review_version)
+                if review["sender"] != recipient or review["subject"] != subject:
+                    raise ValueError("收件人或邮件主题已改变，请刷新后重新审核")
+                if review["draft_text"] != body:
+                    raise ValueError("待投递正文与确认的草稿不一致，请刷新后重新审核")
             if job_id:
                 job = conn.execute("SELECT * FROM mail_jobs WHERE id=?", (job_id,)).fetchone()
                 if not job:
@@ -1513,6 +1789,27 @@ class MailJobStore:
         recovered = []
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            # 旧版转交可能错误结束了任务。仅恢复有未决账本凭据的那一条，不重发。
+            interrupted = conn.execute("""
+                SELECT j.id, d.id AS delivery_id FROM mail_jobs j
+                JOIN outbound_deliveries d ON d.job_id=j.id AND d.business_message_id=j.message_id
+                WHERE j.status='escalated' AND d.status='uncertain'
+            """).fetchall()
+            for row in interrupted:
+                conn.execute(
+                    "UPDATE mail_jobs SET status='awaiting_confirmation',finished_at=NULL,updated_at=? WHERE id=?",
+                    (now, row["id"]),
+                )
+                self._append_event(
+                    conn,
+                    row["id"],
+                    "confirmation_restored",
+                    "escalated",
+                    "awaiting_confirmation",
+                    reason="转交后仍需人工核实发送结果",
+                    delivery_id=row["delivery_id"],
+                )
+                recovered.append(row["id"])
             # 旧投递没有独立租期，任务上的时间可能来自收件阶段，按投递创建时间兜底。
             # 以投递表为入口，同时覆盖没有队列任务的旧版同步回复。
             prepared = conn.execute(

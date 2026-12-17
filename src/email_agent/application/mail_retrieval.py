@@ -1,5 +1,6 @@
 """将邮件及其附件转换成检索条件，统一处理同步和异步入口的知识筛选。"""
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,32 @@ from email_agent.infrastructure.product_index import (
     detect_product_conflicts,
     format_product_context,
 )
+
+# 外搜词已经过脱敏。仅归并同一类故障的常用中英文说法，保留 VLAN 等专用术语。
+_TOPICS = (
+    "offline disconnect disconnected disconnection disconnecting connect connected connection connectivity connecting link cable ethernet 离线 掉线 断网 断连 无法连接 连接失败 不通 断开 连接 网线 以太网",
+    "power voltage budget watts watt 供电 电压 功率",
+    "speed bandwidth 速率 带宽",
+    "ports port 网口 端口",
+    "fiber fibre 光口 光模块",
+    "binding 绑定 添加设备",
+    "login 登录",
+    "configuration setup 配置 安装 设置",
+    "firmware 固件版本 版本号",
+    "indicator led blinking 指示灯 闪烁 不亮 亮灯",
+)
+_TOPIC_MAP = {word: group.split()[0] for group in _TOPICS for word in group.split()}
+_GENERIC = set(
+    "switch switches network troubleshooting error failed failure 交换机 网络 故障".split()
+)
+_MODEL = re.compile(r"[a-z][a-z-]*\d{2,4}[a-z]{0,2}")
+
+
+def _web_topics(public_terms: str) -> tuple[set[str], set[str]]:
+    words = set(public_terms.lower().split())
+    models = {term for term in words if term != "rj45" and _MODEL.fullmatch(term)}
+    topics = {_TOPIC_MAP.get(term, term) for term in words - models - _GENERIC}
+    return models, topics
 
 
 @dataclass(frozen=True)
@@ -37,6 +64,19 @@ class MailRetrieval:
     product_index: ProductIndex | None
     top_k: int
     min_confidence: float
+
+    @staticmethod
+    def external_relevance(search_query: str, title: str, snippet: str) -> float:
+        """仅用公开技术词估算主题覆盖率。分值不代表资料真实或适用的概率。"""
+        if requires_manual_review(f"{title}\n{snippet}"):
+            return 0.0
+        requested, topics = _web_topics(search_query)
+        models, found = _web_topics(public_search_text(title, snippet))
+        if requested and models and not requested.intersection(models):
+            return 0.0
+        if topics:
+            return len(topics.intersection(found)) / len(topics)
+        return float(bool(requested.intersection(models)))
 
     def retrieve(
         self,

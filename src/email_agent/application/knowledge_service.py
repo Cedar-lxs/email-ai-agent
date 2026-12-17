@@ -72,7 +72,13 @@ class KnowledgeService:
                 self.health_reporter.failure("knowledge", "rebuild", exc)
             raise
         if self.health_reporter:
-            self.health_reporter.success("knowledge", "rebuild")
+            # 本地索引已成功更新，向量服务中断时保留新资料并让监控提示补建向量。
+            if getattr(self.retriever, "last_rebuild", {}).get("status") == "degraded":
+                self.health_reporter.failure(
+                    "knowledge", "rebuild", RuntimeError("向量索引未同步，请恢复后重新构建")
+                )
+            else:
+                self.health_reporter.success("knowledge", "rebuild")
         return result
 
     def rebuild(self):

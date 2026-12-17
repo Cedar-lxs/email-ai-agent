@@ -1,6 +1,7 @@
-"""邮件 Agent：收件、技术分类、知识检索、草稿审核与发送。"""
+"""邮件流程总调度"""
 
 import asyncio
+import imaplib
 import os
 import sqlite3
 import subprocess
@@ -137,6 +138,7 @@ class EmailAgent:
             monitoring_config,
         )
         self.raw_spool = RawMailSpool(paths.data / "inbox_spool")
+        self.mail_jobs.bind_mailbox(self.mail_account, self.raw_spool)
         self.ingestion = MailIngestionService(
             self.mail_jobs,
             self.raw_spool,
@@ -209,8 +211,15 @@ class EmailAgent:
                 len(result.scanned_uids),
                 len(result.discovered_job_ids),
             )
-            poll_success = True
-            self._health_success("imap", "ingest")
+            deferred = getattr(result, "deferred_uids", ())
+            if deferred:
+                self.logger.warning("本轮有 %d 封邮件已登记补拉", len(deferred))
+                poll_error_code = self._health_failure(
+                    "imap", "ingest", RuntimeError("部分邮件拉取失败，已登记补拉")
+                )
+            else:
+                poll_success = True
+                self._health_success("imap", "ingest")
         except Exception as exc:
             poll_error_code = self._health_failure("imap", "ingest", exc)
             _safe_print(f"邮箱收件失败，本地任务继续处理: {exc}")
@@ -219,19 +228,33 @@ class EmailAgent:
             await fetcher.disconnect_async()
 
         # 处理本地积压和到期重试任务，即使本轮连接邮箱失败也能继续。
-        results = await self.worker.run_available(self.process_job_email_async)
-        terminal = self.mail_jobs.jobs_ready_to_mark_seen()
+        account = getattr(self, "mail_account", None)
+        results = await self.worker.run_available(self.process_job_email_async, account=account)
+        terminal = self.mail_jobs.jobs_ready_to_mark_seen(account=account)
         if terminal:
             marker = self._fetcher()
             try:
                 await marker.connect_async()
-                current_uid_validity = marker.select_folder("INBOX")
+                current_uid_validity = str(await asyncio.to_thread(marker.select_folder, "INBOX"))
                 for job in terminal:
                     # 重新连接后，只有邮箱版本一致，旧 UID 才能用于标记已读。
                     if job["uid_validity"] != current_uid_validity:
                         self.mail_jobs.record_seen(job["id"], result="uidvalidity_expired")
                         continue
-                    await asyncio.to_thread(marker.mark_uid_seen, job["imap_uid"])
+                    try:
+                        await asyncio.to_thread(marker.mark_uid_seen, job["imap_uid"])
+                    except Exception as exc:
+                        self.mail_jobs.defer_uid(
+                            job["account"],
+                            job["folder"],
+                            job["uid_validity"],
+                            job["imap_uid"],
+                            "seen",
+                        )
+                        self.logger.warning("单封已读同步延后，错误类型 %s", type(exc).__name__)
+                        if isinstance(exc, (imaplib.IMAP4.abort, OSError, EOFError)):
+                            break
+                        continue
                     self.mail_jobs.record_seen(job["id"], result="marked")
             except Exception as exc:
                 self.logger.warning("IMAP seen sync deferred: %s", exc)
@@ -249,12 +272,19 @@ class EmailAgent:
     def _cleanup_expired_spool(self):
         referenced = self.mail_jobs.referenced_raw_paths()
         # 原文先于任务记录写入，给新文件留出登记时间，避免并发清理误删。
-        self.raw_spool.cleanup_orphans(referenced, grace_seconds=24 * 60 * 60)
+        try:
+            self.raw_spool.cleanup_orphans(referenced, grace_seconds=24 * 60 * 60)
+        except (OSError, ValueError, RuntimeError) as exc:
+            # 引用不可信时跳过孤儿清理，避免迁移中的文件被误删。收信仍继续。
+            self.logger.warning("原件目录需要核对，本轮跳过孤儿清理：%s", type(exc).__name__)
         for job in self.mail_jobs.spool_cleanup_candidates(self.spool_retention_days):
             try:
                 self.raw_spool.discard(job["raw_path"])
             except FileNotFoundError:
                 pass
+            except (OSError, ValueError, RuntimeError) as exc:
+                self.logger.warning("原件清理失败，保留原引用：%s", type(exc).__name__)
+                continue
             self.mail_jobs.record_raw_pruned(job["id"])
 
     async def process_job_email_async(self, email, job_id: str) -> JobStatus:
@@ -273,6 +303,9 @@ class EmailAgent:
                 return JobStatus.DRAFT_READY
             return JobStatus.ESCALATED
 
+        # 先建立业务记录。即使意图识别连续失败，客服仍可按发件人和主题找到原件。
+        if not existing:
+            self.db.open_ticket(email)
         # 单封处理返回成功也可能是转人工或生成草稿，任务状态以落库结果为准。
         await self._process_email_async(email, job_id=job_id)
         row = self.db.get_email(email.message_id)
@@ -322,9 +355,28 @@ class EmailAgent:
         if current_job_lease.get() is not None:
             self.mail_jobs.assert_processing_lease(job_id)
 
+    def _hold_ambiguous_address(self, email):
+        reason = getattr(email, "address_error", "")
+        if not reason:
+            return False
+        self.db.mark_processed(
+            email.message_id,
+            email.subject,
+            email.sender,
+            status="escalated",
+            original_body=email.body_text,
+            in_reply_to=email.in_reply_to,
+            received_at=email.received_at,
+        )
+        self.db.update_status(email.message_id, "escalated", notes=reason)
+        self._save_decision_trace(email, "escalated", blocking_reasons=["recipient_unverified"])
+        return True
+
     async def _process_email_async(self, email, job_id: str = "") -> bool:
         """异步处理单封邮件"""
         self._check_processing_lease(job_id)
+        if self._hold_ambiguous_address(email):
+            return True
         if email.sender.lower() == self.config["mail"]["account"].lower():
             self.db.mark_processed(
                 email.message_id,
@@ -333,6 +385,7 @@ class EmailAgent:
                 status="skipped_self",
                 original_body=email.body_text,
                 in_reply_to=email.in_reply_to,
+                received_at=email.received_at,
             )
             self._save_decision_trace(email, "skipped_self", blocking_reasons=["self_message"])
             _safe_print("售后邮箱自身邮件，已跳过以防回复循环")
@@ -366,6 +419,7 @@ class EmailAgent:
             "pending",
             email.body_text,
             email.in_reply_to,
+            received_at=email.received_at,
         )
         self.db.save_conversation(
             email.sender,
@@ -476,10 +530,9 @@ class EmailAgent:
             self.logger.info(f"邮件 {email.message_id} 无足够知识依据，已转人工")
             return True
 
-        # 数据库按时间倒序返回，提供给模型时恢复对话顺序，并限制每条记录的长度。
+        # 回复链只包含当前问题的历史往来，当前正文已作为独立参数传给模型。
         history = "\n".join(
-            f"[{row['role']}]: {row['content'][:500]}"
-            for row in reversed(self.db.get_history_for_sender(email.sender, 3))
+            f"[{row['role']}]: {row['content'][:500]}" for row in self.db.get_reply_history(email)
         )
 
         # 异步生成回复
@@ -526,6 +579,7 @@ class EmailAgent:
             translated["body"],
             attachment_context,
             multimodal_context,
+            attachment_texts=(a.extracted_text for a in stored_attachments),
         )
         can_auto_send = self._can_auto_send(
             allowed,
@@ -584,8 +638,7 @@ class EmailAgent:
                 notes="使用博查行业通用参考自动发送" if used_web_search else "",
                 delivery_id=delivery_id,
             )
-            if not job_id:
-                self.db.save_conversation(email.sender, email.message_id, "agent", reply)
+            # 投递确认事务已保存实际发出的正文，草稿及未确认投递不写客服历史。
             _safe_print(f"自动回复已发送，主题: {self.sender.build_reply_subject(email.subject)}")
             self.logger.info(f"邮件 {email.message_id} 自动回复已发送")
             return True
@@ -621,7 +674,6 @@ class EmailAgent:
             path,
             notes="使用博查行业通用参考生成草稿" if used_web_search else "",
         )
-        self.db.save_conversation(email.sender, email.message_id, "agent", reply)
         _safe_print(f"待审核草稿已保存: {path}")
         self.logger.info(f"邮件 {email.message_id} 草稿已生成: {path}")
         return True
@@ -629,6 +681,8 @@ class EmailAgent:
     def _process_email(self, email) -> bool:
         """同步处理单封邮件（保留向后兼容）"""
         self.logger.info(f"开始同步处理邮件: {email.message_id}")
+        if self._hold_ambiguous_address(email):
+            return True
         if email.sender.lower() == self.config["mail"]["account"].lower():
             self.db.mark_processed(
                 email.message_id,
@@ -637,6 +691,7 @@ class EmailAgent:
                 status="skipped_self",
                 original_body=email.body_text,
                 in_reply_to=email.in_reply_to,
+                received_at=email.received_at,
             )
             self._save_decision_trace(email, "skipped_self", blocking_reasons=["self_message"])
             _safe_print("售后邮箱自身邮件，已跳过以防回复循环")
@@ -665,6 +720,7 @@ class EmailAgent:
             "pending",
             email.body_text,
             email.in_reply_to,
+            received_at=email.received_at,
         )
         self.db.save_conversation(
             email.sender,
@@ -762,8 +818,7 @@ class EmailAgent:
             self.logger.info(f"邮件 {email.message_id} 无足够知识依据，已转人工")
             return True
         history = "\n".join(
-            f"[{row['role']}]: {row['content'][:500]}"
-            for row in reversed(self.db.get_history_for_sender(email.sender, 3))
+            f"[{row['role']}]: {row['content'][:500]}" for row in self.db.get_reply_history(email)
         )
         try:
             reply = self._retry(
@@ -806,6 +861,7 @@ class EmailAgent:
             translated["body"],
             attachment_context,
             multimodal_context,
+            attachment_texts=(a.extracted_text for a in stored_attachments),
         )
         can_auto_send = self._can_auto_send(
             allowed,
@@ -864,7 +920,6 @@ class EmailAgent:
                 notes="使用博查行业通用参考自动发送" if used_web_search else "",
                 delivery_id=delivery_id,
             )
-            self.db.save_conversation(email.sender, email.message_id, "agent", reply)
             _safe_print(f"自动回复已发送，主题: {self.sender.build_reply_subject(email.subject)}")
             self.logger.info(f"邮件 {email.message_id} 自动回复已发送")
             return True
@@ -900,7 +955,6 @@ class EmailAgent:
             path,
             notes="使用博查行业通用参考生成草稿" if used_web_search else "",
         )
-        self.db.save_conversation(email.sender, email.message_id, "agent", reply)
         _safe_print(f"待审核草稿已保存: {path}")
         self.logger.info(f"邮件 {email.message_id} 草稿已生成: {path}")
         return True
@@ -908,6 +962,17 @@ class EmailAgent:
     def _retrieve_evidence(
         self, email, intent, translated, observation, attachments, attachment_context
     ) -> MailEvidence:
+        # Web 管理端与常驻收件进程各自持有检索器。产品记录必须跟随本轮本地索引。
+        refresh = getattr(self.retriever, "refresh_local", None)
+        if refresh:
+            current = refresh()
+            if getattr(self, "_product_store", None) is not current:
+                self.product_index = (
+                    ProductIndex.from_knowledge(current.knowledge_dir)
+                    if self.config.get("product_index", {}).get("enabled", True)
+                    else ProductIndex()
+                )
+                self._product_store = current
         retrieval = MailRetrieval(
             retriever=self.retriever,
             extract_identifiers=self.kb.store._identifiers,
@@ -918,6 +983,8 @@ class EmailAgent:
         evidence = retrieval.retrieve(
             email, intent.intent, translated, observation, attachments, attachment_context
         )
+        if refresh and not current.is_current():
+            raise RuntimeError("检索期间知识资料已更新，请重试以读取同一版本")
         self.logger.info(f"知识检索完成: 找到 {evidence.hit_count} 条符合阈值的知识")
         self.db.save_retrieval_trace(email.message_id, evidence.trace)
         return evidence
@@ -931,6 +998,7 @@ class EmailAgent:
                 status="failed",
                 original_body=email.body_text,
                 in_reply_to=email.in_reply_to,
+                received_at=email.received_at,
             )
         self._save_decision_trace(email, "failed", blocking_reasons=["processing_failure"])
         self.db.mark_failed(email.message_id, str(exc))
@@ -1147,17 +1215,28 @@ class EmailAgent:
             }
         references = []
         hits = []
-        for index, result in enumerate(results, 1):
+        for result in results:
+            relevance = MailRetrieval.external_relevance(search_query, result.title, result.snippet)
+            if relevance <= 0:
+                continue
+            index = len(references) + 1
             references.append(
                 f"[External general reference {index} | {result.title} | {result.url}]\n{result.snippet}"
             )
             hits.append(
-                {"source": result.url, "section": result.title, "score": 0, "external": True}
+                {
+                    "source": result.url,
+                    "section": result.title,
+                    "score": relevance,
+                    "external": True,
+                }
             )
         return "\n\n---\n\n".join(references), {
             "mode": "web_search_fallback",
             "query": search_query,
-            "degraded_reason": "本地知识不足，使用博查通用技术参考",
+            "degraded_reason": (
+                "本地知识不足，使用博查通用技术参考" if hits else "无相关且可用的外部技术参考"
+            ),
             "hits": hits,
         }
 
@@ -1248,15 +1327,22 @@ class EmailAgent:
             return [], "", []
         stored, storage_errors = self.attachment_storage.save(email.message_id, attachments)
         self.db.save_attachment_manifest(email.message_id, self.attachment_storage.manifest(stored))
-        # 保存和提取失败都会阻止自动投递，已提取的内容仍可用于生成待审核草稿。
+        # 未提取、解码不完整或超限的内容均需人工核对，可读部分仍用于起草。
         errors = list(storage_errors)
-        errors.extend(
-            f"{item.filename}: {item.extraction_error or '附件提取失败'}"
-            for item in stored
-            if item.extraction_status == "extraction_failed"
-        )
-        max_chars = int(self.config.get("attachments", {}).get("max_extracted_chars", 12000))
-        return stored, format_attachment_context(stored, max_chars), errors
+        for item in stored:
+            if (
+                item.extraction_status != "extracted"
+                or item.extraction_error
+                or not item.extracted_text.strip()
+            ):
+                errors.append(f"{item.filename}: {item.extraction_error or '附件缺少可核对的正文'}")
+        configured_limit = self.config.get("attachments", {}).get("max_extracted_chars", 12000)
+        max_chars = max(0, int(configured_limit))
+        # 多取一个字符区分“恰好填满”和“整封邮件的上下文已被截断”。
+        context = format_attachment_context(stored, max_chars + 1)
+        if len(context) > max_chars:
+            errors.append("附件合计长度超过上下文上限，需人工核对原文")
+        return stored, context[:max_chars], errors
 
     @staticmethod
     def _multimodal_trace(observation) -> dict:
