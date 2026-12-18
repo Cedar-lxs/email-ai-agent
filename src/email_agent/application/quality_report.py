@@ -1,0 +1,70 @@
+"""按首次处理日期统计 AI 的处理结果和知识缺口，不输出客户内容。"""
+
+import json
+import sqlite3
+from collections import Counter
+from datetime import date, timedelta
+
+from email_agent.application.decision_audit import BLOCKING_REASONS, DECISION_ACTIONS
+
+
+def quality_report(
+    conn: sqlite3.Connection, config: dict, *, days: int = 7, today: date | None = None
+) -> dict:
+    """所有计数均按邮件去重。同一封邮件可能有多个阻断原因。"""
+    if type(days) is not int or not 1 <= days <= 365:
+        raise ValueError("统计天数应为 1 到 365 的整数")
+    today = today or date.today()
+    start = today - timedelta(days=days - 1)
+    workflow = config.get("workflow", {})
+    intents = set(workflow.get("auto_reply_types", []))
+    intents.update(workflow.get("always_human_types", []))
+    intents.update(config.get("web_search", {}).get("allowed_intents", []))
+    actions, reasons, gaps = Counter(), Counter(), Counter()
+    unknown_time = unclassified = web_search = 0
+    rows = conn.execute(
+        """
+        SELECT date(first_processed_at) AS day, decision_trace
+        FROM processed_emails
+        WHERE status <> 'skipped_self'
+          AND (date(first_processed_at) BETWEEN ? AND ? OR date(first_processed_at) IS NULL)
+        """,
+        (start.isoformat(), today.isoformat()),
+    )
+    for day, raw in rows:
+        if not day:
+            unknown_time += 1
+            continue
+        try:
+            trace = json.loads(raw or "{}")
+        except (TypeError, ValueError, RecursionError):
+            trace = {}
+        action = trace.get("action") if isinstance(trace, dict) else None
+        if action == "skipped_self":
+            continue
+        if not isinstance(action, str) or action not in DECISION_ACTIONS or action == "unknown":
+            unclassified += 1
+            continue
+        actions[action] += 1
+        web_search += int(trace.get("used_web_search") is True)
+        codes = trace.get("blocking_reasons")
+        if not isinstance(codes, list):
+            continue
+        # 只接受已知代码。敏感业务、地址核验、无检索需求都可能导致零命中。
+        valid = {c for c in codes if isinstance(c, str) and c in BLOCKING_REASONS}
+        reasons.update(valid)
+        if "missing_knowledge" in valid:
+            intent = trace.get("intent")
+            category = intent if isinstance(intent, str) and intent in intents else "未分类"
+            gaps[category] += 1
+    return {
+        "from_date": start.isoformat(),
+        "to_date": today.isoformat(),
+        "sample_size": sum(actions.values()) + unclassified,
+        "unclassified": unclassified,
+        "unknown_time": unknown_time,
+        "actions": dict(actions.most_common()),
+        "reasons": dict(reasons.most_common()),
+        "knowledge_gaps": dict(gaps.most_common()),
+        "web_search": web_search,
+    }

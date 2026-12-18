@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from email_agent.application.email_service import EmailAgent
+from email_agent.domain.mail_routing import reply_requires_manual_review
 from email_agent.domain.models import IntentResult, KnowledgeHit, ParsedEmail, RetrievalQuery
 from email_agent.infrastructure.database import EmailDB
 from email_agent.infrastructure.llm import AIProcessor
@@ -77,6 +78,58 @@ class MailRoutingPolicyTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 self.assertTrue(self.agent._needs_human(intent, text))
                 self.assertFalse(self.agent._can_use_web_search(intent, RetrievalQuery(text)))
+
+    def test_firmware_installation_in_customer_text_or_generated_advice_needs_review(self):
+        intent = IntentResult("故障排查", "neutral", "low", "", [], False)
+        for text in (
+            "Please upload the firmware file to the switch.",
+            "Flash the P3811 V6.71 image.",
+            "请上传固件包并点击安装。",
+            "Installing the attached firmware package may help.",
+            "How do I upload the latest FW to the switch?",
+            "Firmware upload failed at 50%.",
+            "Upload P3811_V6.71.BIN, then click Apply.",
+            "Upload the image P3811.bin to the switch.",
+            "Please flash the attached .bin file.",
+            "请安装 P3811 的新固件包。",
+            "请将固件文件上传到设备。",
+            "请把 P3811_V6.71.bin 写入设备。",
+            "请将 P3811.bin 文件上传到设备。",
+            "请刷入 P3811 V6.71 镜像。",
+            "请烧录附件中的固件。",
+            "请导入附件中的 P3811．ＢＩＮ 文件。",
+            "Select the firmware file and click Upload.",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(self.agent._needs_human(intent, text))
+                self.assertFalse(self.agent._can_use_web_search(intent, RetrievalQuery(text)))
+                self.assertTrue(reply_requires_manual_review(intent, text))
+                self.assertTrue(reply_requires_manual_review(intent, attachment_texts=[text]))
+
+    def test_version_checks_and_ordinary_uploads_remain_low_risk(self):
+        intent = IntentResult("故障排查", "neutral", "low", "", [], False)
+        for text in (
+            "How do I check the currently installed firmware version?",
+            "Please upload a screenshot of the firmware version.",
+            "Upload an image of the current firmware status page.",
+            "Upload firmware.jpg or the P3811.bin.txt log.",
+            "Please upload a photo of the switch and the log file.",
+            "Upload the image of the P3811 label.",
+            "The LEDs flash. Please upload an image.",
+            "Please upload diagnostics.txt and check the current firmware.",
+            "Which firmware version is shown on the status page?",
+            "请上传固件版本截图。",
+            "请上传固件版本的截图。",
+            "请上传截图以检查当前固件版本。",
+            "如何查看已安装的固件版本号？",
+            "如何查看安装的固件版本？",
+            "请上传图片和普通配置文件。",
+            "指示灯闪烁，请上传设备照片。",
+            "The filename is P3811.bin. Where do I check the current version?",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(self.agent._needs_human(intent, text))
+                self.assertFalse(reply_requires_manual_review(intent, text))
 
     def test_technical_terms_and_model_names_do_not_force_escalation(self):
         for text in (

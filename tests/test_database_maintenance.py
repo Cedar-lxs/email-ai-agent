@@ -68,6 +68,26 @@ class DatabaseBackupTests(unittest.TestCase):
             self.assertEqual(len(list(self.dest.glob("*.db"))), 1)
             agent.assert_not_called()
 
+    def test_all_statuses_are_opt_in_and_still_require_explicit_apply(self):
+        with (
+            patch(
+                "email_agent.cli.load_config", return_value={"database": {"path": str(self.source)}}
+            ),
+            patch("email_agent.cli.backup_database", return_value=self.dest) as backup,
+            patch(
+                "email_agent.infrastructure.processing_time.repair_first_processed_at",
+                return_value={},
+            ) as repair,
+        ):
+            self.assertEqual(main(["repair-ticket-times", "--all-statuses"]), 0)
+            self.assertEqual(repair.call_args.kwargs, {"apply": False, "status": None})
+            backup.assert_not_called()
+            self.assertEqual(main(["repair-ticket-times", "--apply", "--all-statuses"]), 0)
+            self.assertEqual(repair.call_args.kwargs, {"apply": True, "status": None})
+            backup.assert_called_once()
+            self.assertNotEqual(main(["repair-ticket-times", "--apply", "--bad"]), 0)
+            self.assertEqual(repair.call_count, 2)
+
     def test_failed_snapshot_prevents_any_repair(self):
         with (
             patch(

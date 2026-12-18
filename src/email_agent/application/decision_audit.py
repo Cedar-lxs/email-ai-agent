@@ -17,7 +17,7 @@ _BUSINESS_INTENT_TERMS = (
     "保修",
     "投诉",
 )
-_ACTIONS = {
+DECISION_ACTIONS = {
     "awaiting_confirmation",
     "auto_sent",
     "draft_ready",
@@ -29,7 +29,7 @@ _ACTIONS = {
 _MODES = {"semi_auto", "full_auto", "unknown"}
 _SENTIMENTS = {"neutral", "positive", "angry", "negative", "unknown"}
 _URGENCIES = {"low", "medium", "high", "unknown"}
-_BLOCKING_REASONS = {
+BLOCKING_REASONS = {
     "recipient_unverified",
     "self_message",
     "business_or_high_risk",
@@ -87,7 +87,7 @@ def build_decision_trace(
 ) -> dict:
     """Return a compact decision trace from explicit, non-sensitive inputs."""
     # 只记录约定的分类值，未知内容统一归为 unknown，避免把模型自由文本写入决策记录。
-    action = _enum(action, _ACTIONS)
+    action = _enum(action, DECISION_ACTIONS)
     mode = _enum(mode, _MODES)
     known_intent_set = set(known_intents or [])
     known_intent_set.add("unknown")
@@ -117,7 +117,7 @@ def build_decision_trace(
         "media_count": media_count,
         "attachment_count": attachment_count,
         "blocking_reasons": list(
-            dict.fromkeys(_enum(reason, _BLOCKING_REASONS) for reason in reasons)
+            dict.fromkeys(_enum(reason, BLOCKING_REASONS) for reason in reasons)
         ),
         "signals": list(dict.fromkeys(_signal(signal) for signal in (signals or []))),
     }

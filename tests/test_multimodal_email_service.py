@@ -20,7 +20,7 @@ from email_agent.domain.models import (
 from email_agent.infrastructure.attachment_storage import StoredAttachment
 from email_agent.infrastructure.database import EmailDB
 from email_agent.infrastructure.mail_sender import SmtpDeliveryResult, SmtpOutcome
-from email_agent.infrastructure.product_index import ProductRecord
+from email_agent.infrastructure.product_index import ProductIndex, ProductRecord
 
 
 class DummyRetriever:
@@ -472,6 +472,31 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
         agent.delivery.prepare_reply.assert_called_once()
         agent.delivery.send_prepared.assert_called_once_with("delivery-1")
         agent.sender.send_reply.assert_not_called()
+
+    async def test_conflicting_known_models_only_draft_a_clarification(self):
+        observation = MultimodalObservation(model_numbers=["GS108"], confidence=0.95)
+        agent = self.agent(observation, mode="full_auto")
+        agent.product_index = ProductIndex(
+            [
+                ProductRecord(model="GS105", management_type="unmanaged"),
+                ProductRecord(model="GS108", management_type="unmanaged"),
+            ]
+        )
+        agent.web_search = SimpleNamespace(available=True, search=Mock(return_value=[]))
+        agent.web_search_config["auto_send_low_risk"] = True
+        agent.ai.generate_reply_async.return_value = (
+            "Please confirm the model.\n\nTechnical Support"
+        )
+
+        self.assertTrue(await agent._process_email_async(self.email()))
+
+        row = self.db.get_email("m1")
+        self.assertEqual(row["status"], "draft_ready")
+        self.assertIn("product_conflict", self.db.parse_decision_trace(row)["blocking_reasons"])
+        self.assertEqual(self.db.parse_retrieval_trace(row)["hits"], [])
+        agent.web_search.search.assert_not_called()
+        agent.delivery.prepare_reply.assert_not_called()
+        agent.delivery.send_prepared.assert_not_called()
 
     async def test_product_management_conflict_blocks_full_auto_send_and_records_reason(self):
         observation = MultimodalObservation(

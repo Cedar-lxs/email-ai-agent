@@ -296,6 +296,8 @@ Web 工作台支持：
 | `python main.py backup-db` | 在运行目录的 `data/backups/` 创建 SQLite 一致性备份并检查完整性 |
 | `python main.py repair-ticket-times` | 只读预览可补齐首次处理时间的历史待审核草稿 |
 | `python main.py repair-ticket-times --apply` | 先备份，再核验证据并补齐符合条件的待审核草稿 |
+| `python main.py repair-ticket-times --all-statuses` | 预览所有状态的历史邮件，额外指定 `--apply` 才备份并执行 |
+| `python main.py quality-report 7` | 只读统计最近 7 个自然日的 AI 处理决定、阻断原因和知识缺口 |
 | `python main.py rag-build` | 增量构建知识向量索引 |
 | `python main.py rag-search 查询` | 调试检索命中、来源和置信度 |
 | `python main.py rag-eval` | 计算 Hit@1、Hit@3、MRR 和来源命中率 |
@@ -305,6 +307,16 @@ Web 工作台支持：
 | `python main.py remove-web-task` | 取消 Web 登录自启并停止对应进程 |
 
 `ID` 是数据库中保存的邮件 `Message-ID`。
+
+## AI 回复质量排查
+
+邮件原文和图片标签中识别到的已知型号完全不一致时，系统停止混用产品资料，改为起草型号与硬件版本确认请求，保留人工审核。固件上传、安装、刷写镜像等操作也会触发安全检查。单纯查询版本可以继续走普通技术咨询流程。
+
+`python main.py quality-report 7` 按本机首次处理日期统计，包含今天，可选 1 到 365 天。报告只读数据库，不运行收信、AI 或发信。可以用它决定下一批应补齐哪些 FAQ。
+
+- `sample_size` 为时间范围内的样本数，排除自发邮件。`unclassified` 是其中缺少有效决策记录的数量。`unknown_time` 单列全库无法确定首次处理日期的邮件，未计入样本。
+- `actions` 是当时的 AI 处理决定，后续工单结案不改变这组计数。`reasons` 按邮件和原因去重，同一邮件可以有多个原因。
+- `knowledge_gaps` 仅按明确标记为知识不足的邮件分类汇总。业务问题、收件地址无法核验和型号冲突不自动归为知识缺口。`web_search` 为使用过外搜的邮件数。报告不能代替人工核对回复准确率。
 
 ## 人工工单
 

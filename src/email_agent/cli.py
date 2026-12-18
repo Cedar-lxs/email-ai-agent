@@ -8,22 +8,36 @@ from contextlib import closing
 from email_agent.application.email_service import EmailAgent, usage
 from email_agent.application.evaluation_service import RetrievalEvaluator
 from email_agent.application.knowledge_service import KnowledgeService
+from email_agent.application.quality_report import quality_report
 from email_agent.config import load_config
 from email_agent.domain.models import RetrievalQuery
 from email_agent.infrastructure.database_backup import backup_database
 from email_agent.paths import get_project_paths, resolve_from_root
 
 
-def _maintenance(args: list[str]) -> int:
-    """维护命令不创建邮件客户机，预览走只读连接，正式修复前先验证备份。"""
-    if args not in (["backup-db"], ["repair-ticket-times"], ["repair-ticket-times", "--apply"]):
-        print("用法：python main.py backup-db 或 python main.py repair-ticket-times [--apply]")
+def _database_command(args: list[str]) -> int:
+    """统计和维护不启动邮件处理。预览和统计只读，正式修复前先验证备份。"""
+    flags = set(args[1:])
+    if args[0] == "backup-db" and flags:
+        return 2
+    if args[0] == "repair-ticket-times" and (
+        flags - {"--apply", "--all-statuses"} or len(flags) != len(args) - 1
+    ):
+        print("用法：python main.py repair-ticket-times [--all-statuses] [--apply]")
         return 2
     settings = load_config()
     paths = get_project_paths()
     source = resolve_from_root(settings["database"]["path"], paths.runtime_root).resolve(
         strict=True
     )
+    if args[0] == "quality-report":
+        if len(args) > 2 or (len(args) == 2 and not args[1].isdecimal()):
+            raise ValueError("用法：python main.py quality-report [天数]")
+        days = int(args[1]) if len(args) == 2 else 7
+        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=15)) as db:
+            result = quality_report(db, settings, days=days)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
     apply = "--apply" in args
     if args[0] == "backup-db" or apply:
         backup = backup_database(source, paths.data / "backups")
@@ -36,7 +50,8 @@ def _maintenance(args: list[str]) -> int:
             sqlite3.connect(source.as_uri() + "?mode=" + mode, uri=True, timeout=15)
         ) as db:
             db.row_factory = sqlite3.Row
-            result = repair_first_processed_at(db, apply=apply)
+            status = None if "--all-statuses" in flags else "draft_ready"
+            result = repair_first_processed_at(db, apply=apply, status=status)
         print(json.dumps(result, ensure_ascii=False))
     return 0
 
@@ -46,8 +61,8 @@ def main(args=None) -> int:
     # 无参数启动会实际处理一轮邮件。只检查邮箱连接时应显式传入 test。
     command = args[0] if args else "once"
     try:
-        if command in {"backup-db", "repair-ticket-times"}:
-            return _maintenance(args)
+        if command in {"backup-db", "repair-ticket-times", "quality-report"}:
+            return _database_command(args)
         agent = EmailAgent()
         if command == "once":
             agent.run_once()

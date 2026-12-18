@@ -78,6 +78,26 @@ class MailRetrieval:
             return len(topics.intersection(found)) / len(topics)
         return float(bool(requested.intersection(models)))
 
+    def _models_disagree(
+        self, email: ParsedEmail, observation: MultimodalObservation | None
+    ) -> bool:
+        if not self.product_index or not observation:
+            return False
+        # 只比较客户原文与图片中的产品型号。译文、普通附件和设备序列号不能覆盖任一方。
+        image_ids = [
+            *(getattr(observation, "model_numbers", None) or []),
+            *(getattr(observation, "product_identifiers", None) or []),
+        ]
+        if not image_ids:
+            return False
+        # find 返回同一索引中的标准型号，GS-105 和 GS105 因此视为同一产品。
+        pictured = {record.model for record in self.product_index.find(image_ids)}
+        if not pictured:
+            return False
+        text_ids = self.extract_identifiers(f"{email.subject}\n{email.body_text}")
+        written = {record.model for record in self.product_index.find(text_ids)}
+        return bool(written) and written.isdisjoint(pictured)
+
     def retrieve(
         self,
         email: ParsedEmail,
@@ -87,6 +107,26 @@ class MailRetrieval:
         attachments: list[StoredAttachment],
         attachment_context: str,
     ) -> MailEvidence:
+        if self._models_disagree(email, observation):
+            # 两套产品资料都不能作为回复依据。仅提供澄清指引，沿用冲突草稿的人工审核流程。
+            return MailEvidence(
+                knowledge=(
+                    "The email and the device label identify different models. "
+                    "Only ask the customer to confirm the exact model and hardware revision. "
+                    "Withhold specifications, setup instructions and firmware recommendations."
+                ),
+                hit_count=0,
+                min_confidence=self.min_confidence,
+                product_context="",
+                product_conflicts=["product_conflict"],
+                web_query=RetrievalQuery(text="", intent=intent),
+                trace={
+                    "mode": "product_conflict",
+                    "query": "",
+                    "hits": [],
+                    "degraded_reason": "邮件与图片中的型号不一致，已跳过检索，请核对设备型号和硬件版本。",
+                },
+            )
         # 原文和译文一起提取型号，避免翻译时遗漏或改写产品标识。
         base_text = (
             f"{email.subject}\n{email.body_text}\n{translated['subject']}\n"

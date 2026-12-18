@@ -40,11 +40,39 @@ _RISKY_OPERATION = re.compile(
     re.ASCII | re.IGNORECASE,
 )
 
+# 上传、安装也常用于截图、日志等售后资料。只在同一短语中匹配固件操作，
+# 保留型号和版本号中的小数点，避免把“请上传截图，查看固件版本”拼成一次刷写。
+_FILE_ACTION = (
+    r"(?:上传|上载|导入|(?<!已)安装(?!的固件版本)|刷入|烧录|写入|"
+    r"\b(?:upload(?:s|ed|ing)?|install(?:s|ing)?|flash(?:ed|ing)?)\b)"
+)
+_FIRMWARE_FILE = (
+    r"(?:固件(?!(?:版本号?|页面)?的?(?:截图|照片|图片|说明|日志))|镜像|"
+    r"\b(?:firmware|fw)\b(?! (?:version )?(?:screenshot|photo|log|manual|release notes))|"
+    r"\.(?:bin|img)\b(?!\.[a-z]))(?!\.(?:png|jpe?g|gif|pdf|txt|log)\b)"
+)
+_FILE_CONTEXT = (
+    r"(?:(?![。！？；，!?,;]|\.\s|截图|图片|照片|日志|查看|检查|"
+    r"\b(?:screenshots?|images? (?:of|showing|with)|photos?|pictures?|logs?|check|verify)\b).){0,48}"
+)
+_FIRMWARE_OPERATION = re.compile(
+    rf"{_FILE_ACTION}{_FILE_CONTEXT}{_FIRMWARE_FILE}|"
+    # image 也指普通图片，单独出现时只与 flash 类操作连用。
+    rf"\bflash(?:ed|ing)?\b{_FILE_CONTEXT}\bimage\b|"
+    rf"{_FIRMWARE_FILE}(?: ?(?:文件|包|镜像)| (?:file|package|image))? *"
+    rf"(?:(?:and |then )?(?:click|select) |并点击|进行)?{_FILE_ACTION}",
+    re.ASCII | re.IGNORECASE,
+)
+
 
 def requires_manual_review(text: str) -> bool:
     """检查完整主题和正文，兼容全角字符及换行分隔的操作描述。"""
     normalized = " ".join(unicodedata.normalize("NFKC", text).split())
-    return bool(_BUSINESS.search(normalized) or _RISKY_OPERATION.search(normalized))
+    return bool(
+        _BUSINESS.search(normalized)
+        or _RISKY_OPERATION.search(normalized)
+        or _FIRMWARE_OPERATION.search(normalized)
+    )
 
 
 def reply_requires_manual_review(

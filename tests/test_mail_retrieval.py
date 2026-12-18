@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from email_agent.application.mail_retrieval import MailRetrieval
 from email_agent.domain.models import KnowledgeHit, MultimodalObservation, ParsedEmail
+from email_agent.infrastructure.knowledge.loaders import KnowledgeBase
 from email_agent.infrastructure.product_index import ProductIndex, ProductRecord
 
 
@@ -46,6 +47,67 @@ class MailRetrievalTests(unittest.TestCase):
         self.assertNotIn("低于阈值", evidence.knowledge)
         self.assertEqual([hit["section"] for hit in evidence.trace["hits"]], ["A"])
         self.assertFalse(evidence.web_query.combined_text)
+
+    def retrieve_models(
+        self, text, observation, *, subject="Offline", translated="", attachment=""
+    ):
+        catalog = ProductIndex(
+            [
+                ProductRecord(model="GS105", management_type="unmanaged", versions=["V1.0"]),
+                ProductRecord(model="GS108", management_type="unmanaged", versions=["V2.0"]),
+            ]
+        )
+        service = MailRetrieval(self.retriever, KnowledgeBase._identifiers, catalog, 4, 0.75)
+        return service.retrieve(
+            ParsedEmail("m", subject, "user@example.test", "", text, "", ""),
+            "网络连接",
+            {"subject": "离线", "body": translated, "keywords": []},
+            observation,
+            [],
+            attachment,
+        )
+
+    def test_disjoint_known_models_do_not_mix_product_facts_or_external_advice(self):
+        self.retriever.retrieve.return_value = [
+            KnowledgeHit("Use the GS108 firmware", "GS108.md", "GS108", 0.98)
+        ]
+        for subject, body, image in (
+            ("GS105 offline", "Device offline", MultimodalObservation(model_numbers=["GS108"])),
+            ("Offline", "GS-105", MultimodalObservation(product_identifiers=["GS108"])),
+        ):
+            with self.subTest(subject=subject):
+                evidence = self.retrieve_models(
+                    body, image, subject=subject, translated="GS108", attachment="GS108"
+                )
+                self.assertEqual(evidence.product_conflicts, ["product_conflict"])
+                self.assertEqual(evidence.hit_count, 0)
+                self.assertEqual(evidence.trace["hits"], [])
+                self.assertEqual(evidence.product_context, "")
+                self.assertFalse(evidence.web_query.combined_text)
+                self.assertIn("confirm", evidence.knowledge.lower())
+                self.assertNotIn("GS108", evidence.knowledge)
+                self.assertNotIn("V1.0", evidence.knowledge)
+                self.assertNotIn("V2.0", evidence.knowledge)
+        self.retriever.retrieve.assert_not_called()
+
+    def test_only_known_disjoint_models_from_original_and_device_label_conflict(self):
+        for body, labels, devices in (
+            ("gs-105", ["GS105"], []),
+            ("GS105 and GS108", ["GS108"], []),
+            ("GS105", ["GS105", "GS108"], []),
+            ("offline", ["GS108"], []),
+            ("GS108", [], []),
+            ("GS999", ["GS108"], []),
+            ("GS108", ["GS999"], []),
+            ("GS105", [], ["GS108"]),
+        ):
+            with self.subTest(body=body, labels=labels, devices=devices):
+                observation = MultimodalObservation(model_numbers=labels, device_ids=devices)
+                evidence = self.retrieve_models(
+                    body, observation, translated="GS105", attachment="GS105"
+                )
+                self.assertEqual(evidence.product_conflicts, [])
+                self.assertEqual(evidence.hit_count, 1)
 
     def test_attachment_text_stays_in_local_query_and_conflicts_are_reported(self):
         self.retriever.retrieve.return_value = []
