@@ -66,9 +66,14 @@ class ReviewTests(unittest.TestCase):
 
     def test_approval_reuses_the_existing_draft_job(self):
         self.store.record_discovery(
-            job_id="job-draft", account="agent@test", folder="INBOX",
-            uid_validity="7", imap_uid=7, message_id="m1",
-            raw_path="mail.eml", raw_sha256="hash",
+            job_id="job-draft",
+            account="agent@test",
+            folder="INBOX",
+            uid_validity="7",
+            imap_uid=7,
+            message_id="m1",
+            raw_path="mail.eml",
+            raw_sha256="hash",
         )
         self.store.claim_next("worker", lease_seconds=60)
         self.store.complete_job("job-draft", "draft_ready", actor="worker")

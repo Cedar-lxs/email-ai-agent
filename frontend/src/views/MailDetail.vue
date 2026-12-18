@@ -15,15 +15,58 @@
             <p class="mail-meta">
               <span>发件人: {{ mail.sender }}</span>
               <span style="margin: 0 12px">|</span>
-              <span>{{ formatTime(mail.received_at) }}</span>
+              <span>{{ formatMailTime(mail.received_at, true) }}</span>
+            </p>
+            <p v-if="replyTo" class="mail-meta">指定回复地址　{{ replyTo }}</p>
+            <p v-if="recipient && mailStatus === 'draft_ready'" class="mail-meta">
+              {{ addressWarning ? '原件发件地址' : '最终收件人' }}　
+              <strong>{{ recipient }}</strong>
             </p>
           </div>
-          <el-tag :type="getStatusType(mail.status)" size="large">
-            {{ getStatusLabel(mail.status) }}
-            <span v-if="mail.intent"> · {{ mail.intent }}</span>
+          <el-tag :type="getStatusType(mailStatus)" size="large">
+            {{ getStatusLabel(mailStatus) }}
+            <span v-if="mail.intent">· {{ mail.intent }}</span>
           </el-tag>
         </div>
       </el-card>
+
+      <el-alert
+        v-if="mailStatus === 'escalated' && mail.notes"
+        :title="mail.notes"
+        type="info"
+        :closable="false"
+        show-icon
+      />
+      <el-alert
+        v-if="addressWarning && mailStatus !== 'replied'"
+        type="warning"
+        show-icon
+        :closable="false"
+        title="收件地址需人工核实，已暂停工作台发送"
+        :description="addressWarning"
+      />
+      <el-alert
+        v-if="sending || stale"
+        type="warning"
+        show-icon
+        :closable="false"
+        :title="sending ? '投递已登记，暂不可修改或撤销' : '请重新核对最新邮件状态'"
+      >
+        <span v-if="stale">请先复制需要保留的内容，刷新会重新加载服务器上的正文。</span>
+        <el-button link type="primary" @click="loadDetail">刷新邮件</el-button>
+      </el-alert>
+
+      <el-alert
+        v-if="mailStatus === 'awaiting_confirmation'"
+        type="warning"
+        show-icon
+        :closable="false"
+        title="邮件可能已经发出，请先核实发送结果"
+      >
+        请核对邮箱的已发送记录，再前往
+        <router-link to="/operations">异常处理中心</router-link>
+        确认结果。核实前请勿重复发送。
+      </el-alert>
 
       <!-- 并排对比视图 -->
       <el-row :gutter="20" class="comparison-row">
@@ -33,7 +76,14 @@
               <div class="card-header">
                 <span class="section-index">01</span>
                 <h3>客户原始邮件</h3>
-                <small>原文只读</small>
+                <el-link
+                  v-if="originalAvailable"
+                  :href="mailApi.originalUrl(mail.message_id)"
+                  type="primary"
+                >
+                  下载原始邮件
+                </el-link>
+                <small v-else>原文只读</small>
               </div>
             </template>
             <div class="mail-body readonly">{{ mail.original_body || '（无正文）' }}</div>
@@ -45,14 +95,15 @@
             <template #header>
               <div class="card-header">
                 <span class="section-index">02</span>
-                <h3>回复草稿</h3>
+                <h3>{{ replyHeading }}</h3>
                 <small>{{ replySubject }}</small>
               </div>
             </template>
 
             <el-input
-              v-if="mail.status === 'draft_ready'"
+              v-if="mailStatus === 'draft_ready'"
               v-model="draftBody"
+              :readonly="busy"
               type="textarea"
               :rows="20"
               placeholder="编辑回复内容..."
@@ -60,8 +111,8 @@
             />
             <div v-else class="mail-body readonly">{{ draftBody || '（无回复内容）' }}</div>
 
-            <div v-if="mail.status === 'draft_ready'" class="editor-actions">
-              <el-button @click="handleSave" :loading="saving">
+            <div v-if="mailStatus === 'draft_ready'" class="editor-actions">
+              <el-button @click="handleSave" :loading="saving" :disabled="busy">
                 <el-icon><DocumentChecked /></el-icon>
                 保存修改
               </el-button>
@@ -80,8 +131,8 @@
         </template>
         <el-descriptions :column="2" border size="small" class="decision-details">
           <el-descriptions-item label="最终动作">
-            <el-tag :type="getStatusType(decision.action || mail.status)" size="small">
-              {{ decisionActionLabel(decision.action || mail.status) }}
+            <el-tag :type="getStatusType(summary.action)" size="small">
+              {{ getStatusLabel(summary.action) }}
             </el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="本地知识">
@@ -91,17 +142,27 @@
             {{ decision.used_web_search ? '已使用' : '未使用' }}
           </el-descriptions-item>
           <el-descriptions-item label="媒体 / 附件">
-            {{ Number(decision.media_count ?? media.length) }} / {{ Number(decision.attachment_count ?? attachments.length) }}
+            {{ Number(decision.media_count ?? media.length) }} /
+            {{ Number(decision.attachment_count ?? attachments.length) }}
           </el-descriptions-item>
           <el-descriptions-item label="阻断原因" :span="2">
             <div class="tag-list">
-              <el-tag v-for="reason in decision.blocking_reasons || []" :key="reason" type="warning" size="small">{{ reason }}</el-tag>
-              <span v-if="!(decision.blocking_reasons || []).length" class="muted">无</span>
+              <el-tag v-for="reason in summary.reasons" :key="reason" type="warning" size="small">
+                {{ reason }}
+              </el-tag>
+              <span v-if="!summary.reasons.length" class="muted">无</span>
             </div>
           </el-descriptions-item>
           <el-descriptions-item label="信号" :span="2">
             <div class="tag-list">
-              <el-tag v-for="signal in decision.signals || []" :key="signal" type="info" size="small">{{ signal }}</el-tag>
+              <el-tag
+                v-for="signal in decision.signals || []"
+                :key="signal"
+                type="info"
+                size="small"
+              >
+                {{ signal }}
+              </el-tag>
               <span v-if="!(decision.signals || []).length" class="muted">无</span>
             </div>
           </el-descriptions-item>
@@ -120,12 +181,16 @@
           <div v-for="item in attachments" :key="item.attachment_id" class="attachment-item">
             <div class="attachment-main">
               <strong>{{ item.filename }}</strong>
-              <small>{{ item.content_type || '未知类型' }} · {{ formatSize(item.size_bytes) }}</small>
+              <small>
+                {{ item.content_type || '未知类型' }} · {{ formatSize(item.size_bytes) }}
+              </small>
             </div>
             <el-tag size="small" :type="attachmentStatusType(item.extraction_status)">
               {{ attachmentStatusLabel(item.extraction_status) }}
             </el-tag>
-            <el-link :href="attachmentDownloadUrl(item)" target="_blank" type="primary">下载</el-link>
+            <el-link :href="attachmentDownloadUrl(item)" target="_blank" type="primary">
+              下载
+            </el-link>
             <p class="attachment-preview">{{ item.extracted_text || '未提取文本内容' }}</p>
           </div>
         </div>
@@ -137,7 +202,13 @@
           <div class="card-header">
             <span class="section-index">03</span>
             <h3>图片与视频识别</h3>
-            <small>{{ multimodal.confidence !== undefined ? `置信度 ${Math.round((multimodal.confidence || 0) * 100)}%` : '待审核参考' }}</small>
+            <small>
+              {{
+                multimodal.confidence !== undefined
+                  ? `置信度 ${Math.round((multimodal.confidence || 0) * 100)}%`
+                  : '待审核参考'
+              }}
+            </small>
           </div>
         </template>
 
@@ -164,12 +235,7 @@
               <div v-for="group in visualGroups" :key="group.label" class="signal-group">
                 <span>{{ group.label }}</span>
                 <div>
-                  <el-tag
-                    v-for="item in group.items"
-                    :key="item"
-                    :type="group.type"
-                    size="small"
-                  >
+                  <el-tag v-for="item in group.items" :key="item" :type="group.type" size="small">
                     {{ item }}
                   </el-tag>
                   <small v-if="!group.items.length">暂无</small>
@@ -205,7 +271,13 @@
               <div class="card-header">
                 <span class="section-index">{{ hasMultimodalData ? '04' : '03' }}</span>
                 <h3>知识依据</h3>
-                <small>{{ retrieval.mode === 'web_search_fallback' ? '本地知识不足时采用的外部通用参考' : '本地知识置信度阈值 ≥ 65%' }}</small>
+                <small>
+                  {{
+                    retrieval.mode === 'web_search_fallback'
+                      ? '本地知识不足时采用的外部通用参考'
+                      : '本地知识置信度阈值 ≥ 65%'
+                  }}
+                </small>
               </div>
             </template>
 
@@ -222,12 +294,23 @@
                 <div class="evidence-header">
                   <div>
                     <strong>{{ hit.section || hit.source }}</strong>
-                    <a v-if="hit.external" class="evidence-link" :href="hit.source" target="_blank" rel="noopener noreferrer">{{ hit.source }}</a>
+                    <a
+                      v-if="hit.external"
+                      class="evidence-link"
+                      :href="hit.source"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {{ hit.source }}
+                    </a>
                     <small v-else>{{ hit.source }}</small>
                   </div>
-                  <el-tag :type="hit.external ? 'warning' : 'success'">{{ hit.external ? '外部通用参考' : `${Math.round((hit.score || 0) * 100)}%` }}</el-tag>
+                  <el-tag :type="hit.external ? 'warning' : 'success'">
+                    {{ hit.external ? '外部通用参考' : `${Math.round((hit.score || 0) * 100)}%` }}
+                  </el-tag>
                 </div>
-                <el-progress v-if="!hit.external"
+                <el-progress
+                  v-if="!hit.external"
                   :percentage="Math.round((hit.score || 0) * 100)"
                   :show-text="false"
                   :stroke-width="6"
@@ -239,7 +322,7 @@
           </el-card>
         </el-col>
 
-        <el-col :xs="24" :lg="8" v-if="mail.status === 'draft_ready'">
+        <el-col :xs="24" :lg="8" v-if="mailStatus === 'draft_ready'">
           <el-card class="action-card">
             <template #header>
               <div class="card-header">
@@ -253,6 +336,7 @@
                 type="primary"
                 size="large"
                 :loading="approving"
+                :disabled="!canApprove"
                 @click="handleApprove"
                 style="width: 100%"
               >
@@ -272,7 +356,7 @@
               <el-button
                 type="danger"
                 :loading="rejecting"
-                :disabled="!rejectReason.trim()"
+                :disabled="busy || !rejectReason.trim()"
                 @click="handleReject"
                 style="width: 100%"
               >
@@ -282,12 +366,9 @@
 
               <el-divider />
 
-              <el-popconfirm
-                title="确认永久删除此邮件及草稿？"
-                @confirm="handleDelete"
-              >
+              <el-popconfirm title="确认永久删除此邮件及草稿？" @confirm="handleDelete">
                 <template #reference>
-                  <el-button type="danger" text style="width: 100%">
+                  <el-button type="danger" text style="width: 100%" :disabled="busy">
                     <el-icon><Delete /></el-icon>
                     删除邮件
                   </el-button>
@@ -314,6 +395,12 @@ import {
   VideoCamera
 } from '@element-plus/icons-vue'
 import { mailApi } from '@/api/mail'
+import {
+  getDecisionSummary,
+  getStatusLabel,
+  getStatusType,
+  formatMailTime
+} from '@/utils/mailDisplay'
 
 const router = useRouter()
 const route = useRoute()
@@ -322,6 +409,25 @@ const loading = ref(false)
 const saving = ref(false)
 const approving = ref(false)
 const rejecting = ref(false)
+const deleting = ref(false)
+const stale = ref(false)
+const draftVersion = ref(null)
+const recipient = ref('')
+const replyTo = ref('')
+const addressWarning = ref('')
+const originalAvailable = ref(false)
+const busy = computed(
+  () =>
+    loading.value ||
+    saving.value ||
+    approving.value ||
+    rejecting.value ||
+    deleting.value ||
+    stale.value
+)
+const canApprove = computed(
+  () => !busy.value && !addressWarning.value && !!recipient.value && !!draftVersion.value
+)
 
 const mail = ref(null)
 const draftBody = ref('')
@@ -330,6 +436,15 @@ const retrieval = ref({})
 const media = ref([])
 const multimodal = ref({})
 const decision = ref({})
+const deliveryStatus = ref('')
+const mailStatus = computed(() => deliveryStatus.value || mail.value?.status)
+const sending = computed(() => ['prepared', 'sending'].includes(mailStatus.value))
+const replyHeading = computed(() => {
+  if (mailStatus.value === 'replied') return '已发送正文'
+  if (sending.value || mailStatus.value === 'awaiting_confirmation') return '投递正文'
+  return '回复草稿'
+})
+const summary = computed(() => getDecisionSummary(decision.value, mailStatus.value))
 const attachments = ref([])
 
 const replySubject = computed(() => {
@@ -345,8 +460,16 @@ const hasMultimodalData = computed(() => {
 const visualGroups = computed(() => {
   const data = multimodal.value || {}
   return [
-    { label: '交换机类型', items: [switchTypeLabel(data.switch_management_type)].filter(Boolean), type: switchTypeTag(data.switch_management_type) },
-    { label: '型号', items: [...(data.model_numbers || []), ...(data.product_identifiers || [])], type: 'success' },
+    {
+      label: '交换机类型',
+      items: [switchTypeLabel(data.switch_management_type)].filter(Boolean),
+      type: switchTypeTag(data.switch_management_type)
+    },
+    {
+      label: '型号',
+      items: [...(data.model_numbers || []), ...(data.product_identifiers || [])],
+      type: 'success'
+    },
     { label: '设备 ID', items: data.device_ids || [], type: 'info' },
     { label: '端口组成', items: data.port_composition || [], type: 'info' },
     { label: 'Ver', items: data.versions || [], type: 'info' },
@@ -371,45 +494,6 @@ const switchTypeTag = (type) => {
   return ''
 }
 
-const statusLabels = {
-  draft_ready: '待审核',
-  replied: '已发送',
-  escalated: '转人工',
-  rejected: '已拒绝',
-  failed: '失败',
-  pending: '处理中',
-  skipped_self: '已跳过'
-}
-
-const getStatusLabel = (status) => statusLabels[status] || status
-
-const getStatusType = (status) => {
-  const typeMap = {
-    draft_ready: 'warning',
-    replied: 'success',
-    escalated: 'info',
-    rejected: 'danger',
-    failed: 'danger',
-    pending: '',
-    skipped_self: 'info'
-  }
-  return typeMap[status] || ''
-}
-
-const formatTime = (time) => {
-  if (!time) return '—'
-  const parsed = new Date(String(time).replace(' ', 'T'))
-  if (Number.isNaN(parsed.getTime())) return time
-  return parsed.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit'
-  })
-}
-
 const loadDetail = async () => {
   loading.value = true
   try {
@@ -421,11 +505,19 @@ const loadDetail = async () => {
     }
     const data = await mailApi.getDetail(messageId)
     mail.value = data.mail
+    // 草稿使用独立的编辑状态，审核时可随时对照未改动的客户原文。
     draftBody.value = data.draft_body || ''
+    draftVersion.value = data.draft_version
+    recipient.value = data.resolved_recipient || ''
+    replyTo.value = data.reply_to || ''
+    addressWarning.value = data.address_warning || ''
+    originalAvailable.value = !!data.original_available
+    stale.value = false
     retrieval.value = data.retrieval || {}
     media.value = data.media || []
     multimodal.value = data.multimodal || {}
     decision.value = data.decision || {}
+    deliveryStatus.value = data.delivery_status || ''
     attachments.value = data.attachments || []
   } catch (error) {
     console.error('加载邮件详情失败:', error)
@@ -435,49 +527,63 @@ const loadDetail = async () => {
   }
 }
 
+const handleConflict = async (error) => {
+  if (error?.response?.data?.status === 'awaiting_confirmation') {
+    deliveryStatus.value = 'awaiting_confirmation'
+    await loadDetail()
+  } else if (error?.response?.status === 409 || !error?.response || error.response.status >= 500) {
+    // 不覆盖未保存的本地修改，也不允许持有旧版本的页面再次发信。
+    stale.value = true
+  }
+}
+
 const handleSave = async () => {
+  if (busy.value) return
   saving.value = true
   try {
-    await mailApi.saveDraft(mail.value.message_id, draftBody.value)
+    const result = await mailApi.saveDraft(
+      mail.value.message_id,
+      draftBody.value,
+      draftVersion.value
+    )
+    draftBody.value = result.draft_body
+    draftVersion.value = result.draft_version
     ElMessage.success('草稿已保存')
   } catch (error) {
-    console.error('保存失败:', error)
+    await handleConflict(error)
   } finally {
     saving.value = false
   }
 }
 
 const handleApprove = async () => {
+  if (!canApprove.value) return
   if (!draftBody.value.trim()) {
     ElMessage.warning('回复内容不能为空')
     return
   }
 
+  approving.value = true
   try {
-    await ElMessageBox.confirm(
-      `确认发送给 ${mail.value.sender}？`,
-      '确认操作',
-      {
-        confirmButtonText: '确认发送',
-        cancelButtonText: '取消',
-        type: 'warning'
-      }
-    )
+    await ElMessageBox.confirm(`确认发送给 ${recipient.value}？`, '确认操作', {
+      confirmButtonText: '确认发送',
+      cancelButtonText: '取消',
+      type: 'warning'
+    })
 
-    approving.value = true
-    await mailApi.approve(mail.value.message_id, draftBody.value)
+    // 审批时一并提交编辑框的最新正文，用户无需先单独保存草稿。
+    await mailApi.approve(mail.value.message_id, draftBody.value, draftVersion.value)
     ElMessage.success('邮件已成功发送')
     router.push('/mails')
   } catch (error) {
-    if (error !== 'cancel' && error !== 'close') {
-      console.error('发送失败:', error)
-    }
+    if (error !== 'cancel' && error !== 'close') await handleConflict(error)
   } finally {
     approving.value = false
   }
 }
 
 const handleReject = async () => {
+  if (busy.value) return
   if (!rejectReason.value.trim()) {
     ElMessage.warning('请填写拒绝原因')
     return
@@ -485,23 +591,27 @@ const handleReject = async () => {
 
   rejecting.value = true
   try {
-    await mailApi.reject(mail.value.message_id, rejectReason.value)
+    await mailApi.reject(mail.value.message_id, rejectReason.value, draftVersion.value)
     ElMessage.success('草稿已拒绝')
     router.push('/mails')
   } catch (error) {
-    console.error('拒绝失败:', error)
+    await handleConflict(error)
   } finally {
     rejecting.value = false
   }
 }
 
 const handleDelete = async () => {
+  if (busy.value) return
+  deleting.value = true
   try {
-    await mailApi.delete([mail.value.message_id])
+    await mailApi.delete([mail.value.message_id], draftVersion.value)
     ElMessage.success('已删除')
     router.push('/mails')
   } catch (error) {
-    console.error('删除失败:', error)
+    await handleConflict(error)
+  } finally {
+    deleting.value = false
   }
 }
 
@@ -521,6 +631,7 @@ const attachmentDownloadUrl = (item) => {
   return mailApi.attachmentUrl(mail.value?.message_id, item.attachment_id)
 }
 
+// 视频关键帧本身是图片，先按来源识别，避免把它标为普通图片附件。
 const mediaLabel = (item) => {
   if (item.source === 'video_frame') return '视频关键帧'
   if (item.source === 'inline_cid') return '正文内嵌图片'
@@ -536,25 +647,20 @@ const formatSize = (size) => {
   return `${value} B`
 }
 
-const decisionActionLabel = (action) => ({
-  auto_sent: '已自动发送',
-  draft_ready: '待审核',
-  escalated: '转人工',
-  skipped_self: '已跳过'
-}[action] || getStatusLabel(action))
+const attachmentStatusLabel = (status) =>
+  ({
+    extracted: '已提取',
+    metadata_only: '仅元数据',
+    extraction_failed: '提取失败',
+    not_extracted: '未提取'
+  })[status] || '未提取'
 
-const attachmentStatusLabel = (status) => ({
-  extracted: '已提取',
-  metadata_only: '仅元数据',
-  extraction_failed: '提取失败',
-  not_extracted: '未提取'
-}[status] || '未提取')
-
-const attachmentStatusType = (status) => ({
-  extracted: 'success',
-  extraction_failed: 'danger',
-  metadata_only: 'info'
-}[status] || 'warning')
+const attachmentStatusType = (status) =>
+  ({
+    extracted: 'success',
+    extraction_failed: 'danger',
+    metadata_only: 'info'
+  })[status] || 'warning'
 
 onMounted(() => {
   loadDetail()
@@ -570,7 +676,8 @@ onMounted(() => {
   margin-bottom: 20px;
 }
 
-.info-card {
+.info-card,
+.detail-content > .el-alert {
   margin-bottom: 20px;
 }
 
@@ -588,9 +695,14 @@ onMounted(() => {
 }
 
 .mail-meta {
+  overflow-wrap: anywhere;
   margin: 0;
   color: #65758b;
   font-size: 14px;
+}
+
+.mail-meta + .mail-meta {
+  margin-top: 6px;
 }
 
 .comparison-row {
@@ -846,17 +958,49 @@ onMounted(() => {
   top: 20px;
 }
 @media (max-width: 760px) {
-  .mail-header { align-items: flex-start; flex-direction: column; }
-  .mail-meta span { display: block; margin: 4px 0 !important; overflow-wrap: anywhere; }
-  .comparison-row .el-col, .action-row .el-col { margin-bottom: 16px; }
-  .mail-body, .draft-editor :deep(textarea) { min-height: 280px !important; }
-  .card-header { flex-wrap: wrap; }
-  .card-header small { width: 100%; margin-left: 40px; overflow-wrap: anywhere; }
-  .multimodal-grid { grid-template-columns: 1fr; }
-  .decision-details :deep(.el-descriptions__cell) { display: block; }
-  .attachment-item { grid-template-columns: minmax(0, 1fr) auto; }
-  .attachment-item .el-link { justify-self: end; }
-  .signal-group { grid-template-columns: 1fr; gap: 6px; }
-  .action-card { position: static; }
+  .mail-header {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .mail-meta span {
+    display: block;
+    margin: 4px 0 !important;
+    overflow-wrap: anywhere;
+  }
+  .comparison-row .el-col,
+  .action-row .el-col {
+    margin-bottom: 16px;
+  }
+  .mail-body,
+  .draft-editor :deep(textarea) {
+    min-height: 280px !important;
+  }
+  .card-header {
+    flex-wrap: wrap;
+  }
+  .card-header small {
+    width: 100%;
+    margin-left: 40px;
+    overflow-wrap: anywhere;
+  }
+  .multimodal-grid {
+    grid-template-columns: 1fr;
+  }
+  .decision-details :deep(.el-descriptions__cell) {
+    display: block;
+  }
+  .attachment-item {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .attachment-item .el-link {
+    justify-self: end;
+  }
+  .signal-group {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+  .action-card {
+    position: static;
+  }
 }
 </style>

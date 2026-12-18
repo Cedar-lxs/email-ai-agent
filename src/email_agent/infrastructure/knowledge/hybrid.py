@@ -1,4 +1,5 @@
 """BM25、向量召回、RRF 融合与可选本地重排。"""
+
 import math
 import re
 from collections import Counter, defaultdict
@@ -27,12 +28,15 @@ class HybridKnowledgeRetriever:
         self._build_bm25()
 
     @property
-    def entries(self): return self.store.entries
+    def entries(self):
+        return self.store.entries
 
     @property
-    def load_errors(self): return self.store.load_errors
+    def load_errors(self):
+        return self.store.load_errors
 
     def _build_bm25(self):
+        self._active_chunks = {chunk.chunk_id: chunk for chunk in self.store.chunks}
         self.documents, self.doc_freq = [], Counter()
         for entry in self.entries:
             tokens = self._tokens(f"{entry['question']} {entry['answer']}")
@@ -48,12 +52,18 @@ class HybridKnowledgeRetriever:
         original_text = query.combined_text
         text = self._expand_query(original_text)
         identifiers = set(query.identifiers or self.store._identifiers(text))
+        # 先计算本地候选，向量服务不可用时仍按原置信度门槛筛选 BM25 结果。
         lexical = self._bm25(text, identifiers, self.lexical_candidates)
         vector, degraded = [], ""
-        if self.embedding_client and self.vector_index and self.embedding_client.available:
+        if not self._active_chunks:
+            degraded = "本地知识库没有有效片段，已跳过向量查询"
+        elif self.embedding_client and self.vector_index and self.embedding_client.available:
             try:
                 vector = self.vector_index.search(
-                    self.embedding_client.embed_query(text), self.vector_candidates)
+                    self.embedding_client.embed_query(text),
+                    self.vector_candidates,
+                    active_chunks=self._active_chunks,
+                )
             except Exception as exc:
                 degraded = f"向量召回不可用，已降级到 BM25: {exc}"
         else:
@@ -62,12 +72,11 @@ class HybridKnowledgeRetriever:
         candidates, rerank_error = self._rerank(text, candidates)
         if rerank_error:
             degraded = "; ".join(value for value in (degraded, rerank_error) if value)
-        hits = []
-        scored_candidates = []
         scored_candidates = []
         for score, item, scores in candidates:
             exact_identifiers = identifiers & set(item.get("identifiers", []))
             confidence = self._confidence(score, scores)
+            # 型号等标识精确命中时抬高置信度下限，避免相似故障描述淹没型号证据。
             if exact_identifiers:
                 confidence = max(confidence, 0.75 + min(0.2, 0.05 * len(exact_identifiers)))
                 scores["identifier_matches"] = sorted(exact_identifiers)
@@ -77,25 +86,45 @@ class HybridKnowledgeRetriever:
         for confidence, item, scores in scored_candidates:
             if confidence < self.min_confidence:
                 continue
-            metadata = {**item.get("metadata", {}), "chunk_id": item["chunk_id"],
-                        "identifiers": item.get("identifiers", []), **scores,
-                        "confidence": confidence}
-            hits.append(KnowledgeHit(item["content"], item["source"], item["section"],
-                                     confidence, metadata))
+            metadata = {
+                **item.get("metadata", {}),
+                "chunk_id": item["chunk_id"],
+                "identifiers": item.get("identifiers", []),
+                **scores,
+                "confidence": confidence,
+            }
+            hits.append(
+                KnowledgeHit(item["content"], item["source"], item["section"], confidence, metadata)
+            )
             if len(hits) >= top_k:
                 break
-        self.last_trace = {"mode": "hybrid" if vector else "bm25", "query": text,
-                           "degraded_reason": degraded, "threshold": self.min_confidence,
-                           "hits": [{"chunk_id": h.metadata.get("chunk_id"), "source": h.source,
-                                     "section": h.section, "score": h.score} for h in hits],
-                           "candidates": [
-                               {"chunk_id": item.get("chunk_id"), "source": item.get("source"),
-                                "section": item.get("section"), "score": confidence,
-                                "lexical_score": scores.get("lexical_score"),
-                                "vector_score": scores.get("vector_score"),
-                                "accepted": confidence >= self.min_confidence}
-                               for confidence, item, scores in scored_candidates[:10]
-                           ]}
+        self.last_trace = {
+            "mode": "hybrid" if vector else "bm25",
+            "query": text,
+            "degraded_reason": degraded,
+            "threshold": self.min_confidence,
+            "hits": [
+                {
+                    "chunk_id": h.metadata.get("chunk_id"),
+                    "source": h.source,
+                    "section": h.section,
+                    "score": h.score,
+                }
+                for h in hits
+            ],
+            "candidates": [
+                {
+                    "chunk_id": item.get("chunk_id"),
+                    "source": item.get("source"),
+                    "section": item.get("section"),
+                    "score": confidence,
+                    "lexical_score": scores.get("lexical_score"),
+                    "vector_score": scores.get("vector_score"),
+                    "accepted": confidence >= self.min_confidence,
+                }
+                for confidence, item, scores in scored_candidates[:10]
+            ],
+        }
         return hits
 
     def _bm25(self, text: str, identifiers: set[str], limit: int):
@@ -113,14 +142,20 @@ class HybridKnowledgeRetriever:
             entry_ids = set(entry["metadata"].get("identifiers", []))
             score += 12 * len(identifiers & entry_ids)
             if score > 0:
-                item = {"chunk_id": entry["chunk_id"], "content": entry["answer"],
-                        "source": entry["source"], "section": entry["section"],
-                        "identifiers": list(entry_ids), "metadata": entry["metadata"]}
+                item = {
+                    "chunk_id": entry["chunk_id"],
+                    "content": entry["answer"],
+                    "source": entry["source"],
+                    "section": entry["section"],
+                    "identifiers": list(entry_ids),
+                    "metadata": entry["metadata"],
+                }
                 scored.append((score, item))
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return scored[:limit]
 
     def _rrf(self, lexical, vector):
+        # BM25 与向量相似度的分值范围不同，按各自排名融合，同一知识片段累加贡献。
         records = defaultdict(lambda: {"score": 0.0, "item": None, "scores": {}})
         for name, results in (("lexical", lexical), ("vector", vector)):
             for rank, (raw_score, item) in enumerate(results, 1):
@@ -128,15 +163,17 @@ class HybridKnowledgeRetriever:
                 record["score"] += 1 / (self.fusion_k + rank)
                 record["item"] = item
                 record["scores"].update({f"{name}_score": float(raw_score), f"{name}_rank": rank})
-        output = [(value["score"], value["item"],
-                   {**value["scores"], "fusion_score": value["score"]})
-                  for value in records.values()]
+        output = [
+            (value["score"], value["item"], {**value["scores"], "fusion_score": value["score"]})
+            for value in records.values()
+        ]
         return sorted(output, key=lambda row: row[0], reverse=True)
 
     @staticmethod
     def _filter_identifiers(candidates, identifiers: set[str]):
         if not identifiers:
             return candidates
+        # 有精确匹配时只保留匹配项。全部未匹配时仍保留通用资料供后续评分。
         matched = [row for row in candidates if identifiers & set(row[1].get("identifiers", []))]
         return matched or candidates
 
@@ -151,19 +188,23 @@ class HybridKnowledgeRetriever:
                 else:
                     index, score = int(result.index), float(result.score)
                 candidates[index][2]["rerank_score"] = score
-            return sorted(candidates, key=lambda row: row[2].get("rerank_score", -1),
-                          reverse=True), ""
+            return sorted(
+                candidates, key=lambda row: row[2].get("rerank_score", -1), reverse=True
+            ), ""
         except Exception as exc:
             return candidates, f"本地重排不可用，使用 RRF: {exc}"
 
     @staticmethod
     def _load_reranker(config):
-        if not config.get("enabled", False): return None
+        if not config.get("enabled", False):
+            return None
         try:
             from fastembed.rerank.cross_encoder import TextCrossEncoder
+
             return TextCrossEncoder(model_name=config.get("model"))
         except Exception:
             from email_agent.infrastructure.knowledge.reranker import TokenOverlapReranker
+
             return TokenOverlapReranker()
 
     @staticmethod
@@ -175,8 +216,10 @@ class HybridKnowledgeRetriever:
             return 0.25 * lexical + 0.25 * vector + 0.5 * rerank
         if "vector_score" in scores and "lexical_score" in scores:
             confidence = 0.45 * lexical + 0.55 * vector
-            strongest_rank = max(int(scores.get("lexical_rank", 999)),
-                                 int(scores.get("vector_rank", 999)))
+            # 取两路排名中较靠后的名次，只有两路都靠前时才能获得对应加分。
+            strongest_rank = max(
+                int(scores.get("lexical_rank", 999)), int(scores.get("vector_rank", 999))
+            )
             if strongest_rank <= 3:
                 confidence += 0.09
             elif strongest_rank <= 5:
@@ -187,21 +230,35 @@ class HybridKnowledgeRetriever:
         return min(0.70, lexical if "lexical_score" in scores else vector)
 
     @staticmethod
-    @staticmethod
     def _expand_query(text: str) -> str:
         value = text.lower()
         groups = (
-            (("offline", "not online", "离线", "不在线"), "设备离线 设备不在线 绑定离线 云管理离线"),
-            (("add device", "add the device", "adding device", "添加设备", "绑定设备"), "添加设备 绑定设备 设备绑定"),
-            (("won't power on", "not power on", "no power", "无法开机", "不通电"),
-             "无法开机 不能开机 不通电 指示灯不亮 电源"),
-            (("no internet", "can't connect", "cannot connect", "无法上网", "无网络"),
-             "无法上网 无网络 连接失败 网络不通"),
-            (("port not working", "port failure", "端口无反应", "端口故障"),
-             "端口无反应 端口不通 端口故障 指示灯"),
+            (
+                ("offline", "not online", "离线", "不在线"),
+                "设备离线 设备不在线 绑定离线 云管理离线",
+            ),
+            (
+                ("add device", "add the device", "adding device", "添加设备", "绑定设备"),
+                "添加设备 绑定设备 设备绑定",
+            ),
+            (
+                ("won't power on", "not power on", "no power", "无法开机", "不通电"),
+                "无法开机 不能开机 不通电 指示灯不亮 电源",
+            ),
+            (
+                ("no internet", "can't connect", "cannot connect", "无法上网", "无网络"),
+                "无法上网 无网络 连接失败 网络不通",
+            ),
+            (
+                ("port not working", "port failure", "端口无反应", "端口故障"),
+                "端口无反应 端口不通 端口故障 指示灯",
+            ),
         )
-        expansions = [addition for triggers, addition in groups
-                      if any(trigger in value for trigger in triggers)]
+        expansions = [
+            addition
+            for triggers, addition in groups
+            if any(trigger in value for trigger in triggers)
+        ]
         return f"{text}\n{' '.join(expansions)}" if expansions else text
 
     @staticmethod
@@ -209,27 +266,53 @@ class HybridKnowledgeRetriever:
         text = text.lower()
         tokens = re.findall(r"[a-z][a-z0-9]*(?:[-_/\.][a-z0-9]+)*|\d+(?:\.\d+)?", text)
         for sequence in re.findall(r"[\u4e00-\u9fff]+", text):
-            tokens.extend(sequence[i:i + 2] for i in range(max(0, len(sequence) - 1)))
-            tokens.extend(sequence[i:i + 3] for i in range(max(0, len(sequence) - 2)))
+            tokens.extend(sequence[i : i + 2] for i in range(max(0, len(sequence) - 1)))
+            tokens.extend(sequence[i : i + 3] for i in range(max(0, len(sequence) - 2)))
         return tokens
+
+    def refresh_local(self) -> KnowledgeBase:
+        """常驻收件进程只刷新本地资料，避免与管理端并发发起整库向量请求。"""
+        current = self.store.refreshed()
+        if current is not self.store:
+            self.store = current
+            self._build_bm25()
+        return current
 
     def rebuild(self) -> IndexStats:
         new_store = KnowledgeBase(str(self.knowledge_dir), self.chunk_size, self.chunk_overlap)
+        # 任一文件解析失败就保留现有知识库，避免用不完整的数据替换在线索引。
         if new_store.load_errors:
-            return IndexStats(len(new_store.entries), len({e["source"] for e in new_store.entries}),
-                              tuple(new_store.load_errors))
+            return IndexStats(
+                len(new_store.entries),
+                len({e["source"] for e in new_store.entries}),
+                tuple(new_store.load_errors),
+            )
         if self.vector_index and self.embedding_client and self.embedding_client.available:
             try:
                 self.last_rebuild = self.vector_index.sync(new_store.chunks)
             except Exception as exc:
-                self.last_rebuild = {"status": "degraded", "error": str(exc),
-                                     "preserved_vectors": self.vector_index.count()}
+                # 向量同步失败时记录降级原因，仍用新文档重建本地关键词索引。
+                self.last_rebuild = {
+                    "status": "degraded",
+                    "error": str(exc),
+                    "preserved_vectors": self.vector_index.count(),
+                }
+        elif getattr(self.embedding_client, "disabled_reason", ""):
+            # 已配置的服务因鉴权等错误被暂停，仍需保留故障状态，等待真正重建成功。
+            self.last_rebuild = {"status": "degraded", "error": "向量服务已暂停"}
+        else:
+            self.last_rebuild = {"status": "local_only"}
         self.store = new_store
         self._build_bm25()
         return IndexStats(len(self.entries), len({e["source"] for e in self.entries}))
 
     def get_stats(self) -> dict:
         stats = self.store.get_stats()
-        stats.update({"mode": "hybrid", "last_rebuild": self.last_rebuild,
-                      "vector": self.vector_index.status() if self.vector_index else {}})
+        stats.update(
+            {
+                "mode": "hybrid",
+                "last_rebuild": self.last_rebuild,
+                "vector": self.vector_index.status() if self.vector_index else {},
+            }
+        )
         return stats

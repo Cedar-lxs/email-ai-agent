@@ -10,7 +10,7 @@
         刷新
       </el-button>
     </div>
-    
+
     <el-card class="stats-card">
       <el-row :gutter="20">
         <el-col :span="6">
@@ -39,7 +39,7 @@
         </el-col>
       </el-row>
     </el-card>
-    
+
     <el-card class="mail-card">
       <div class="toolbar">
         <el-input
@@ -51,25 +51,34 @@
           @clear="handleSearch"
           style="width: 300px"
         />
-        
-        <el-select v-model="currentStatus" @change="handleStatusChange" style="width: 150px">
+
+        <el-select v-model="currentStatus" @change="handleSearch" style="width: 150px">
           <el-option label="待审核" value="draft_ready" />
+          <el-option label="待确认发送" value="awaiting_confirmation" />
+          <el-option label="历史补核" value="historical_review" />
           <el-option label="已发送" value="replied" />
           <el-option label="转人工" value="escalated" />
           <el-option label="已拒绝" value="rejected" />
           <el-option label="全部" value="all" />
         </el-select>
       </div>
-      
+
+      <el-alert
+        v-if="currentStatus === 'historical_review'"
+        title="这些历史邮件已转人工。请先核对原邮箱的已发送记录，再决定是否需要回复。"
+        type="warning"
+        :closable="false"
+        show-icon
+      />
       <el-table
         v-loading="loading"
         :data="mails"
         stripe
-        @row-click="handleRowClick"
+        @row-click="handleView"
         style="cursor: pointer"
       >
         <el-table-column type="index" width="50" />
-        
+
         <el-table-column label="发件人" width="250">
           <template #default="{ row }">
             <div class="sender-info">
@@ -81,7 +90,7 @@
             </div>
           </template>
         </el-table-column>
-        
+
         <el-table-column label="主题" min-width="300">
           <template #default="{ row }">
             <div class="mail-subject">
@@ -92,7 +101,7 @@
             </div>
           </template>
         </el-table-column>
-        
+
         <el-table-column label="状态" width="120">
           <template #default="{ row }">
             <el-tag :type="getStatusType(row.status)">
@@ -100,29 +109,27 @@
             </el-tag>
           </template>
         </el-table-column>
-        
+
         <el-table-column label="接收时间" width="160">
           <template #default="{ row }">
-            {{ formatTime(row.received_at) }}
+            {{ formatMailTime(row.received_at) }}
           </template>
         </el-table-column>
-        
+
         <el-table-column label="操作" width="100" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" @click.stop="handleView(row)">
-              查看
-            </el-button>
+            <el-button link type="primary" @click.stop="handleView(row)">查看</el-button>
           </template>
         </el-table-column>
       </el-table>
-      
+
       <div class="pagination">
         <el-pagination
           v-model:current-page="currentPage"
           :page-size="pageSize"
           :total="total"
           layout="total, prev, pager, next"
-          @current-change="handlePageChange"
+          @current-change="loadMails"
         />
       </div>
     </el-card>
@@ -134,6 +141,7 @@ import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { Search, Refresh } from '@element-plus/icons-vue'
 import { mailApi } from '@/api/mail'
+import { getStatusLabel, getStatusType, formatMailTime } from '@/utils/mailDisplay'
 
 const router = useRouter()
 
@@ -153,48 +161,10 @@ const stats = ref({
   total: 0
 })
 
-const statusLabels = {
-  draft_ready: '待审核',
-  replied: '已发送',
-  escalated: '转人工',
-  rejected: '已拒绝',
-  failed: '失败',
-  pending: '处理中',
-  skipped_self: '已跳过'
-}
+const senderName = (sender) => String(sender || '未知发件人').split('@')[0]
+const senderInitial = (sender) => senderName(sender).charAt(0).toUpperCase() || '?'
 
-const getStatusLabel = (status) => statusLabels[status] || status
-
-const getStatusType = (status) => {
-  const typeMap = {
-    draft_ready: 'warning',
-    replied: 'success',
-    escalated: 'info',
-    rejected: 'danger',
-    failed: 'danger',
-    pending: '',
-    skipped_self: 'info'
-  }
-  return typeMap[status] || ''
-}
-
-const senderName = sender => String(sender || '未知发件人').split('@')[0]
-const senderInitial = sender => senderName(sender).charAt(0).toUpperCase() || '?'
-
-const formatTime = (time) => {
-  if (!time) return '—'
-  const parsed = new Date(String(time).replace(' ', 'T'))
-  if (Number.isNaN(parsed.getTime())) return time
-  return parsed.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit'
-  })
-}
-
-
+// 切换筛选条件时，较早发出的请求可能更晚返回。只有最新请求能更新列表。
 let requestSequence = 0
 
 const loadMails = async () => {
@@ -217,6 +187,7 @@ const loadMails = async () => {
   }
 }
 
+// 统计卡片使用全部邮件的状态计数，分页总数 total 只统计当前筛选结果。
 const loadStats = async () => {
   try {
     const data = await mailApi.getStats()
@@ -228,26 +199,14 @@ const loadStats = async () => {
 }
 
 const handleSearch = () => {
+  // 筛选条件改变后结果页数可能减少，从首页开始查询，避免停留在空页。
   currentPage.value = 1
-  loadMails()
-}
-
-const handleStatusChange = () => {
-  currentPage.value = 1
-  loadMails()
-}
-
-const handlePageChange = () => {
   loadMails()
 }
 
 const handleRefresh = () => {
   loadMails()
   loadStats()
-}
-
-const handleRowClick = (row) => {
-  router.push(`/mails/${encodeURIComponent(row.message_id)}`)
 }
 
 const handleView = (row) => {
@@ -345,11 +304,29 @@ onMounted(() => {
   margin-top: 16px;
 }
 @media (max-width: 700px) {
-  .stats-card :deep(.el-row) { row-gap: 12px; }
-  .stats-card :deep(.el-col) { max-width: 50%; flex: 0 0 50%; }
-  .toolbar { flex-direction: column; }
-  .toolbar :deep(.el-input), .toolbar :deep(.el-select) { width: 100% !important; }
-  .pagination { justify-content: center; overflow-x: auto; }
-  .sender-email { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .stats-card :deep(.el-row) {
+    row-gap: 12px;
+  }
+  .stats-card :deep(.el-col) {
+    max-width: 50%;
+    flex: 0 0 50%;
+  }
+  .toolbar {
+    flex-direction: column;
+  }
+  .toolbar :deep(.el-input),
+  .toolbar :deep(.el-select) {
+    width: 100% !important;
+  }
+  .pagination {
+    justify-content: center;
+    overflow-x: auto;
+  }
+  .sender-email {
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 }
 </style>

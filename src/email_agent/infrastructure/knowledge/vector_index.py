@@ -1,4 +1,5 @@
 """SQLite 增量知识向量索引。"""
+
 import array
 import json
 import math
@@ -33,50 +34,97 @@ class SQLiteVectorIndex:
 
     def sync(self, chunks: list[KnowledgeChunk]) -> dict:
         model = self.embedding_client.model
-        existing = {row["chunk_id"]: row for row in self.conn.execute(
-            "SELECT chunk_id, content_hash, model FROM vectors"
-        )}
-        pending = [chunk for chunk in chunks if chunk.chunk_id not in existing or
-                   existing[chunk.chunk_id]["content_hash"] != chunk.content_hash or
-                   existing[chunk.chunk_id]["model"] != model]
+        existing = {
+            row["chunk_id"]: row
+            for row in self.conn.execute("SELECT chunk_id, content_hash, model FROM vectors")
+        }
+        pending = [
+            chunk
+            for chunk in chunks
+            if chunk.chunk_id not in existing
+            or existing[chunk.chunk_id]["content_hash"] != chunk.content_hash
+            or existing[chunk.chunk_id]["model"] != model
+        ]
+        # 先完成全部向量请求再修改数据库。服务调用失败时，原有向量和待删除记录均保留。
         vectors = self.embedding_client.embed([self._embedding_text(chunk) for chunk in pending])
         keep = {chunk.chunk_id for chunk in chunks}
         with self.conn:
             for chunk, vector in zip(pending, vectors):
                 packed = array.array("f", vector).tobytes()
-                self.conn.execute("""
+                self.conn.execute(
+                    """
                     INSERT OR REPLACE INTO vectors
                         (chunk_id, content_hash, source, section, content, identifiers_json,
                          metadata_json, model, dimensions, vector, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (chunk.chunk_id, chunk.content_hash, chunk.source, chunk.section,
-                      chunk.content, json.dumps(chunk.identifiers, ensure_ascii=False),
-                      json.dumps(chunk.metadata, ensure_ascii=False), model, len(vector), packed,
-                      datetime.now().isoformat(timespec="seconds")))
+                """,
+                    (
+                        chunk.chunk_id,
+                        chunk.content_hash,
+                        chunk.source,
+                        chunk.section,
+                        chunk.content,
+                        json.dumps(chunk.identifiers, ensure_ascii=False),
+                        json.dumps(chunk.metadata, ensure_ascii=False),
+                        model,
+                        len(vector),
+                        packed,
+                        datetime.now().isoformat(timespec="seconds"),
+                    ),
+                )
             stale = [chunk_id for chunk_id in existing if chunk_id not in keep]
             if stale:
                 placeholders = ",".join("?" for _ in stale)
                 self.conn.execute(f"DELETE FROM vectors WHERE chunk_id IN ({placeholders})", stale)
             self._set_meta("last_success", datetime.now().isoformat(timespec="seconds"))
             self._set_meta("model", model)
-        return {"total": len(chunks), "embedded": len(pending),
-                "reused": len(chunks) - len(pending), "deleted": len(stale)}
+        return {
+            "total": len(chunks),
+            "embedded": len(pending),
+            "reused": len(chunks) - len(pending),
+            "deleted": len(stale),
+        }
 
-    def search(self, query_vector: list[float], limit: int = 20) -> list[tuple[float, dict]]:
+    def search(
+        self,
+        query_vector: list[float],
+        limit: int = 20,
+        *,
+        active_chunks: dict[str, KnowledgeChunk] | None = None,
+    ) -> list[tuple[float, dict]]:
         query_norm = math.sqrt(sum(value * value for value in query_vector)) or 1.0
         scored = []
-        for row in self.conn.execute("SELECT * FROM vectors WHERE model=?",
-                                     (self.embedding_client.model,)):
+        # 不同模型即使向量维度相同也不能直接比较，查询时先按模型筛选，再检查维度。
+        for row in self.conn.execute(
+            "SELECT * FROM vectors WHERE model=?", (self.embedding_client.model,)
+        ):
+            # 向量同步失败会保留旧库。取前 N 条之前先排除已删除、已换版的片段。
+            active = active_chunks.get(row["chunk_id"]) if active_chunks is not None else None
+            if active_chunks is not None and (
+                not active or active.content_hash != row["content_hash"]
+            ):
+                continue
             values = array.array("f")
             values.frombytes(row["vector"])
             if len(values) != len(query_vector):
                 continue
             norm = math.sqrt(sum(value * value for value in values)) or 1.0
             score = sum(a * b for a, b in zip(query_vector, values)) / (query_norm * norm)
-            scored.append((score, {"chunk_id": row["chunk_id"], "content": row["content"],
-                                   "source": row["source"], "section": row["section"],
-                                   "identifiers": json.loads(row["identifiers_json"]),
-                                   "metadata": json.loads(row["metadata_json"])}))
+            scored.append(
+                (
+                    score,
+                    {
+                        "chunk_id": row["chunk_id"],
+                        "content": active.content if active else row["content"],
+                        "source": active.source if active else row["source"],
+                        "section": active.section if active else row["section"],
+                        "identifiers": list(active.identifiers)
+                        if active
+                        else json.loads(row["identifiers_json"]),
+                        "metadata": active.metadata if active else json.loads(row["metadata_json"]),
+                    },
+                )
+            )
         scored.sort(key=lambda item: item[0], reverse=True)
         return scored[:limit]
 
@@ -97,8 +145,12 @@ class SQLiteVectorIndex:
         ).fetchone()[0]
 
     def status(self) -> dict:
-        return {"vectors": self.count(), "last_success": self._get_meta("last_success"),
-                "model": self.embedding_client.model, "path": str(self.path)}
+        return {
+            "vectors": self.count(),
+            "last_success": self._get_meta("last_success"),
+            "model": self.embedding_client.model,
+            "path": str(self.path),
+        }
 
     def _set_meta(self, key: str, value: str):
         self.conn.execute("INSERT OR REPLACE INTO index_meta(key,value) VALUES (?,?)", (key, value))

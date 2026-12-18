@@ -1,4 +1,3 @@
-import sqlite3
 import sys
 import tempfile
 import unittest
@@ -65,14 +64,24 @@ class MailJobStoreTests(unittest.TestCase):
 
     def test_record_discovery_is_idempotent_and_advances_cursor_atomically(self):
         first, created = self.store.record_discovery(
-            job_id="job-1", account="support@example.com", folder="INBOX",
-            uid_validity="7", imap_uid=42, message_id="m1@example.com",
-            raw_path="spool/job-1.eml", raw_sha256="abc",
+            job_id="job-1",
+            account="support@example.com",
+            folder="INBOX",
+            uid_validity="7",
+            imap_uid=42,
+            message_id="m1@example.com",
+            raw_path="spool/job-1.eml",
+            raw_sha256="abc",
         )
         duplicate, created_again = self.store.record_discovery(
-            job_id="job-2", account="support@example.com", folder="INBOX",
-            uid_validity="7", imap_uid=42, message_id="m1@example.com",
-            raw_path="spool/job-2.eml", raw_sha256="abc",
+            job_id="job-2",
+            account="support@example.com",
+            folder="INBOX",
+            uid_validity="7",
+            imap_uid=42,
+            message_id="m1@example.com",
+            raw_path="spool/job-2.eml",
+            raw_sha256="abc",
         )
         self.assertTrue(created)
         self.assertFalse(created_again)
@@ -80,9 +89,7 @@ class MailJobStoreTests(unittest.TestCase):
         cursor = self.store.get_cursor("support@example.com", "INBOX")
         self.assertEqual(cursor.last_scanned_uid, 42)
         self.assertEqual(cursor.uid_validity, "7")
-        self.assertEqual(
-            self.db.conn.execute("SELECT COUNT(*) FROM mail_jobs").fetchone()[0], 1
-        )
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM mail_jobs").fetchone()[0], 1)
 
     def test_two_store_connections_claim_a_job_only_once(self):
         other_db = EmailDB(str(self.db_path))
@@ -102,16 +109,12 @@ class MailJobStoreTests(unittest.TestCase):
         self.store.claim_next("worker-a", lease_seconds=1)
         self.clock.advance(seconds=2)
         self.store.recover_expired()
-        self.assertEqual(
-            self.store.get_job("processing-job")["status"], JobStatus.RETRY_WAIT
-        )
+        self.assertEqual(self.store.get_job("processing-job")["status"], JobStatus.RETRY_WAIT)
 
         delivery_id = self._create_sending_delivery("sending-job", 2)
         self.clock.advance(seconds=2)
         self.store.recover_expired()
-        self.assertEqual(
-            self.store.get_delivery(delivery_id)["status"], DeliveryStatus.UNCERTAIN
-        )
+        self.assertEqual(self.store.get_delivery(delivery_id)["status"], DeliveryStatus.UNCERTAIN)
         self.assertEqual(
             self.store.get_job("sending-job")["status"],
             JobStatus.AWAITING_CONFIRMATION,
@@ -127,8 +130,11 @@ class MailJobStoreTests(unittest.TestCase):
         for attempt, delay in enumerate((60, 300), 1):
             self.store.claim_next("worker-a", lease_seconds=60)
             status = self.store.fail_job(
-                "job-1", "temporary", max_attempts=3,
-                retry_delays=[60, 300, 1800], actor="worker-a",
+                "job-1",
+                "temporary",
+                max_attempts=3,
+                retry_delays=[60, 300, 1800],
+                actor="worker-a",
             )
             self.assertEqual(status, JobStatus.RETRY_WAIT)
             row = self.store.get_job("job-1")
@@ -138,8 +144,11 @@ class MailJobStoreTests(unittest.TestCase):
 
         self.store.claim_next("worker-a", lease_seconds=60)
         status = self.store.fail_job(
-            "job-1", "x" * 3000, max_attempts=3,
-            retry_delays=[60, 300, 1800], actor="worker-a",
+            "job-1",
+            "x" * 3000,
+            max_attempts=3,
+            retry_delays=[60, 300, 1800],
+            actor="worker-a",
         )
         self.assertEqual(status, JobStatus.DEAD_LETTER)
         self.assertEqual(len(self.store.get_job("job-1")["last_error"]), 1000)
@@ -168,37 +177,78 @@ class MailJobStoreTests(unittest.TestCase):
         self._discover("job-1", 1)
         self.store.claim_next("worker-a", lease_seconds=60)
         delivery_id = self.store.create_delivery(
-            job_id="job-1", business_message_id="m-1@example.com",
-            email_message_id="<d1@example.com>", recipient="c@example.com",
-            subject="Re: q", body="a", body_sha256="hash", created_by="auto",
+            job_id="job-1",
+            business_message_id="m-1@example.com",
+            email_message_id="<d1@example.com>",
+            recipient="c@example.com",
+            subject="Re: q",
+            body="a",
+            body_sha256="hash",
+            created_by="auto",
         )
         with self.assertRaisesRegex(ValueError, "投递"):
             self.store.create_delivery(
-                job_id="job-1", business_message_id="m-1@example.com",
-                email_message_id="<d2@example.com>", recipient="c@example.com",
-                subject="Re: q", body="a", body_sha256="hash", created_by="auto",
+                job_id="job-1",
+                business_message_id="m-1@example.com",
+                email_message_id="<d2@example.com>",
+                recipient="c@example.com",
+                subject="Re: q",
+                body="a",
+                body_sha256="hash",
+                created_by="auto",
             )
         self.store.mark_delivery_sending(delivery_id, lease_seconds=60)
         self.store.accept_delivery(delivery_id)
         with self.assertRaisesRegex(ValueError, "投递"):
             self.store.create_delivery(
-                job_id="job-1", business_message_id="m-1@example.com",
-                email_message_id="<d3@example.com>", recipient="c@example.com",
-                subject="Re: q", body="a", body_sha256="hash", created_by="auto",
+                job_id="job-1",
+                business_message_id="m-1@example.com",
+                email_message_id="<d3@example.com>",
+                recipient="c@example.com",
+                subject="Re: q",
+                body="a",
+                body_sha256="hash",
+                created_by="auto",
             )
 
     def test_initializing_store_preserves_legacy_processed_rows(self):
         legacy_path = Path(self.temp.name) / "legacy.db"
         legacy = EmailDB(str(legacy_path))
         legacy.mark_processed(
-            "legacy@example.com", "Old subject", "old@example.com",
-            status="replied", original_body="old body",
+            "legacy@example.com",
+            "Old subject",
+            "old@example.com",
+            status="replied",
+            original_body="old body",
         )
         before = dict(legacy.get_email("legacy@example.com"))
         MailJobStore(legacy, clock=self.clock)
         after = dict(legacy.get_email("legacy@example.com"))
         legacy.conn.close()
         self.assertEqual(after, before)
+
+    def test_monitoring_counts_include_boundary_ages(self):
+        for uid in range(1, 5):
+            self._discover(f"monitor-{uid}", uid)
+        ten_minutes_ago = self.store.timestamp(self.clock.value - timedelta(minutes=10))
+        with self.store._connect() as conn:
+            conn.execute(
+                "UPDATE mail_jobs SET status='dead_letter' WHERE id IN (?,?,?)",
+                ("monitor-1", "monitor-2", "monitor-3"),
+            )
+            conn.execute(
+                """
+                UPDATE mail_jobs SET status='awaiting_confirmation', updated_at=?
+                WHERE id='monitor-4'
+                """,
+                (ten_minutes_ago,),
+            )
+
+        counts = self.store.get_monitoring_counts(now=self.clock.value)
+
+        self.assertEqual(counts["dead_letter_count"], 3)
+        self.assertEqual(counts["awaiting_confirmation_count"], 1)
+        self.assertEqual(counts["oldest_awaiting_minutes"], 10)
 
 
 if __name__ == "__main__":

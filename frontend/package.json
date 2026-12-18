@@ -1,22 +1,27 @@
 {
   "name": "email-ai-agent-frontend",
+  "type": "module",
   "version": "1.0.0",
   "description": "Email AI Agent Vue3 Frontend",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test tests/mailDisplay.test.js",
+    "format": "prettier --write src tests index.html vite.config.js",
+    "format:check": "prettier --check src tests index.html vite.config.js"
   },
   "dependencies": {
-    "vue": "^3.4.0",
-    "vue-router": "^4.2.0",
-    "pinia": "^2.1.0",
-    "element-plus": "^2.5.0",
+    "@element-plus/icons-vue": "^2.3.0",
     "axios": "^1.6.0",
-    "@element-plus/icons-vue": "^2.3.0"
+    "element-plus": "^2.5.0",
+    "pinia": "^2.1.0",
+    "vue": "^3.4.0",
+    "vue-router": "^4.2.0"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^5.0.0",
+    "prettier": "3.6.2",
     "vite": "^5.0.0"
   }
 }

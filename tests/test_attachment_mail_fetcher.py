@@ -18,9 +18,9 @@ def base_message() -> EmailMessage:
 
 
 def parse(message: EmailMessage):
-    return MailFetcher(
-        "imap.example.com", 993, "support@example.com", "secret"
-    )._parse_raw_email(message.as_bytes())
+    return MailFetcher("imap.example.com", 993, "support@example.com", "secret")._parse_raw_email(
+        message.as_bytes()
+    )
 
 
 class AttachmentMailFetcherTests(unittest.TestCase):

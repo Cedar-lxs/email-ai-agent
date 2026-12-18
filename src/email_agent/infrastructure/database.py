@@ -1,9 +1,13 @@
 """SQLite 状态库：记录邮件处理、草稿审核和对话历史。"""
+
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+
+from ..domain.mail_jobs import JobLeaseLostError, current_job_lease
 
 
 class EmailDB:
@@ -23,6 +27,7 @@ class EmailDB:
                 subject TEXT,
                 sender TEXT,
                 received_at TEXT,
+                first_processed_at TEXT,
                 intent TEXT,
                 sentiment TEXT,
                 status TEXT DEFAULT 'pending',
@@ -40,6 +45,12 @@ class EmailDB:
                 decision_trace TEXT DEFAULT '',
                 attachment_manifest TEXT DEFAULT ''
             );
+            CREATE INDEX IF NOT EXISTS ix_processed_emails_received
+                ON processed_emails(received_at);
+            CREATE INDEX IF NOT EXISTS ix_processed_emails_status_received
+                ON processed_emails(status, received_at);
+            CREATE INDEX IF NOT EXISTS ix_processed_emails_sender_received
+                ON processed_emails(lower(sender), received_at);
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
@@ -54,10 +65,16 @@ class EmailDB:
                 created_at TEXT DEFAULT (datetime('now', 'localtime'))
             );
         """)
+        # 旧库可能已有邮件和草稿。按现有表结构补齐缺列，允许应用多次启动。
         existing = {row[1] for row in self.conn.execute("PRAGMA table_info(processed_emails)")}
         migrations = {
-            "original_body": "TEXT", "draft_path": "TEXT", "in_reply_to": "TEXT",
-            "last_error": "TEXT", "retry_count": "INTEGER DEFAULT 0",
+            # 老记录的收件时间可能实际是首次入库时间，保留原值，不推断或回填。
+            "first_processed_at": "TEXT",
+            "original_body": "TEXT",
+            "draft_path": "TEXT",
+            "in_reply_to": "TEXT",
+            "last_error": "TEXT",
+            "retry_count": "INTEGER DEFAULT 0",
             "retrieval_trace": "TEXT DEFAULT ''",
             "media_manifest": "TEXT DEFAULT ''",
             "multimodal_trace": "TEXT DEFAULT ''",
@@ -78,9 +95,9 @@ class EmailDB:
             WHERE message_id IS NULL OR message_id = ''
         """).fetchall()
         for row in rows:
-            fingerprint = "\x1f".join(str(row[key] or "") for key in (
-                "subject", "sender", "received_at", "original_body"
-            ))
+            fingerprint = "\x1f".join(
+                str(row[key] or "") for key in ("subject", "sender", "received_at", "original_body")
+            )
             digest = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:32]
             message_id = f"generated-{digest}@local"
             suffix = 1
@@ -97,71 +114,239 @@ class EmailDB:
         row = self.conn.execute(
             "SELECT status FROM processed_emails WHERE message_id = ?", (message_id,)
         ).fetchone()
+        # 失败或等待重试的邮件仍需进入处理流程，不能仅凭记录存在就跳过。
         return row is not None and row["status"] not in {"failed", "retry"}
 
-    def mark_processed(self, message_id: str, subject: str, sender: str,
-                       intent: str = "", sentiment: str = "", status: str = "pending",
-                       original_body: str = "", in_reply_to: str = ""):
-        self.conn.execute("""
+    def _write_mail(
+        self,
+        sql: str,
+        params: tuple,
+        *,
+        message_id: str = "",
+        delivery_id: str = "",
+        outcome: str = "",
+    ):
+        """处理任务必须在同一个事务中验证领取凭证并写入，避免旧结果覆盖接管方。"""
+        lease = current_job_lease.get()
+        if lease is None:
+            # 人工审核和旧版同步入口不经过后台任务队列。
+            with self.conn:
+                self.conn.execute(sql, params)
+            return
+
+        # 附件提取在线程池执行。用独立连接，避免另一个线程提交尚未完成的校验事务。
+        with closing(sqlite3.connect(self.db_path, timeout=15)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if delivery_id:
+                # 进入投递阶段后，处理租约已经结束。只有本次投递及其任务结果都匹配时
+                # 才可补写审计信息，避免迟到的回执覆盖人工确认或后续投递的结果。
+                expected = {
+                    "auto_sent": ("accepted", "sent"),
+                    "awaiting_confirmation": ("uncertain", "awaiting_confirmation"),
+                    "draft_ready": ("cancelled", "draft_ready"),
+                }.get(outcome)
+                if (
+                    not expected
+                    or not conn.execute(
+                        """
+                    SELECT 1 FROM outbound_deliveries d JOIN mail_jobs j ON j.id=d.job_id
+                    WHERE d.id=? AND d.job_id=? AND d.business_message_id=?
+                      AND d.status=? AND j.status=?
+                    """,
+                        (delivery_id, lease.job_id, message_id, *expected),
+                    ).fetchone()
+                ):
+                    raise JobLeaseLostError("投递与当前任务不匹配或结果已变更，停止写入")
+            else:
+                lease.assert_processing(conn)
+            conn.execute(sql, params)
+
+    def open_ticket(self, email):
+        """首次解析成功后先建工单，重复提交不重置原处理结果。"""
+        first_processed = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self._write_mail(
+            """
             INSERT INTO processed_emails
-                (message_id, subject, sender, received_at, intent, sentiment, status,
+                (message_id, subject, sender, received_at, first_processed_at, status,
+                 original_body, in_reply_to)
+            VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+            ON CONFLICT(message_id) DO NOTHING
+            """,
+            (
+                email.message_id,
+                email.subject,
+                email.sender,
+                email.received_at or first_processed,
+                first_processed,
+                email.body_text,
+                email.in_reply_to,
+            ),
+        )
+
+    def mark_processed(
+        self,
+        message_id: str,
+        subject: str,
+        sender: str,
+        intent: str = "",
+        sentiment: str = "",
+        status: str = "pending",
+        original_body: str = "",
+        in_reply_to: str = "",
+        *,
+        received_at: str = "",
+    ):
+        # 首次处理时间与收件时间分别保存，重试或跨日补收都不覆盖原始时间。
+        first_processed = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self._write_mail(
+            """
+            INSERT INTO processed_emails
+                (message_id, subject, sender, received_at, first_processed_at, intent, sentiment, status,
                  original_body, in_reply_to, last_error)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
             ON CONFLICT(message_id) DO UPDATE SET
                 subject=excluded.subject, sender=excluded.sender, intent=excluded.intent,
                 sentiment=excluded.sentiment, status=excluded.status,
                 original_body=excluded.original_body, in_reply_to=excluded.in_reply_to,
                 last_error=''
-        """, (message_id, subject, sender, datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-              intent, sentiment, status, original_body, in_reply_to))
-        self.conn.commit()
+        """,
+            (
+                message_id,
+                subject,
+                sender,
+                received_at or first_processed,
+                first_processed,
+                intent,
+                sentiment,
+                status,
+                original_body,
+                in_reply_to,
+            ),
+        )
 
-    def update_status(self, message_id: str, status: str, draft_text: str = "",
-                      draft_path: str = "", notes: str = ""):
+    def update_status(
+        self,
+        message_id: str,
+        status: str,
+        draft_text: str = "",
+        draft_path: str = "",
+        notes: str = "",
+        *,
+        delivery_id: str = "",
+    ):
         replied_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S") if status == "replied" else None
-        self.conn.execute("""
+        # 只更新状态时，空参数表示沿用原有草稿和备注。
+        self._write_mail(
+            """
             UPDATE processed_emails SET status=?,
                 draft_text=CASE WHEN ? != '' THEN ? ELSE draft_text END,
                 draft_path=CASE WHEN ? != '' THEN ? ELSE draft_path END,
                 notes=CASE WHEN ? != '' THEN ? ELSE notes END,
                 replied_at=? WHERE message_id=?
-        """, (status, draft_text, draft_text, draft_path, draft_path, notes, notes,
-              replied_at, message_id))
-        self.conn.commit()
+        """,
+            (
+                status,
+                draft_text,
+                draft_text,
+                draft_path,
+                draft_path,
+                notes,
+                notes,
+                replied_at,
+                message_id,
+            ),
+            message_id=message_id,
+            delivery_id=delivery_id,
+            outcome="auto_sent" if status == "replied" else "",
+        )
 
     def record_error(self, message_id: str, error: str, keep_status: bool = False):
         status_sql = "status=status" if keep_status else "status='failed'"
-        self.conn.execute(f"""
+        self._write_mail(
+            f"""
             UPDATE processed_emails SET {status_sql}, last_error=?,
                 retry_count=COALESCE(retry_count, 0)+1 WHERE message_id=?
-        """, (error[:1000], message_id))
-        self.conn.commit()
+        """,
+            (error[:1000], message_id),
+        )
 
     def mark_failed(self, message_id: str, error: str):
         self.record_error(message_id, error)
 
-    def get_pending_drafts(self):
-        return self.get_emails("draft_ready")
+    def _mail_overview(self):
+        """列表、统计和审核入口统一用投递状态覆盖尚未更新的业务状态。"""
+        effective = "p.status"
+        if self._has_delivery_ledger():
+            effective = """COALESCE((
+                SELECT CASE d.status WHEN 'uncertain' THEN 'awaiting_confirmation'
+                         WHEN 'accepted' THEN 'replied' ELSE d.status END
+                FROM outbound_deliveries d
+                WHERE d.business_message_id=p.message_id
+                  AND d.status IN ('prepared','sending','uncertain','accepted')
+                ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1
+            ), p.status)"""
+        return f"(SELECT p.*, p.rowid AS sort_id, {effective} AS visible_status FROM processed_emails p) AS m"
 
-    def get_emails(self, status: str = "all", query: str = "", limit: int = 200):
-        sql = "SELECT * FROM processed_emails WHERE 1=1"
+    def get_pending_drafts(self):
+        # 命令行需要列出全部待审邮件，只读取展示字段，避免同时加载正文和附件清单。
+        return self.conn.execute(f"""
+            SELECT message_id, sender, subject, draft_path
+            FROM {self._mail_overview()} WHERE visible_status='draft_ready'
+            ORDER BY received_at DESC, sort_id DESC
+        """).fetchall()
+
+    @staticmethod
+    def _email_filter(status: str, query: str) -> tuple[str, list[str]]:
+        """总数与当前页共用相同的状态筛选和关键词匹配范围。"""
+        clauses = []
         params = []
-        if status and status != "all":
-            sql += " AND status=?"
+        if status == "historical_review":
+            clauses.append("""visible_status='escalated' AND EXISTS (
+                SELECT 1 FROM mail_jobs j JOIN mail_job_events ev ON ev.job_id=j.id
+                WHERE j.message_id=m.message_id AND ev.event_type='historical_review'
+            )""")
+        elif status and status != "all":
+            clauses.append("visible_status=?")
             params.append(status)
         if query.strip():
-            sql += " AND (subject LIKE ? OR sender LIKE ? OR intent LIKE ? OR original_body LIKE ?)"
+            clauses.append(
+                "(subject LIKE ? OR sender LIKE ? OR intent LIKE ? OR original_body LIKE ?)"
+            )
             pattern = f"%{query.strip()}%"
             params.extend([pattern] * 4)
-        sql += " ORDER BY received_at DESC LIMIT ?"
-        params.append(limit)
-        return self.conn.execute(sql, params).fetchall()
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        return where, params
+
+    def count_emails(self, status: str = "all", query: str = "") -> int:
+        where, params = self._email_filter(status, query)
+        return self.conn.execute(
+            f"SELECT COUNT(*) FROM {self._mail_overview()}{where}", params
+        ).fetchone()[0]
+
+    def get_emails(self, status: str = "all", query: str = "", limit: int = 200, offset: int = 0):
+        where, params = self._email_filter(status, query)
+        # 收件时间只精确到秒，同秒入库按 rowid 倒序，避免相邻页出现重复记录。
+        rows = self.conn.execute(
+            f"""
+            SELECT * FROM {self._mail_overview()}{where}
+            ORDER BY received_at DESC, sort_id DESC LIMIT ? OFFSET ?
+            """,
+            (*params, limit, offset),
+        ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["status"] = item.pop("visible_status")
+            item.pop("sort_id")
+            result.append(item)
+        return result
 
     def get_status_counts(self):
         return {
             row["status"]: row["count"]
-            for row in self.conn.execute("""
-                SELECT status, COUNT(*) AS count FROM processed_emails GROUP BY status
+            for row in self.conn.execute(f"""
+                SELECT visible_status AS status, COUNT(*) AS count
+                FROM {self._mail_overview()} GROUP BY visible_status
             """).fetchall()
         }
 
@@ -171,37 +356,112 @@ class EmailDB:
         ).fetchone()
 
     def get_stats(self):
-        return self.conn.execute("""
-            SELECT status, COUNT(*) AS count FROM processed_emails GROUP BY status
+        return self.conn.execute(f"""
+            SELECT visible_status AS status, COUNT(*) AS count
+            FROM {self._mail_overview()} GROUP BY visible_status
             ORDER BY status
         """).fetchall()
 
+    def _has_delivery_ledger(self) -> bool:
+        return (
+            self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_deliveries'"
+            ).fetchone()
+            is not None
+        )
+
     def get_history_for_sender(self, sender_email: str, limit: int = 5):
-        return self.conn.execute("""
-            SELECT * FROM conversation_history WHERE sender_email = ?
-            ORDER BY created_at DESC LIMIT ?
-        """, (sender_email, limit)).fetchall()
+        """兼容按客户浏览记录的旧调用，排除没有投递凭证的历史草稿。"""
+        if not self._has_delivery_ledger():
+            return self.conn.execute(
+                """SELECT * FROM conversation_history WHERE sender_email=? AND role='customer'
+                   ORDER BY created_at DESC, id DESC LIMIT ?""",
+                (sender_email, limit),
+            ).fetchall()
+        return self.conn.execute(
+            """
+            SELECT h.* FROM conversation_history h WHERE h.sender_email=? AND (
+                h.role='customer' OR (h.role='agent' AND EXISTS (
+                    SELECT 1 FROM outbound_deliveries d
+                    WHERE d.business_message_id=h.message_id AND d.status='accepted'
+                      AND d.recipient=h.sender_email AND d.body=h.content
+                ))
+            ) ORDER BY h.created_at DESC, h.id DESC LIMIT ?
+            """,
+            (sender_email, limit),
+        ).fetchall()
+
+    def get_reply_history(self, email, limit: int = 3) -> list[dict]:
+        """按回复链读取同一客户的上下文，返回由早到晚的最近若干条消息。"""
+        parent = (email.in_reply_to or "").strip().strip("<>")
+        if not parent or not email.sender or not self._has_delivery_ledger():
+            return []
+        history = []
+        visited = {email.message_id}
+        # 客户可能直接回复我们的 SMTP Message-ID，也可能引用前一封客户来信。
+        # 只信任账本已接受的最终正文，草稿文件、旧版会话记录都不能作为发送凭证。
+        while parent and len(history) < limit:
+            rows = self.conn.execute(
+                """
+                SELECT p.message_id, p.in_reply_to, p.subject, p.original_body, d.body
+                  FROM processed_emails p
+                  LEFT JOIN outbound_deliveries d
+                    ON d.business_message_id=p.message_id AND d.status='accepted'
+                   AND d.recipient=p.sender AND p.status='replied'
+                 WHERE p.sender=? AND p.message_id IN (
+                     SELECT ?
+                     UNION SELECT business_message_id FROM outbound_deliveries
+                            WHERE email_message_id IN (?,?) AND recipient=? AND status='accepted'
+                 )
+                 LIMIT 2
+                """,
+                (email.sender, parent, parent, f"<{parent}>", email.sender),
+            ).fetchall()
+            # 缺失、归属冲突、多个可能的父邮件或循环引用时停止，避免带入无关工单。
+            if len(rows) != 1 or rows[0]["message_id"] in visited:
+                break
+            row = rows[0]
+            visited.add(row["message_id"])
+            if row["body"]:
+                history.append({"role": "agent", "content": row["body"]})
+            if len(history) < limit:
+                text = f"[{row['subject'] or ''}]\n{row['original_body'] or ''}"
+                history.append({"role": "customer", "content": text})
+            parent = (row["in_reply_to"] or "").strip().strip("<>")
+        return history[::-1]
+
+    def count_customer_tickets(self, sender_email: str) -> int:
+        return self.conn.execute(
+            "SELECT COUNT(*) FROM processed_emails WHERE lower(sender) = lower(?)",
+            (sender_email.strip(),),
+        ).fetchone()[0]
 
     def get_customer_history(self, sender_email: str, limit: int = 20):
         """返回指定客户的历史工单摘要，最新工单在前。"""
-        return self.conn.execute("""
-            SELECT message_id, subject, sender, received_at, intent, sentiment, status,
+        return self.conn.execute(
+            """
+            SELECT message_id, subject, sender, received_at, first_processed_at, intent, sentiment, status,
                    replied_at, notes, original_body, in_reply_to, last_error, retry_count
             FROM processed_emails
             WHERE lower(sender) = lower(?)
             ORDER BY received_at DESC, rowid DESC
             LIMIT ?
-        """, (sender_email.strip(), limit)).fetchall()
+        """,
+            (sender_email.strip(), limit),
+        ).fetchall()
 
     def get_today_ticket_stats(self):
         """按本地日期汇总今日接收的工单。"""
         today = datetime.now().date().isoformat()
-        rows = self.conn.execute("""
+        rows = self.conn.execute(
+            """
             SELECT status, intent, COUNT(*) AS count
             FROM processed_emails
             WHERE substr(received_at, 1, 10) = ?
             GROUP BY status, intent
-        """, (today,)).fetchall()
+        """,
+            (today,),
+        ).fetchall()
         status_counts = {}
         intent_counts = {}
         total = 0
@@ -226,10 +486,13 @@ class EmailDB:
         return row["value"] if row else default
 
     def set_setting(self, key: str, value: str):
-        self.conn.execute("""
+        self.conn.execute(
+            """
             INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, datetime('now','localtime'))
             ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
-        """, (key, value))
+        """,
+            (key, value),
+        )
         self.conn.commit()
 
     def delete_emails(self, message_ids: list[str]) -> list[str]:
@@ -238,7 +501,8 @@ class EmailDB:
             return []
         placeholders = ",".join("?" for _ in ids)
         rows = self.conn.execute(
-            f"SELECT message_id, draft_path FROM processed_emails WHERE message_id IN ({placeholders})", ids
+            f"SELECT message_id, draft_path FROM processed_emails WHERE message_id IN ({placeholders})",
+            ids,
         ).fetchall()
         found = [row["message_id"] for row in rows]
         self.conn.execute(
@@ -246,6 +510,7 @@ class EmailDB:
         )
         self.conn.execute(f"DELETE FROM processed_emails WHERE message_id IN ({placeholders})", ids)
         self.conn.commit()
+        # 数据库删除已提交。草稿文件清理失败时保留本次删除结果。
         for row in rows:
             path = Path(row["draft_path"] or "")
             if path.is_file():
@@ -256,39 +521,37 @@ class EmailDB:
         return found
 
     def save_retrieval_trace(self, message_id: str, trace: dict):
-        self.conn.execute(
+        self._write_mail(
             "UPDATE processed_emails SET retrieval_trace=? WHERE message_id=?",
             (json.dumps(trace, ensure_ascii=False), message_id),
         )
-        self.conn.commit()
 
     def save_media_manifest(self, message_id: str, manifest: list[dict]):
-        self.conn.execute(
+        self._write_mail(
             "UPDATE processed_emails SET media_manifest=? WHERE message_id=?",
             (json.dumps(manifest, ensure_ascii=False), message_id),
         )
-        self.conn.commit()
 
     def save_multimodal_trace(self, message_id: str, trace: dict):
-        self.conn.execute(
+        self._write_mail(
             "UPDATE processed_emails SET multimodal_trace=? WHERE message_id=?",
             (json.dumps(trace, ensure_ascii=False), message_id),
         )
-        self.conn.commit()
 
-    def save_decision_trace(self, message_id: str, trace: dict):
-        self.conn.execute(
+    def save_decision_trace(self, message_id: str, trace: dict, *, delivery_id: str = ""):
+        self._write_mail(
             "UPDATE processed_emails SET decision_trace=? WHERE message_id=?",
             (json.dumps(trace, ensure_ascii=False), message_id),
+            message_id=message_id,
+            delivery_id=delivery_id,
+            outcome=trace.get("action", ""),
         )
-        self.conn.commit()
 
     def save_attachment_manifest(self, message_id: str, manifest: list[dict]):
-        self.conn.execute(
+        self._write_mail(
             "UPDATE processed_emails SET attachment_manifest=? WHERE message_id=?",
             (json.dumps(manifest, ensure_ascii=False), message_id),
         )
-        self.conn.commit()
 
     @staticmethod
     def parse_retrieval_trace(row) -> dict:
@@ -329,10 +592,11 @@ class EmailDB:
             return []
         return value if isinstance(value, list) else []
 
-    def save_conversation(self, sender_email: str, message_id: str,
-                          role: str, content: str):
-        self.conn.execute("""
+    def save_conversation(self, sender_email: str, message_id: str, role: str, content: str):
+        self._write_mail(
+            """
             INSERT INTO conversation_history (sender_email, message_id, role, content)
             VALUES (?, ?, ?, ?)
-        """, (sender_email, message_id, role, content))
-        self.conn.commit()
+        """,
+            (sender_email, message_id, role, content),
+        )

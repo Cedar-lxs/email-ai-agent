@@ -1,46 +1,26 @@
-#!/bin/bash
-# Email AI Agent - 启动脚本（Linux/Mac）
+#!/usr/bin/env bash
+# 从任意目录启动时，依赖、配置和静态资源均以项目根目录为准。
+set -eu
+CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
-echo "========================================"
-echo "Email AI Agent - 启动中..."
-echo "========================================"
-echo ""
-
-# 检查 Python
-if ! command -v python3 &> /dev/null; then
-    echo "[错误] 未找到 Python，请先安装 Python 3.7+"
+python="${EMAIL_AGENT_PYTHON:-python3}"
+if ! "$python" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+    echo "[错误] 请安装 Python 3.10 及以上版本，或通过 EMAIL_AGENT_PYTHON 指定解释器。" >&2
     exit 1
 fi
 
-# 检查依赖
 echo "[1/3] 检查 Python 依赖..."
-if ! python3 -c "import flask" 2>/dev/null; then
-    echo "[提示] 正在安装 Python 依赖..."
-    pip3 install -r requirements.txt
+if ! "$python" -c 'import flask, yaml, httpx, dotenv, docx, openpyxl, pypdf' 2>/dev/null; then
+    "$python" -m pip install -r requirements.txt
 fi
 
-# 检查前端构建
 echo "[2/3] 检查前端构建..."
-if [ ! -f "src/email_agent/web/dist/index.html" ]; then
-    echo "[提示] 前端未构建，将使用开发模式"
-    echo "[提示] 如需使用 Vue3 前端，请运行："
-    echo "         cd frontend"
-    echo "         npm install"
-    echo "         npm run build"
-    echo ""
+if [[ ! -f src/email_agent/web/dist/index.html ]]; then
+    echo "[提示] 前端尚未构建，后端将继续启动，工作台暂时无法访问。"
+    printf '请在另一终端执行 (cd %q && npm ci && npm run build)\n' "$PWD/frontend"
 fi
 
-# 启动服务
-echo "[3/3] 启动 Web 服务..."
-echo ""
-echo "========================================"
-echo "服务已启动！"
-echo ""
-echo "Vue3 前端（新）: http://127.0.0.1:8765"
-echo "Flask 界面（旧）: http://127.0.0.1:8765/mail"
-echo ""
-echo "默认账号: admin / admin123"
-echo "========================================"
-echo ""
-
-python3 web_app.py
+echo "[3/3] 正在启动 Web 服务..."
+echo "工作台地址为 http://127.0.0.1:${WEB_PORT:-8765}"
+echo "首次访问时，请在浏览器中创建管理员账号。"
+exec "$python" web_app.py

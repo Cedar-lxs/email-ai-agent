@@ -1,4 +1,5 @@
 """多格式知识文档加载、结构化切块与去重。"""
+
 import hashlib
 import json
 import re
@@ -10,8 +11,13 @@ from email_agent.domain.models import KnowledgeChunk
 class KnowledgeBase:
     SUPPORTED_SUFFIXES = {".json", ".txt", ".md", ".docx", ".xlsx"}
 
-    def __init__(self, knowledge_dir: str = None, chunk_size: int = 900,
-                 chunk_overlap: int = 120, min_chunk_chars: int = 20):
+    def __init__(
+        self,
+        knowledge_dir: str = None,
+        chunk_size: int = 900,
+        chunk_overlap: int = 120,
+        min_chunk_chars: int = 20,
+    ):
         self.knowledge_dir = Path(knowledge_dir or Path(__file__).parent / "knowledge")
         self.knowledge_dir.mkdir(parents=True, exist_ok=True)
         self.chunk_size = max(200, int(chunk_size))
@@ -21,14 +27,38 @@ class KnowledgeBase:
         self.chunks: list[KnowledgeChunk] = []
         self.load_errors: list[str] = []
         self._seen_hashes: set[str] = set()
+        self.revision = self._source_revision()
         self._load()
+
+    def _source_revision(self):
+        """仅检查受支持文件的元数据，避免每封邮件都重新解析文档或计算向量。"""
+        files = []
+        for path in sorted(self.knowledge_dir.rglob("*")):
+            if path.suffix.lower() in self.SUPPORTED_SUFFIXES and path.is_file():
+                info = path.stat()
+                files.append((path, info.st_ino, info.st_size, info.st_mtime_ns))
+        return tuple(files)
+
+    def is_current(self) -> bool:
+        return self.revision == self._source_revision()
+
+    def refreshed(self):
+        if self.is_current():
+            return self
+        return KnowledgeBase(
+            self.knowledge_dir, self.chunk_size, self.chunk_overlap, self.min_chunk_chars
+        )
 
     def _load(self):
         self.entries, self.chunks, self.load_errors, self._seen_hashes = [], [], [], set()
         for path in sorted(self.knowledge_dir.rglob("*")):
             if not path.is_file() or path.suffix.lower() not in self.SUPPORTED_SUFFIXES:
                 continue
-            if path.name in {"glossary.json", "products.json"} and path.with_suffix(".vector.json").is_file():
+            # 词汇表和产品表若已有转换后的检索文件，只加载转换版，避免重复索引。
+            if (
+                path.name in {"glossary.json", "products.json"}
+                and path.with_suffix(".vector.json").is_file()
+            ):
                 continue
             try:
                 getattr(self, f"_load_{path.suffix.lower()[1:]}")(path)
@@ -53,8 +83,11 @@ class KnowledgeBase:
             if not isinstance(metadata, dict):
                 metadata = {}
             self._add_chunks(
-                str(item.get("question", path.stem)), str(item["answer"]), path,
-                str(item.get("section", f"第 {index} 条")), keywords,
+                str(item.get("question", path.stem)),
+                str(item["answer"]),
+                path,
+                str(item.get("section", f"第 {index} 条")),
+                keywords,
                 {"kind": "qa", **metadata},
             )
 
@@ -81,14 +114,14 @@ class KnowledgeBase:
             style = (paragraph.style.name if paragraph.style else "").lower()
             if style.startswith("heading") or style.startswith("标题"):
                 if blocks:
-                    self._add_chunks(title, "\n\n".join(blocks), path, title,
-                                     metadata={"kind": "docx"})
+                    self._add_chunks(
+                        title, "\n\n".join(blocks), path, title, metadata={"kind": "docx"}
+                    )
                 title, blocks = text, []
             else:
                 blocks.append(text)
         if blocks:
-            self._add_chunks(title, "\n\n".join(blocks), path, title,
-                             metadata={"kind": "docx"})
+            self._add_chunks(title, "\n\n".join(blocks), path, title, metadata={"kind": "docx"})
         for number, table in enumerate(document.tables, 1):
             rows = [[self._cell(cell.text) for cell in row.cells] for row in table.rows]
             rows = [row for row in rows if any(row)]
@@ -99,8 +132,9 @@ class KnowledgeBase:
                 end = min(start + 4, len(rows))
                 content = "\n".join([header] + [" | ".join(row) for row in rows[start:end]])
                 section = f"表格 {number}（第 {start + 1}-{end} 行）"
-                self._add_chunks(section, content, path, section,
-                                 metadata={"kind": "table", "table": number})
+                self._add_chunks(
+                    section, content, path, section, metadata={"kind": "table", "table": number}
+                )
 
     def _load_xlsx(self, path: Path):
         try:
@@ -110,7 +144,10 @@ class KnowledgeBase:
         workbook = load_workbook(path, read_only=True, data_only=True)
         try:
             for sheet in workbook.worksheets:
-                rows = [[self._cell(value) for value in row] for row in sheet.iter_rows(values_only=True)]
+                rows = [
+                    [self._cell(value) for value in row]
+                    for row in sheet.iter_rows(values_only=True)
+                ]
                 rows = [row for row in rows if any(row)]
                 if not rows:
                     continue
@@ -119,14 +156,24 @@ class KnowledgeBase:
                     end = min(start + 4, len(rows))
                     content = "\n".join([header] + [" | ".join(row) for row in rows[start:end]])
                     section = f"{sheet.title}（第 {start + 1}-{end} 行）"
-                    self._add_chunks(section, content, path, section,
-                                     metadata={"kind": "xlsx", "sheet": sheet.title,
-                                               "row_start": start + 1, "row_end": end})
+                    self._add_chunks(
+                        section,
+                        content,
+                        path,
+                        section,
+                        metadata={
+                            "kind": "xlsx",
+                            "sheet": sheet.title,
+                            "row_start": start + 1,
+                            "row_end": end,
+                        },
+                    )
         finally:
             workbook.close()
 
-    def _add_chunks(self, title: str, text: str, path: Path, section: str,
-                    keywords=None, metadata=None):
+    def _add_chunks(
+        self, title: str, text: str, path: Path, section: str, keywords=None, metadata=None
+    ):
         pieces = self._chunks(text)
         for number, piece in enumerate(pieces, 1):
             chunk_section = section if len(pieces) == 1 else f"{section}（片段 {number}）"
@@ -136,6 +183,7 @@ class KnowledgeBase:
         answer = re.sub(r"\n{3,}", "\n\n", str(answer)).strip()
         if len(answer) < self.min_chunk_chars:
             return
+        # 按归一化后的答案跨文件去重，相同内容保留首次加载的来源。
         normalized = re.sub(r"\s+", " ", answer).strip().lower()
         content_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
         if content_hash in self._seen_hashes:
@@ -147,14 +195,29 @@ class KnowledgeBase:
         source = path.relative_to(self.knowledge_dir).as_posix()
         stable = f"{source}\x1f{section}\x1f{content_hash}"
         chunk_id = hashlib.sha256(stable.encode("utf-8")).hexdigest()[:32]
-        info = {"path": str(path), "mtime_ns": path.stat().st_mtime_ns,
-                "identifiers": list(identifiers), **(metadata or {})}
-        self.entries.append({"chunk_id": chunk_id, "question": str(question).strip(),
-                             "answer": answer, "keywords": values, "source": source,
-                             "section": str(section).strip(), "content_hash": content_hash,
-                             "metadata": info})
-        self.chunks.append(KnowledgeChunk(chunk_id, answer, source, str(section).strip(),
-                                          content_hash, identifiers, info))
+        info = {
+            "path": str(path),
+            "mtime_ns": path.stat().st_mtime_ns,
+            "identifiers": list(identifiers),
+            **(metadata or {}),
+        }
+        self.entries.append(
+            {
+                "chunk_id": chunk_id,
+                "question": str(question).strip(),
+                "answer": answer,
+                "keywords": values,
+                "source": source,
+                "section": str(section).strip(),
+                "content_hash": content_hash,
+                "metadata": info,
+            }
+        )
+        self.chunks.append(
+            KnowledgeChunk(
+                chunk_id, answer, source, str(section).strip(), content_hash, identifiers, info
+            )
+        )
 
     def add_entry(self, question: str, answer: str, keywords: list = None):
         synthetic = self.knowledge_dir / "manual.txt"
@@ -166,10 +229,14 @@ class KnowledgeBase:
         for entry in self.entries:
             suffix = Path(entry["source"]).suffix.lower() or "manual"
             by_type[suffix] = by_type.get(suffix, 0) + 1
-        return {"entries": len(self.entries), "sources": len({e["source"] for e in self.entries}),
-                "by_type": by_type, "errors": list(self.load_errors),
-                "min_chars": min((len(e["answer"]) for e in self.entries), default=0),
-                "max_chars": max((len(e["answer"]) for e in self.entries), default=0)}
+        return {
+            "entries": len(self.entries),
+            "sources": len({e["source"] for e in self.entries}),
+            "by_type": by_type,
+            "errors": list(self.load_errors),
+            "min_chars": min((len(e["answer"]) for e in self.entries), default=0),
+            "max_chars": max((len(e["answer"]) for e in self.entries), default=0),
+        }
 
     @staticmethod
     def _markdown_sections(text: str, default: str) -> list[tuple[str, str]]:
@@ -183,7 +250,7 @@ class KnowledgeBase:
             if content:
                 sections.append((title, content))
             level = len(match.group(1))
-            headings = headings[:level - 1] + [re.sub(r"[*_`#]", "", match.group(2)).strip()]
+            headings = headings[: level - 1] + [re.sub(r"[*_`#]", "", match.group(2)).strip()]
             title, lines = " > ".join(headings), [line]
         content = "\n".join(lines).strip()
         if content:
@@ -197,12 +264,13 @@ class KnowledgeBase:
         blocks = [block.strip() for block in re.split(r"\n\s*\n", text) if block.strip()]
         chunks, current = [], ""
         for block in blocks:
-            units = [block[i:i + self.chunk_size] for i in range(0, len(block), self.chunk_size)]
+            units = [block[i : i + self.chunk_size] for i in range(0, len(block), self.chunk_size)]
             for unit in units:
                 candidate = f"{current}\n\n{unit}".strip() if current else unit
                 if current and len(candidate) > self.chunk_size:
                     chunks.append(current)
-                    overlap = current[-self.chunk_overlap:] if self.chunk_overlap else ""
+                    # 尽量保留上个片段的末尾作为上下文，拼接后超长时优先保留新内容。
+                    overlap = current[-self.chunk_overlap :] if self.chunk_overlap else ""
                     current = f"{overlap}\n\n{unit}".strip()
                     if len(current) > self.chunk_size:
                         current = unit
@@ -221,8 +289,12 @@ class KnowledgeBase:
         values = []
         for value in candidates:
             normalized = value.lower().strip("-_/.")
-            if (len(normalized) > 1 and any(char.isdigit() for char in normalized)
-                    and not re.fullmatch(r"(?:v|q)\d+(?:\.\d+)*", normalized)):
+            # 排除 V1.2、Q3 这类版本号和题号，避免它们触发型号匹配。
+            if (
+                len(normalized) > 1
+                and any(char.isdigit() for char in normalized)
+                and not re.fullmatch(r"(?:v|q)\d+(?:\.\d+)*", normalized)
+            ):
                 values.append(normalized)
         return list(dict.fromkeys(values))
 
@@ -232,7 +304,7 @@ class KnowledgeBase:
         terms = []
         for sequence in re.findall(r"[\u4e00-\u9fff]{2,}", text):
             for size in (2, 3):
-                terms.extend(sequence[i:i + size] for i in range(len(sequence) - size + 1))
+                terms.extend(sequence[i : i + size] for i in range(len(sequence) - size + 1))
         return list(dict.fromkeys(term for term in terms if term not in stop))
 
     @staticmethod

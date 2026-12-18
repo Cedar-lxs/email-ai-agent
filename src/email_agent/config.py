@@ -1,14 +1,16 @@
 """
 配置加载器：从 config.yaml 和环境变量读取配置。
 """
+
 import os
 from pathlib import Path
-from email_agent.paths import get_project_paths
 
 import yaml
 from dotenv import load_dotenv
 
+from email_agent.paths import get_project_paths
 
+# 左侧是部署时使用的环境变量名，右侧是业务代码读取的配置分组和字段。
 _REQUIRED_ENV_VARS = {
     "MAIL_ACCOUNT": ("mail", "account"),
     "MAIL_PASSWORD": ("mail", "password"),
@@ -28,6 +30,7 @@ def load_config(config_path: str | Path | None = None) -> dict:
 
     missing = []
     for env_name, (section, key) in _REQUIRED_ENV_VARS.items():
+        # 仅当环境变量不存在时才回退到 YAML。显式配置的空值会触发下方校验。
         value = os.getenv(env_name, config.get(section, {}).get(key, ""))
         if isinstance(value, str):
             value = value.strip()
@@ -35,10 +38,9 @@ def load_config(config_path: str | Path | None = None) -> dict:
         if not value:
             missing.append(env_name)
 
+    # 一次列出所有缺失项，错误信息只包含变量名，避免把凭据写入日志。
     if missing:
         names = ", ".join(missing)
-        raise ValueError(
-            f"缺少必需配置: {names}。请复制 .env.example 为 .env 后填写真实值。"
-        )
+        raise ValueError(f"缺少必需配置: {names}。请复制 .env.example 为 .env 后填写真实值。")
 
     return config

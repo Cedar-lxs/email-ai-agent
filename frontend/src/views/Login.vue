@@ -91,12 +91,14 @@ const loginForm = reactive({
   confirmPassword: ''
 })
 
+// 仅在创建管理员时检查密码强度。普通登录交由后端验证现有密码。
 const validatePassword = (_, value, callback) => {
   if (!value) return callback(new Error('请输入密码'))
   if (!setupRequired.value) return callback()
   if (value.length < 12) return callback(new Error('密码长度不能少于 12 位'))
-  const categories = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/]
-    .filter(pattern => pattern.test(value)).length
+  const categories = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((pattern) =>
+    pattern.test(value)
+  ).length
   if (categories < 3) return callback(new Error('密码复杂度不足'))
   callback()
 }
@@ -121,6 +123,7 @@ const loadStatus = async () => {
   checking.value = true
   try {
     const data = await authStore.status()
+    // 浏览器可能仍持有有效会话，直接进入工作台并替换登录页的历史记录。
     if (data.authenticated) {
       await router.replace('/')
       return
@@ -210,11 +213,21 @@ onMounted(loadStatus)
   font-size: 14px;
 }
 
-.login-form { margin-top: 24px; }
-.login-button { width: 100%; margin-top: 8px; }
+.login-form {
+  margin-top: 24px;
+}
+.login-button {
+  width: 100%;
+  margin-top: 8px;
+}
 
 @media (max-width: 520px) {
-  .login-container { align-items: flex-start; padding: 24px 14px; }
-  .login-box { padding: 32px 22px; }
+  .login-container {
+    align-items: flex-start;
+    padding: 24px 14px;
+  }
+  .login-box {
+    padding: 32px 22px;
+  }
 }
 </style>

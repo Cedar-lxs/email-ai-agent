@@ -7,7 +7,8 @@ export const useAuthStore = defineStore('auth', () => {
 
   const isAuthenticated = computed(() => !!username.value)
 
-  const rememberUser = value => {
+  // 本地只保留用户名供页面恢复显示，登录凭据由浏览器通过 HttpOnly Cookie 携带。
+  const rememberUser = (value) => {
     username.value = value || ''
     if (username.value) localStorage.setItem('username', username.value)
     else localStorage.removeItem('username')
@@ -24,13 +25,14 @@ export const useAuthStore = defineStore('auth', () => {
     rememberUser(data.username)
     return data
   }
-  
+
   const login = async (loginUsername, password) => {
     const data = await authApi.login(loginUsername, password)
     rememberUser(data.username)
     return data
   }
 
+  // 退出请求失败时仍清除本地用户名，服务端会话是否撤销取决于请求结果。
   const logout = async () => {
     try {
       await authApi.logout()
@@ -51,7 +53,7 @@ export const useAuthStore = defineStore('auth', () => {
       return false
     }
   }
-  
+
   return {
     username,
     isAuthenticated,

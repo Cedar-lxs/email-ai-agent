@@ -68,7 +68,7 @@ web_search:
   timeout: 15
   max_results: 3
   retries: 1
-  auto_send_low_risk: true
+  auto_send_low_risk: false
   allowed_intents:
     - "安装配置"
     - "使用指导"
@@ -131,6 +131,8 @@ logging:
   level: "INFO"
 
 processing:
+  # 仅拉取和处理最近 30 天内收到的邮件
+  mail_lookback_days: 30
   # 邮件并发处理数量
   max_concurrent: 3
   batch_size: 20
@@ -139,3 +141,25 @@ processing:
   lease_seconds: 600
   smtp_timeout: 30
   spool_retention_days: 30
+
+monitoring:
+  enabled: true
+  interval_minutes: 5
+  event_retention_days: 90
+  notification_retention_days: 90
+  reminder_cooldown_minutes: 60
+  recovery_consecutive_checks: 2
+  dashboard_base_url: "http://127.0.0.1:8765"
+  rules:
+    imap_consecutive_failures: 3
+    mail_poll_stale_minutes: 15
+    llm_window_minutes: 30
+    llm_min_requests: 5
+    llm_failure_rate: 0.50
+    smtp_awaiting_count: 1
+    smtp_awaiting_age_minutes: 10
+    dead_letter_count: 3
+  dingtalk:
+    enabled: true
+    timeout_seconds: 10
+    retries: 2

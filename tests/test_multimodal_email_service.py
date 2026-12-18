@@ -77,8 +77,12 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
             received_at="2026-09-03 10:00:00",
             media=[
                 EmailMedia(
-                    "img1", "fault.jpg", "image/jpeg", "attachment",
-                    size_bytes=4, data=b"data",
+                    "img1",
+                    "fault.jpg",
+                    "image/jpeg",
+                    "attachment",
+                    size_bytes=4,
+                    data=b"data",
                 )
             ],
         )
@@ -88,8 +92,12 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
         email.media = []
         email.attachments = [
             EmailAttachment(
-                "attachment-1", "diagnosis.txt", "text/plain", "attachment",
-                size_bytes=34, data=b"serial GS105\nlink state disconnected",
+                "attachment-1",
+                "diagnosis.txt",
+                "text/plain",
+                "attachment",
+                size_bytes=34,
+                data=b"serial GS105\nlink state disconnected",
             )
         ]
         return email
@@ -97,24 +105,33 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
     def attach_storage_result(self, agent, stored, errors=None):
         agent.attachment_storage = SimpleNamespace(
             save=Mock(return_value=(stored, errors or [])),
-            manifest=Mock(return_value=[{
-                "attachment_id": item.attachment_id,
-                "filename": item.filename,
-                "content_type": item.content_type,
-                "source": item.source,
-                "path": item.path,
-                "size_bytes": item.size_bytes,
-                "extracted_text": item.extracted_text,
-                "extraction_status": item.extraction_status,
-                "extraction_error": item.extraction_error,
-                "metadata": item.metadata,
-            } for item in stored]),
+            manifest=Mock(
+                return_value=[
+                    {
+                        "attachment_id": item.attachment_id,
+                        "filename": item.filename,
+                        "content_type": item.content_type,
+                        "source": item.source,
+                        "path": item.path,
+                        "size_bytes": item.size_bytes,
+                        "extracted_text": item.extracted_text,
+                        "extraction_status": item.extraction_status,
+                        "extraction_error": item.extraction_error,
+                        "metadata": item.metadata,
+                    }
+                    for item in stored
+                ]
+            ),
         )
 
     def readable_attachment(self):
         return StoredAttachment(
-            "attachment-1", "diagnosis.txt", "text/plain", "attachment",
-            str(self.temp_root / "diagnosis.txt"), 34,
+            "attachment-1",
+            "diagnosis.txt",
+            "text/plain",
+            "attachment",
+            str(self.temp_root / "diagnosis.txt"),
+            34,
             extracted_text="serial GS105\nlink state disconnected",
             extraction_status="extracted",
         )
@@ -142,32 +159,48 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
         agent.kb = agent.retriever
         stored = [
             StoredMedia(
-                "img1", "fault.jpg", "image/jpeg", "attachment",
-                str(self.temp_root / "fault.jpg"), 4,
+                "img1",
+                "fault.jpg",
+                "image/jpeg",
+                "attachment",
+                str(self.temp_root / "fault.jpg"),
+                4,
             )
         ]
         agent.media_storage = SimpleNamespace(
             save=Mock(return_value=(stored, [])),
-            manifest=Mock(return_value=[{
-                "media_id": "img1",
-                "filename": "fault.jpg",
-                "content_type": "image/jpeg",
-                "source": "attachment",
-                "path": str(self.temp_root / "fault.jpg"),
-                "size_bytes": 4,
-            }]),
+            manifest=Mock(
+                return_value=[
+                    {
+                        "media_id": "img1",
+                        "filename": "fault.jpg",
+                        "content_type": "image/jpeg",
+                        "source": "attachment",
+                        "path": str(self.temp_root / "fault.jpg"),
+                        "size_bytes": 4,
+                    }
+                ]
+            ),
         )
-        agent.multimodal_analyzer = SimpleNamespace(analyze_async=AsyncMock(return_value=observation))
+        agent.multimodal_analyzer = SimpleNamespace(
+            analyze_async=AsyncMock(return_value=observation)
+        )
         agent.ai = SimpleNamespace(
-            analyze_intent_async=AsyncMock(return_value=IntentResult(
-                "网络连接", "neutral", "low", "offline", ["offline"], False
-            )),
-            translate_for_retrieval_async=AsyncMock(return_value={
-                "subject": "GS105 离线",
-                "body": "设备显示离线",
-                "keywords": ["设备离线"],
-            }),
-            generate_reply_async=AsyncMock(return_value="Please check the cable.\n\nTechnical Support"),
+            analyze_intent_async=AsyncMock(
+                return_value=IntentResult(
+                    "网络连接", "neutral", "low", "offline", ["offline"], False
+                )
+            ),
+            translate_for_retrieval_async=AsyncMock(
+                return_value={
+                    "subject": "GS105 离线",
+                    "body": "设备显示离线",
+                    "keywords": ["设备离线"],
+                }
+            ),
+            generate_reply_async=AsyncMock(
+                return_value="Please check the cable.\n\nTechnical Support"
+            ),
         )
         agent.sender = SimpleNamespace(
             save_draft=Mock(return_value=str(self.temp_root / "drafts" / "m1.txt")),
@@ -231,7 +264,8 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
         row = self.db.get_email("m1")
         self.assertEqual(row["status"], "replied")
         self.assertEqual(
-            self.db.parse_attachment_manifest(row)[0]["extraction_status"], "extracted",
+            self.db.parse_attachment_manifest(row)[0]["extraction_status"],
+            "extracted",
         )
         agent.delivery.prepare_reply.assert_called_once()
         agent.delivery.send_prepared.assert_called_once_with("delivery-1")
@@ -240,9 +274,14 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_attachment_extraction_error_creates_draft_instead_of_auto_sending(self):
         agent = self.agent(MultimodalObservation(), mode="full_auto")
         broken = StoredAttachment(
-            "attachment-1", "broken.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "attachment", str(self.temp_root / "broken.docx"), 12,
-            extraction_status="extraction_failed", extraction_error="invalid docx",
+            "attachment-1",
+            "broken.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "attachment",
+            str(self.temp_root / "broken.docx"),
+            12,
+            extraction_status="extraction_failed",
+            extraction_error="invalid docx",
         )
         self.attach_storage_result(agent, [broken])
 
@@ -251,7 +290,9 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(completed)
         row = self.db.get_email("m1")
         self.assertEqual(row["status"], "draft_ready")
-        self.assertIn("attachment_processing_error", self.db.parse_decision_trace(row)["blocking_reasons"])
+        self.assertIn(
+            "attachment_processing_error", self.db.parse_decision_trace(row)["blocking_reasons"]
+        )
         agent.sender.send_reply.assert_not_called()
 
     async def test_retrieval_query_includes_extracted_attachment_text(self):
@@ -279,21 +320,27 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
         agent.retriever = EmptyRetriever()
         agent.kb = agent.retriever
         sensitive = StoredAttachment(
-            "attachment-1", "diagnosis.txt", "text/plain", "attachment",
-            str(self.temp_root / "diagnosis.txt"), 64,
+            "attachment-1",
+            "diagnosis.txt",
+            "text/plain",
+            "attachment",
+            str(self.temp_root / "diagnosis.txt"),
+            64,
             extracted_text="secret_token_ABC123 link state disconnected",
             extraction_status="extracted",
         )
         self.attach_storage_result(agent, [sensitive])
         agent.web_search = SimpleNamespace(
             available=True,
-            search=Mock(return_value=[
-                SimpleNamespace(
-                    title="Switch troubleshooting",
-                    snippet="Check Ethernet cable and link light.",
-                    url="https://example.com/switch-guide",
-                )
-            ]),
+            search=Mock(
+                return_value=[
+                    SimpleNamespace(
+                        title="Switch troubleshooting",
+                        snippet="Check Ethernet cable and link light.",
+                        url="https://example.com/switch-guide",
+                    )
+                ]
+            ),
         )
         agent.web_search_config = {
             "allowed_intents": ["网络连接"],
@@ -307,7 +354,11 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("secret_token_ABC123", local_query.text)
         self.assertNotIn("secret_token_ABC123", web_query)
         self.assertNotIn("link state disconnected", web_query)
-        self.assertIn("diagnosis", web_query)
+        self.assertIn("diagnosis", local_query.keywords)
+        self.assertNotIn("diagnosis", web_query)
+        trace = self.db.parse_retrieval_trace(self.db.get_email("m1"))
+        self.assertEqual(trace["query"], web_query)
+        self.assertNotIn("diagnosis", str(trace))
 
     async def test_visual_risk_signals_escalate_before_reply_generation(self):
         observation = MultimodalObservation(
@@ -340,7 +391,9 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
         agent.sender.send_reply.assert_not_called()
 
     def test_full_auto_blocks_send_when_media_analysis_failed(self):
-        agent = self.agent(MultimodalObservation(errors=["多模态分析失败：timeout"]), mode="full_auto")
+        agent = self.agent(
+            MultimodalObservation(errors=["多模态分析失败：timeout"]), mode="full_auto"
+        )
 
         self.assertFalse(
             agent._can_auto_send(
@@ -392,13 +445,15 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
         agent.kb = agent.retriever
         agent.web_search = SimpleNamespace(
             available=True,
-            search=Mock(return_value=[
-                SimpleNamespace(
-                    title="Switch troubleshooting",
-                    snippet="Check Ethernet cable, link light, and upstream router.",
-                    url="https://example.com/switch-guide",
-                )
-            ]),
+            search=Mock(
+                return_value=[
+                    SimpleNamespace(
+                        title="Switch troubleshooting",
+                        snippet="Check Ethernet cable, link light, and upstream router.",
+                        url="https://example.com/switch-guide",
+                    )
+                ]
+            ),
         )
         agent.web_search_config = {
             "allowed_intents": ["网络连接"],
@@ -426,12 +481,18 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
             confidence=0.92,
         )
         agent = self.agent(observation, mode="full_auto")
-        agent.product_index = SimpleNamespace(find=Mock(return_value=[
-            ProductRecord(
-                model="GS105", management_type="managed",
-                ports=["5 Gigabit RJ45"], source="products.vector.json",
+        agent.product_index = SimpleNamespace(
+            find=Mock(
+                return_value=[
+                    ProductRecord(
+                        model="GS105",
+                        management_type="managed",
+                        ports=["5 Gigabit RJ45"],
+                        source="products.vector.json",
+                    )
+                ]
             )
-        ]))
+        )
 
         completed = await agent._process_email_async(self.email())
 

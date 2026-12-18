@@ -1,9 +1,11 @@
 """命令行入口。"""
+
 import json
 import sys
 
 from email_agent.application.email_service import EmailAgent, usage
 from email_agent.application.evaluation_service import RetrievalEvaluator
+from email_agent.application.knowledge_service import KnowledgeService
 from email_agent.domain.models import RetrievalQuery
 from email_agent.paths import get_project_paths
 
@@ -11,27 +13,62 @@ from email_agent.paths import get_project_paths
 def main(args=None) -> int:
     agent = EmailAgent()
     args = list(sys.argv[1:] if args is None else args)
+    # 无参数启动会实际处理一轮邮件。只检查邮箱连接时应显式传入 test。
     command = args[0] if args else "once"
     try:
-        if command == "once": agent.run_once()
-        elif command == "forever": agent.run_forever()
-        elif command == "test": agent.test_connection()
-        elif command == "drafts": agent.list_drafts()
-        elif command == "review" and len(args) == 2: agent.review_draft(args[1])
-        elif command == "edit" and len(args) == 3: agent.edit_draft(args[1], args[2])
-        elif command == "approve" and len(args) == 2: agent.approve_draft(args[1])
+        if command == "once":
+            agent.run_once()
+        elif command == "forever":
+            agent.run_forever()
+        # monitor 会执行告警检查并可能发送通知，monitor-status 只读取当前概况。
+        elif command == "monitor":
+            print(json.dumps(agent.monitoring.run_once(), ensure_ascii=False, indent=2))
+        elif command == "monitor-status":
+            print(json.dumps(agent.monitoring.summary(), ensure_ascii=False, indent=2))
+        elif command == "test-alert":
+            result = agent.monitoring.send_test_notification()
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("ok") else 1
+        elif command == "test":
+            agent.test_connection()
+        elif command == "drafts":
+            agent.list_drafts()
+        elif command == "review" and len(args) == 2:
+            agent.review_draft(args[1])
+        elif command == "edit" and len(args) == 3:
+            agent.edit_draft(args[1], args[2])
+        elif command == "approve" and len(args) == 2:
+            agent.approve_draft(args[1])
         elif command == "reject" and len(args) >= 2:
             agent.reject_draft(args[1], " ".join(args[2:]) or "人工拒绝")
-        elif command == "stats": agent.show_stats()
-        elif command == "install-task": agent.install_task()
-        elif command == "remove-task": agent.remove_task()
-        elif command == "install-web-task": agent.install_web_task()
-        elif command == "remove-web-task": agent.remove_web_task()
+        elif command == "stats":
+            agent.show_stats()
+        elif command == "install-task":
+            agent.install_task()
+        elif command == "remove-task":
+            agent.remove_task()
+        elif command == "install-web-task":
+            agent.install_web_task()
+        elif command == "remove-web-task":
+            agent.remove_web_task()
         elif command == "rag-build":
-            stats = agent.retriever.rebuild()
-            print(json.dumps({"entries": stats.entries, "sources": stats.sources,
-                              "errors": stats.errors,
-                              "index": agent.retriever.get_stats()}, ensure_ascii=False, indent=2))
+            stats = KnowledgeService(
+                agent.retriever.knowledge_dir,
+                agent.retriever,
+                health_reporter=agent.health_reporter,
+            ).rebuild()
+            print(
+                json.dumps(
+                    {
+                        "entries": stats.entries,
+                        "sources": stats.sources,
+                        "errors": stats.errors,
+                        "index": agent.retriever.get_stats(),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
         elif command == "rag-search" and len(args) >= 2:
             hits = agent.retriever.retrieve(RetrievalQuery(" ".join(args[1:])), agent.top_k)
             for hit in hits:
@@ -39,6 +76,7 @@ def main(args=None) -> int:
         elif command == "rag-eval":
             evaluator = RetrievalEvaluator(agent.retriever)
             path = get_project_paths().data / "rag_evaluation.jsonl"
+            # 评测问题由知识条目自动生成，用来检查检索能否找回原始来源。
             cases = evaluator.save_cases(path, 100)
             print(json.dumps(evaluator.evaluate(cases), ensure_ascii=False, indent=2))
         else:

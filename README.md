@@ -1,8 +1,10 @@
 # 火翼邮件 AI Agent
 
-一个面向技术售后场景的本地邮件智能处理系统。系统通过 IMAP 收取邮件，使用大语言模型完成技术分类和风险判断，从本地知识库检索相关资料，并根据运行模式生成待审核草稿或发送低风险技术回复。
+一个面向技术售后场景的本地邮件智能处理系统。系统通过 IMAP 收取最近 30 天的客户邮件，使用大语言模型完成技术分类和风险判断，从本地知识库检索相关资料，并根据运行模式生成待审核草稿或发送低风险技术回复。
 
-项目提供命令行和本机 Web 审核工作台，支持邮件审核、草稿编辑、批准发送、拒绝、知识文件管理以及 Windows 定时任务。
+项目提供命令行和本机 Vue Web 审核工作台，使用 SQLite 保存邮件、任务、审核和投递记录，支持邮件审核、草稿编辑、批准发送、拒绝、知识文件管理以及 Windows 定时任务。
+
+[快速启动](docs/QUICKSTART.md) · [项目结构](#项目结构) · [前端开发](frontend/README.md) · [售后知识库模板](docs/templates/售后问题问答知识库模板.md)
 
 ## 功能特性
 
@@ -12,7 +14,7 @@
 - AI 意图分类、摘要、关键词、情绪、紧急程度和人工介入判断。
 - 区分技术问题与订单、报价、物流、退款等业务问题。
 - 从本地知识文件中检索型号、中文术语和技术说明。
-- 可选 DeepSeek 多模态识别，结合附件图片、正文内嵌图片和视频关键帧辅助判断售后问题。
+- DeepSeek 多模态识别，结合附件图片、正文内嵌图片和视频关键帧辅助判断售后问题。
 - 保存并提取普通附件内容，支持 PDF、DOCX、XLSX、CSV/TXT 的受限文本提取。
 - 从产品资料建立结构化产品索引，辅助匹配型号、端口、PoE、版本和管理/非管理类型。
 - Web 邮件详情展示处理决策、阻断原因、附件清单、附件提取状态和下载入口。
@@ -20,23 +22,31 @@
 - 全自动模式下仅允许配置中的低风险技术类型直接回复。
 - SMTP 投递前先写入 SQLite 投递账本；发送前明确失败可重试，发送结果不明时停止自动重发并等待人工确认。
 - 提供异常处理中心，支持查看重试、死信和待确认发送任务，并审计人工重试、转交、确认与授权重发。
+- 提供运行监控中心，持续检测收信、AI 服务、SMTP、死信、知识库重建和 API 额度异常，并通过钉钉机器人发送触发、提醒和恢复通知。
 - 提供本机 Web 审核工作台和 CSRF 防护。
 - 支持知识文件上传、解析校验、失败回滚、删除和索引重建。
 - 支持 Windows 邮件轮询计划任务和 Web 登录自启。
-- 内置 BM25、型号精确召回、DashScope 向量召回、RRF 融合和 CPU 本地重排。
+- 内置 BM25、型号精确召回、DashScope 向量召回和 RRF 融合，并支持可选的本地重排模型。
 
 ## 安全边界
 
-- 默认使用 `semi_auto` 半自动模式，不会直接发送 AI 草稿。
-- 业务问题、高风险操作、信息不足和无法确定的问题转人工处理。
-- 系统不会自动承诺退款、赔偿、费用或未经确认的处理时效。
+- 默认使用 `semi_auto` 半自动模式，AI 生成的草稿需人工批准。工作台保存的模式优先于配置文件。常驻收件进程在每轮轮询和生成回复后重新读取模式，读取失败或值无效时按半自动处理。
+- 运行目录与邮箱账号绑定。切换账号时请使用独立的 `EMAIL_AGENT_RUNTIME_ROOT`，避免旧任务被新账号领取或标记已读。旧库存在不同账号的任务或游标时，程序会停止启动并提示检查目录。
+- 收信时检查 From 与 Reply-To，多个候选地址、格式错误、地址冲突或不支持的国际化地址均转人工。工作台审批和授权重发会从原始邮件复核地址。历史原件缺失、摘要不符或存在冲突时，请在原邮箱中核对原件及已发送记录。
+- 审核页面用草稿版本识别过期操作。进入准备发送或发送中后，不可编辑、拒绝或删除。详情展示投递时保存的正文。若另一窗口已处理该草稿，请先保留必要的修改，再刷新页面。
+- 自动投递在提交 SMTP 前再次核对工作台设置。切回半自动会拦截尚未登记为 `sending` 的自动回复，正文保留为待审核草稿。此时仍可人工批准发送。已进入发送阶段的邮件无法通过切换模式撤回。
+- 主题或正文同时包含技术问题和退款、订单、固件升级等诉求时，命中规则后整封邮件转人工。无法解析意图时也转人工。
+- 低风险技术问题可继续检索和起草。只有模型明确返回布尔值 `needs_human=false` 才有资格自动发送。译文、附件提取文本、图片识别内容或生成的回复命中风险规则时，草稿需人工审核。中英文规则无法覆盖所有语言和表述。
+- 不得自动承诺退款、赔偿、费用或未经确认的处理时效。
 - 涉及升级、重置、清除数据、断电拆机或安全风险时应由人工复核。
 - 多模态识别发现烧毁、进水、裸线、拆机、电源异常等风险信号时转人工处理。
-- 附件处理或提取失败不会丢失邮件，但会阻止全自动发送并生成待审核草稿。
+- 逐份检查附件提取文本。遇到空文本、未支持格式、解析失败、内容截断或上下文超过限额时阻止自动发送。模型分类不明确、风险字段缺失或回复重试后仍不完整时，不会自动投递。
 - 附件提取正文只用于本地知识检索和回复生成，不会直接发送给博查 Web Search。
+- 博查只用于本地知识证据不足的低风险通用技术问题；搜索结果仍需通过风险、置信度和自动发送规则。
 - 图片识别出的管理/非管理类型与产品索引冲突时阻止自动发送。
-- Web 服务仅监听 `127.0.0.1:8765`，默认不向局域网或公网开放。
-- 邮箱密码、AI API Key 和多模态 API Key 应存放在 `.env` 或系统环境变量中，不要写入源码或提交到版本库。
+- Web 服务监听所有本机 IPv4 接口（`0.0.0.0:8765`）；仅在可信局域网放行防火墙，不配置公网端口映射，调试模式保持关闭。
+- Web 首次使用时创建本机管理员，浏览器会话和修改类请求分别受持久化会话、CSRF 校验保护。
+- 邮箱密码、AI API Key、多模态 API Key、博查 API Key、钉钉 Webhook 和加签密钥应存放在 `.env` 或系统环境变量中，不要写入源码或提交到版本库。
 
 ## 运行环境
 
@@ -44,6 +54,7 @@
 - Windows 10/11（Windows 自动任务功能仅支持 Windows）
 - 支持 IMAP 和 SMTP 的邮箱账号
 - OpenAI、Claude 或 DeepSeek API
+- Node.js 18 或 20 及以上版本（用于前端开发和构建）
 
 ## 快速开始
 
@@ -74,11 +85,16 @@ MAIL_PASSWORD=your-client-specific-password
 AI_API_KEY=your-ai-api-key
 EMBEDDING_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 EMBEDDING_API_KEY=your-dashscope-api-key
-EMBEDDING_MODEL=text-embedding-v3
+EMBEDDING_MODEL=qwen3.7-text-embedding
 MULTIMODAL_API_KEY=your-deepseek-vision-api-key
+BOCHA_API_KEY=your-bocha-api-key
+DINGTALK_WEBHOOK_URL=
+DINGTALK_SECRET=
 ```
 
 `MAIL_PASSWORD` 应使用邮箱服务商生成的客户端专用密码，而不是网页登录密码。
+
+只有 `MAIL_ACCOUNT`、`MAIL_PASSWORD` 和 `AI_API_KEY` 是启动必需项。`MULTIMODAL_API_KEY` 为空时复用 `AI_API_KEY`；Embedding、博查搜索和外部 API 访问所需变量按实际启用的功能填写。浏览器登录不需要配置 `EMAIL_AGENT_API_TOKEN`，该令牌仅供 MCPilot 等外部程序通过 Bearer Token 调用 API。
 
 系统环境变量的优先级高于 `.env`。也可以在 PowerShell 中临时设置：
 
@@ -95,12 +111,14 @@ $env:AI_API_KEY="your-ai-api-key"
 - `mail`：IMAP/SMTP 地址、端口和轮询间隔。
 - `ai`：模型提供商、API 地址、模型名称和生成参数。
 - `rag`：检索模式、返回数量和切块参数。
+- `web_search`：博查搜索回退、超时、结果数量和允许使用的低风险意图。
 - `multimodal`：DeepSeek 图片识别、媒体数量限制、图片/视频大小限制和视频关键帧数量。
 - `attachments`：普通附件数量、大小和提取文本长度限制。
 - `product_index`：从知识库构建结构化产品事实索引。
 - `workflow`：半自动或全自动模式、草稿目录和自动回复类型。
 - `database`：SQLite 数据库路径。
-- `processing`：批量大小、并发数、最大尝试次数、重试间隔、任务租约、SMTP 超时和原始邮件保留时间。
+- `processing`：邮件时间范围、批量大小、并发数、最大尝试次数、重试间隔、任务租约、SMTP 超时和原始邮件保留时间。
+- `monitoring`：检查间隔、告警阈值、提醒/恢复策略、事件保留时间和钉钉发送参数。
 
 建议首次运行保持：
 
@@ -117,9 +135,10 @@ rag:
   top_k: 5
   chunk_size: 900
   chunk_overlap: 120
-  min_confidence: 0.75
+  min_confidence: 0.65
 
 processing:
+  mail_lookback_days: 30
   max_concurrent: 3
   batch_size: 20
   max_attempts: 3
@@ -129,11 +148,13 @@ processing:
   spool_retention_days: 30
 ```
 
-原始邮件保存在 `data/inbox_spool/`。已生成草稿、已转人工或已发送的任务在超过 `spool_retention_days` 后清理原始文件；待处理、重试、死信和待确认发送任务不会因保留期到期而删除。
+系统按 `mail_lookback_days` 控制处理范围，默认为滚动 30 天。收件时间优先使用 IMAP 的 INTERNALDATE，其次读取邮件头时间，统一换算为本机时间。首次处理时间另存为 `first_processed_at`。历史工单不会因升级重写原有日期。超过期限的邮件记为 `skipped_stale`，日期无法判断时仍继续处理。
 
-`hybrid` 已内置 BM25、型号精确召回、DashScope 向量召回、RRF 融合和 CPU 本地重排。Embedding 不可用时自动降级为 BM25，低置信度结果转人工。使用可直接调用百炼 API 的 `EMBEDDING_API_KEY` 后运行 `python main.py rag-build` 构建增量向量索引。
+原始邮件保存在 `data/inbox_spool/`。待审核草稿、未办结的转人工邮件、待处理、重试、死信和待确认投递的原件均保留。已发送、已拒绝、跳过自身或过期邮件的原件在超过 `spool_retention_days` 后可清理。对未办结工单需要另行关注磁盘占用。
 
-DeepSeek 多模态默认关闭。确认 API Key、费用和人工审核流程后，可启用：
+`hybrid` 已内置 BM25、型号精确召回、DashScope 向量召回和 RRF 融合，可按需启用本地重排。Embedding 不可用时自动降级为 BM25，低置信度结果转人工。使用可直接调用百炼 API 的 `EMBEDDING_API_KEY` 后运行 `python main.py rag-build` 构建增量向量索引。
+
+当前 `config.yaml` 已启用 DeepSeek 多模态。投入实际邮箱处理前，请确认 API Key、模型权限、费用和人工审核流程：
 
 ```yaml
 multimodal:
@@ -147,9 +168,15 @@ multimodal:
 
 多模态识别会优先读取交换机标签上的型号、设备 ID、端口组成、Ver/版本、管理型或非管理型标识以及标签原文。这些字段会参与知识库匹配，并在 Web 邮件详情中展示。多模态识别失败时，半自动模式仍会生成待审核草稿并记录错误；全自动模式下如果邮件含媒体且识别失败或识别到风险信号，不会直接发送。低风险技术问题不会因为带附件或图片而自动转人工。
 
-普通附件默认保存到 `data/attachments/`，并对 `.pdf`、`.docx`、`.xlsx`、`.csv`、`.txt` 提取有限文本。压缩包等归档文件只保存元数据，不自动解压。提取出的文本会参与本地知识库匹配和回复生成；如果需要使用博查补充通用参考，系统会排除附件正文，避免把客户文件内容发送给外部搜索服务。
+普通附件默认保存到 `data/attachments/`，并对 `.pdf`、`.docx`、`.xlsx`、`.csv`、`.txt` 提取有限文本。压缩包等归档文件只保存元数据，不自动解压。提取出的文本会参与本地知识库匹配和回复生成。
+
+博查的搜索词单独构造。系统从邮件主题、正文、译文和图片识别出的型号中提取允许的网络技术词、产品型号及版本号。附件名称及正文、图片原文、设备编号、客户联系方式和产品库补充内容不作为搜索字段。没有可用技术词时跳过联网检索。外搜记录保留实际查询词，来源链接去除查询参数和片段。陌生型号可能被过滤，依赖链接参数的网页可能无法直接定位原文。此规则仅适用于博查搜索，AI 翻译、图片分析、回复生成和本地检索仍使用各自所需的上下文。
 
 产品索引默认启用，会从 `knowledge/结构化数据/products.json`、`products.vector.json` 以及型号 Markdown 文件中提取型号、端口、PoE、版本和管理类型。它只补充现有 RAG，不替代知识库检索；当图片标签识别结果与产品索引存在管理/非管理冲突时，系统会阻止自动发送并在处理决策里记录 `product_conflict`。
+
+博查搜索需要配置 `BOCHA_API_KEY`。仅在本地知识证据不足且问题属于允许的技术类别时，才可补充通用参考。系统过滤技术主题无关或产品型号冲突的搜索结果。默认 `web_search.auto_send_low_risk: false`，使用外搜的回复即使在全自动模式也须人工审核。
+
+生成回复时只加载同一客户、同一邮件回复链上的上下文。客服回复以投递账本中已确认接受的正文为准，排除未发送草稿和被拒绝的旧版本。资料发生变化时，收信进程会刷新本地知识及产品索引，已失效的向量片段不能继续参与召回。向量服务恢复后仍需成功重建索引才能恢复新资料的向量检索。
 
 ### 4. 检查邮箱连接
 
@@ -159,7 +186,67 @@ python main.py test
 
 该命令检查 IMAP 连接，不会自动发送测试邮件。
 
-### 5. 处理一次邮件
+### 5. 启动 Web 审核工作台
+
+Windows 推荐直接双击根目录的 `start.bat`，也可以在 PowerShell 中运行：
+
+```powershell
+.\start.bat
+```
+
+新版启动器会按以下顺序启动当前项目：
+
+1. 优先使用 `EMAIL_AGENT_PYTHON`，其次使用项目 `.venv`，最后使用系统 Python；
+2. 检查 Python 依赖，缺失时按 `requirements.txt` 安装；
+3. 当前端源码比构建产物更新时，自动使用 Vite 重建前端；
+4. 如果目标端口运行的是本项目旧进程，先停止旧进程再启动当前版本；
+5. 输出实际 Web 地址并在前台运行，按 `Ctrl+C` 停止。
+
+`start.bat` 只负责 Web 工作台。持续收取邮件请另行运行 `python main.py forever`，或按“Windows 后台运行”一节安装邮件轮询计划任务。
+
+默认访问地址：
+
+[http://127.0.0.1:8765](http://127.0.0.1:8765)
+
+可通过环境变量更换端口：
+
+```powershell
+$env:WEB_PORT="8877"
+.\start.bat
+```
+
+首次打开页面时，系统会要求创建本机管理员。用户名为 3-64 位字母、数字、点、横线或下划线；密码至少 12 位，并包含大小写字母、数字和符号中的至少三类。连续登录失败 5 次会锁定 15 分钟。
+
+不使用一键启动器时，可手动启动已经构建好的 Web 应用：
+
+```powershell
+python web_app.py
+```
+
+### 局域网设备访问
+
+Web 启动入口已监听 `0.0.0.0`，其他设备应访问运行主机的实际 IPv4 地址，例如 `http://192.168.1.100:8765`。`0.0.0.0` 是监听设置，不能作为客户端访问地址；`EMAIL_AGENT_BASE_URL` 不控制监听地址。
+
+1. 先在本机打开 `http://127.0.0.1:8765` 完成管理员初始化，再向局域网开放。当前系统只有一个管理员，不包含多用户权限隔离。
+2. 在运行主机用 `ipconfig` 查看正在使用的网卡 IPv4 地址，建议在路由器中保留该地址。
+3. 仅当办公网络可信时，将 Windows 网络类型设为“专用/私人”或使用公司“域网络”。在管理员 PowerShell 中添加限定来源的规则：
+
+```powershell
+New-NetFirewallRule `
+  -DisplayName "Email AI Agent LAN 8765" `
+  -Direction Inbound -Action Allow `
+  -Protocol TCP -LocalPort 8765 `
+  -Profile Private,Domain -RemoteAddress LocalSubnet
+```
+
+该规则不会放行“公用网络”。不要关闭整台电脑的防火墙；如果使用自定义端口，规则和访问地址都要使用实际端口。多网卡主机可进一步用 `-InterfaceAlias` 或指定远端网段缩小范围。已存在同名规则时先检查其端口、来源和网络类型，不要重复创建。
+
+4. 重启 Web 工作台后，其他设备打开 `http://主机IPv4:8765`，使用已有管理员账号登录；不要在其他设备输入 `127.0.0.1`。
+5. 若无法访问，在另一台 Windows 电脑运行 `Test-NetConnection 主机IPv4 -Port 8765`，检查网络互通、防火墙和 Wi-Fi 设备隔离。只做端口连通检查不需要邮箱凭据。
+
+短期内网联调可使用现有启动器；长期部署应使用适合 Windows 的 WSGI 服务（例如 Waitress），并配置 HTTPS。HTTP 不加密密码、会话和邮件内容。不要把当前开发服务器直接映射到公网。需要恢复仅本机访问时，把 `web_app.py` 中的 `host` 改回 `127.0.0.1`，重启服务并停用对应防火墙规则。
+
+### 6. 处理一次邮件
 
 ```powershell
 python main.py once
@@ -171,20 +258,12 @@ python main.py once
 python main.py
 ```
 
-### 6. 启动 Web 审核工作台
-
-```powershell
-python web_app.py
-```
-
-浏览器访问：
-
-[http://127.0.0.1:8765](http://127.0.0.1:8765)
+### Web 工作台功能
 
 Web 工作台支持：
 
 - 查看待审核、转人工、已发送和全部邮件；
-- 搜索邮件；
+- 按主题、发件人、意图或正文搜索邮件。总数统计全部匹配记录，每页最多 100 封。同秒入库的邮件按入库顺序倒序显示。
 - 查看客户原始邮件和 AI 草稿；
 - 查看图片/视频识别、处理决策、普通附件和附件提取状态；
 - 编辑、批准或拒绝草稿；
@@ -193,6 +272,7 @@ Web 工作台支持：
 - 删除无效邮件及其草稿；
 - 上传和删除知识文件；
 - 切换半自动和全自动模式。
+- 查看运行健康状态、当前告警与历史记录，确认正在处理的告警，并测试钉钉通知通道。
 
 ## CLI 命令
 
@@ -207,6 +287,9 @@ Web 工作台支持：
 | `python main.py approve ID` | 批准并发送指定草稿 |
 | `python main.py reject ID [原因]` | 拒绝指定草稿 |
 | `python main.py stats` | 查看各状态邮件数量 |
+| `python main.py monitor` | 立即执行一次监控规则检查并投递待发送通知 |
+| `python main.py monitor-status` | 查看当前告警、任务心跳和钉钉通道状态 |
+| `python main.py test-alert` | 向已配置的钉钉机器人发送一条测试通知 |
 | `python main.py rag-build` | 增量构建知识向量索引 |
 | `python main.py rag-search 查询` | 调试检索命中、来源和置信度 |
 | `python main.py rag-eval` | 计算 Hit@1、Hit@3、MRR 和来源命中率 |
@@ -219,28 +302,45 @@ Web 工作台支持：
 
 ## Windows 后台运行
 
-### 邮件轮询计划任务
+### 邮件轮询与监控计划任务
 
 ```powershell
 python main.py install-task
 ```
 
-该命令安装名为 `EmailAIAgentSemiAuto` 的计划任务，每 5 分钟使用 `pythonw.exe` 调用根目录 `main.py once`。任务会明确设置项目根目录为工作目录，适合无控制台后台运行。
+该命令安装两个相互独立的计划任务，默认均每 5 分钟运行一次：
+
+- `EmailAIAgentSemiAuto`：使用 `pythonw.exe` 调用根目录 `main.py once`，负责收信和处理邮件；
+- `EmailAIAgentMonitor`：使用 `pythonw.exe` 调用根目录 `main.py monitor`，负责规则检查和钉钉通知。
+
+两项任务都会明确设置项目根目录为工作目录，隐藏运行，错过计划后尽快补跑，并忽略同一任务的重叠实例。监控任务比邮件任务错开 2 分钟，减少同时争用 SQLite 和网络资源。监控任务独立于邮件轮询，因此一次收信进程异常退出后，后续监控仍能发现长时间未成功轮询。
 
 每次轮询的执行顺序如下：
 
-1. 读取邮箱 `UIDVALIDITY` 和上次扫描 UID，增量发现尚未入账的邮件；
-2. 将原始邮件原子保存到 `data/inbox_spool/`，并在 SQLite 中创建待处理任务；
-3. 恢复租约过期的任务，再按 `processing.max_concurrent` 从本地暂存区并发处理；
-4. 明确的临时错误按配置退避重试，超过最大尝试次数后进入死信；
-5. 草稿、转人工、已发送或死信任务才同步 IMAP 已读状态；邮箱暂时不可用时，本地已入账任务仍可继续处理；
+1. 读取工作台保存的模式并恢复租约过期的任务。
+2. 根据邮箱 `UIDVALIDITY` 和上次扫描 UID 增量发现新邮件，原文原子保存到 `data/inbox_spool/` 后在 SQLite 中登记任务。
+3. 按 `processing.max_concurrent` 从本地暂存区并发处理任务。邮箱暂时不可用时，本地已入账任务仍可继续处理。
+4. 明确的临时错误按配置退避重试，超过最大尝试次数后进入死信。
+5. 草稿、转人工、已发送和超期跳过的任务才同步 IMAP 已读状态。未解决的死信保留原有已读状态。
 6. SMTP 进入发送阶段后若结果不明，任务进入“待确认发送”，系统不会自动再次发送。
+
+已回复的原邮件再次到达时，相应任务记为 `duplicate`，不会生成新的投递记录。历史补收任务可设置 `seen_hold=1` 保留原有已读标记，后续正常收件不受影响。邮件列表中的“历史补核”显示已从历史异常恢复、仍待人工核实的工单。待确认发送的任务即使转交人工，也会在核实前继续显示在异常处理中心。
+
+运行库保存的原件位置使用暂存目录内的相对路径。切换运行目录时请同步复制原件。旧绝对路径只有在新目录内能够找到对应原件并且摘要一致时才会重定位。清理错误会保留引用和日志，不会阻止下一轮收信。
+
+单封拉取失败时，系统将补拉记录和游标一起写入数据库，再处理其他邮件。补拉与已读写回分别按 1、5、30、60 分钟退避，后续每小时重试。断线时在下一轮重新连接。补拉仅针对相同账号、文件夹和 UIDVALIDITY，每轮最多处理一批新邮件及批量上限四分之一的补拉任务，补拉名额至少为 1。已读回写每轮最多 20 条。
+
+后台只在有空闲处理能力时领取下一封邮件，每轮最多领取 `processing.batch_size` 封。每次领取都有独立凭证。异步处理期间，每经过三分之一的租期尝试续租。凭证过期或被其他进程接管后，旧任务不能改写邮件、安排重试或创建投递。
+
+准备投递（`send_prepared`）时独立计时，时限取自 `processing.lease_seconds`，默认 600 秒。准备超时且尚未提交 SMTP 的邮件，会在提交前检查或超时后的下一轮轮询中恢复为待审核草稿。若已记录登录失败但程序在安排重试前退出，系统从失败时间再等待一个完整时限后恢复。恢复时保留已保存的人工编辑内容，不自动补发。若原邮件已删除或已办结，关联任务转入死信，供人工核对。
 
 查看状态：
 
 ```powershell
 Get-ScheduledTask -TaskName "EmailAIAgentSemiAuto"
 Get-ScheduledTaskInfo -TaskName "EmailAIAgentSemiAuto"
+Get-ScheduledTask -TaskName "EmailAIAgentMonitor"
+Get-ScheduledTaskInfo -TaskName "EmailAIAgentMonitor"
 ```
 
 `LastTaskResult` 为 `0` 表示最近一次执行成功。若为非零值，请检查 `logs/email_agent.log`，并确认任务 Action 中：
@@ -255,6 +355,8 @@ Get-ScheduledTaskInfo -TaskName "EmailAIAgentSemiAuto"
 python main.py remove-task
 ```
 
+该命令会同时删除邮件轮询和运行监控任务。
+
 ### Web 工作台登录自启
 
 ```powershell
@@ -268,6 +370,50 @@ python main.py install-web-task
 ```powershell
 python main.py remove-web-task
 ```
+
+## 运行监控与钉钉告警
+
+### 配置钉钉机器人
+
+1. 在需要接收告警的钉钉群中添加“自定义机器人”；
+2. 选择合适的安全设置。建议开启“加签”，并妥善保存机器人提供的 Webhook 和加签密钥；
+3. 将 Webhook 写入本机 `.env` 的 `DINGTALK_WEBHOOK_URL`；开启加签时，再填写 `DINGTALK_SECRET`；
+4. 重启 Web 服务或计划任务进程，使新环境变量生效；
+5. 执行 `python main.py test-alert`，或在 Web 工作台“运行监控”页面点击测试通知。
+
+不要把真实 Webhook 或加签密钥写入 `config.yaml`、日志、截图、工单或版本库。未配置 Webhook 时，监控规则和 Web 页面仍可正常使用，通知会保留在 SQLite 中等待通道配置完成。
+
+### 默认告警规则
+
+监控逐条领取通知并在提交前复查最新状态。已失效或过期的通知标记为 `suppressed`，保留审计且停止补发。如果提交后进程退出导致结果无法确定，系统保留失败记录并停止队列自动重试。
+
+默认值位于 `config.yaml` 的 `monitoring` 段：
+
+将 `monitoring.enabled` 设为 `false` 会停止规则评估和通知投递；仅需暂时关闭钉钉时，可将 `monitoring.dingtalk.enabled` 设为 `false`。关闭期间不会删除已有告警和历史记录。
+
+| 规则 | 默认触发条件 |
+| --- | --- |
+| IMAP 连续失败 | 连续失败 3 次 |
+| 邮件轮询停滞 | 15 分钟没有成功轮询 |
+| AI 服务失败率 | 30 分钟内至少 5 次调用，失败率达到 50% |
+| API 鉴权或额度 | 发现鉴权、权限或额度耗尽错误 |
+| SMTP 待确认 | 至少 1 封且最旧记录已等待 10 分钟 |
+| 死信堆积 | 未处置死信达到 3 条 |
+| 知识库重建 | 最近一次重建失败 |
+
+同一问题首次触发时发送一次告警；问题持续且未确认时，默认每 60 分钟最多提醒一次。人工“确认”表示已经有人接手，只会停止重复提醒，不会把问题标记为恢复。规则连续两次检查正常后，系统才会将告警置为“已恢复”并发送一次恢复通知。
+
+运行详情可在 [http://127.0.0.1:8765/monitoring](http://127.0.0.1:8765/monitoring) 查看。该页面沿用 Web 工作台登录和 CSRF 防护，支持立即检查、查看时间线、确认告警和测试通知。命令行也可使用：
+
+```powershell
+python main.py monitor
+python main.py monitor-status
+python main.py test-alert
+```
+
+健康事件和已完成通知的详细记录默认保留 90 天；告警生命周期记录会继续保留用于审计。监控数据库只保存经过筛选的组件、结果、错误分类、HTTP 状态码和计数，不保存客户邮件正文、附件内容、提示词、原始服务响应、Webhook 或密钥。
+
+监控任务与业务任务位于同一台电脑。它能发现单个邮件任务崩溃、服务失败和数据堆积，但电脑断电、网络完全中断、Windows 计划任务服务停止或整机不可用时，同机监控也无法向钉钉发送通知。生产环境如需覆盖整机故障，应再配置一项来自其他主机或云平台的外部存活探测。
 
 ## 知识库
 
@@ -312,6 +458,10 @@ class KnowledgeRetriever(Protocol):
 email-ai-agent/
 ├─ main.py                         # CLI 兼容启动器
 ├─ web_app.py                      # Web 兼容启动器
+├─ start.bat                       # Windows 推荐 Web 启动入口
+├─ scripts/
+│  ├─ start_web.ps1                # 环境检查、前端构建和服务替换
+│  └─ frontend.bat                 # 两个前端批处理入口共用的安装与构建流程
 ├─ config.yaml                     # 非敏感业务配置
 ├─ requirements.txt
 ├─ src/email_agent/
@@ -320,15 +470,22 @@ email-ai-agent/
 │  ├─ config.py                    # 配置与环境变量加载
 │  ├─ paths.py                     # 项目路径解析
 │  ├─ domain/
+│  │  ├─ mail_jobs.py              # 收件任务和投递记录的状态转换
+│  │  ├─ mail_routing.py           # 业务诉求、高风险操作与回复审核规则
+│  │  ├─ web_query.py              # 提取可用于外部搜索的公开技术词和型号
 │  │  ├─ models.py                 # 领域数据模型
 │  │  └─ repositories.py           # 检索协议和上下文格式化
 │  ├─ application/
 │  │  ├─ delivery_service.py       # 持久化 SMTP 投递与人工确认
 │  │  ├─ email_service.py          # 邮件处理编排
+│  │  ├─ mail_retrieval.py         # 本地证据筛选、产品冲突和外部查询构造
 │  │  ├─ mail_ingestion.py         # UID 增量发现与原始邮件入账
 │  │  ├─ mail_worker.py            # 带租约的持久化任务执行器
 │  │  ├─ review_service.py         # 草稿审核服务
-│  │  └─ knowledge_service.py      # 知识文件管理服务
+│  │  ├─ knowledge_service.py      # 知识文件管理服务
+│  │  ├─ health_reporting.py       # 脱敏运行健康事件上报
+│  │  ├─ alert_engine.py           # 告警规则评估
+│  │  └─ monitoring_service.py     # 告警生命周期与通知编排
 │  ├─ infrastructure/
 │  │  ├─ database.py               # SQLite
 │  │  ├─ mail_fetcher.py           # IMAP
@@ -340,6 +497,9 @@ email-ai-agent/
 │  │  ├─ multimodal.py             # DeepSeek 多模态识别
 │  │  ├─ product_index.py          # 产品型号和结构化事实索引
 │  │  ├─ llm.py                    # AI API
+│  │  ├─ monitoring_store.py       # 监控事件、告警和通知 SQLite 账本
+│  │  ├─ dingtalk.py               # 钉钉机器人通知
+│  │  ├─ windows_tasks.py          # 邮件轮询与监控计划任务
 │  │  └─ knowledge/
 │  │     ├─ loaders.py             # 文档加载
 │  │     ├─ lexical.py             # BM25 与精确检索
@@ -348,14 +508,33 @@ email-ai-agent/
 │  │     └─ factory.py             # 检索器工厂
 │  └─ web/
 │     ├─ app.py                    # Flask 应用工厂
-│     ├─ routes/                   # 邮件、知识、设置 Blueprint
+│     ├─ auth.py                   # 会话、密码和 CSRF 校验
+│     ├─ routes/                   # 分业务维护的 API 路由
 │     └─ dist/                     # Vue 构建产物
 ├─ frontend/                       # Vue 3 + Vite 前端源码
-├─ tests/                          # 隔离测试和 Web 兼容测试
+├─ tests/                          # Python 单元测试和集成测试
+├─ docs/                           # 启动说明、模板和设计记录
 ├─ knowledge/                      # 本地知识文件
 ├─ data/                           # SQLite 运行数据，不提交
 └─ drafts/                         # 待审核草稿，不提交
 ```
+
+### 如何定位业务代码
+
+收信入口是 `main.py`。`mail_ingestion.py` 先落盘原始邮件，再登记任务并推进邮箱游标。`mail_worker.py` 领取任务后调用 `email_service.py`。同步和异步处理共用 `mail_retrieval.py`，由它根据邮件、附件和产品资料筛选本地证据。自动回复规则仍由 `email_service.py` 判断。人工审批经过 `review_service.py`，最终投递由 `delivery_service.py` 记录和执行。
+
+Web 入口是 `web_app.py`。应用工厂 `web/app.py` 注册一个以 `/api` 为前缀的蓝图。新增接口时，先在对应业务文件中定义视图，再在 `frontend/src/api/` 补充客户端调用。若新增业务文件，还要在 `web/routes/api.py` 中导入，确保装载路由。
+
+| 业务 | 后端路由文件 | 主要页面 |
+| --- | --- | --- |
+| 初始化、登录与密码 | [auth.py](src/email_agent/web/routes/auth.py) | Login、Settings |
+| 邮件、附件与审批 | [mail.py](src/email_agent/web/routes/mail.py) | MailList、MailDetail |
+| 知识库与文章编辑 | [knowledge.py](src/email_agent/web/routes/knowledge.py) | Knowledge、KnowledgeEditor |
+| 运行模式与连接测试 | [settings.py](src/email_agent/web/routes/settings.py) | Settings |
+| 任务异常与投递确认 | [operations.py](src/email_agent/web/routes/operations.py) | Operations |
+| 监控、告警与通知 | [monitoring.py](src/email_agent/web/routes/monitoring.py) | Monitoring |
+
+`data/`、`drafts/` 和 `logs/` 存放运行数据。`output/`、`outputs/` 和 `docs/contracts/` 存放本机交付资料。`switch-tester/` 是独立的交换机测试项目。修改邮件系统时，请将格式化和测试限制在下方列出的目录内。
 
 ## 数据与状态
 
@@ -367,6 +546,7 @@ email-ai-agent/
 - 多模态媒体目录：`data/media/`
 - 普通附件目录：`data/attachments/`
 - 原始邮件暂存目录：`data/inbox_spool/`
+- 运行健康事件、任务心跳、告警生命周期和通知投递记录：同一个 `data/emails.db`
 
 常见邮件状态：
 
@@ -379,8 +559,17 @@ email-ai-agent/
 | `rejected` | 人工拒绝发送 |
 | `failed` | 处理失败 |
 | `skipped_self` | 发件人为自身账号，已跳过 |
+| `skipped_stale` | 邮件超过配置的处理时间范围，已跳过 |
 
 SQLite 使用现有 schema 和数据文件，不需要执行破坏性迁移。
+
+从旧目录升级到新目录时，可在 `.env` 中将 `EMAIL_AGENT_RUNTIME_ROOT` 指向旧项目根目录：
+
+```dotenv
+EMAIL_AGENT_RUNTIME_ROOT=D:\email-ai-agent-old
+```
+
+设置后，新版代码和 `config.yaml` 仍从当前项目加载，但会复用旧目录中的 `data/`、`drafts/`、日志和向量索引，因此旧邮件、附件、审核记录和管理员数据会继续可见。同目录覆盖升级不需要设置该变量；切换前应先停止旧版进程，并备份 SQLite 数据库。
 
 持久化任务的关注状态：
 
@@ -392,14 +581,22 @@ SQLite 使用现有 schema 和数据文件，不需要执行破坏性迁移。
 
 授权重发必须填写原因，并创建新的外发 `Message-ID`。系统不会对 `sending` 或 `awaiting_confirmation` 状态自动重发，避免客户收到重复回复。
 
+邮件详情会核对投递账本。发送结果不明时显示“待确认发送”和当次提交的正文，暂停草稿编辑、批准与拒绝。请先到异常处理中心核实。自动发送未收到明确回执时，处理决策记录为 `awaiting_confirmation`，阻断原因为 `smtp_uncertain`。旧记录无需重写。
+
 多模态媒体清单保存在 `processed_emails.media_manifest`，识别结果保存在 `processed_emails.multimodal_trace`。普通附件清单保存在 `processed_emails.attachment_manifest`，处理决策保存在 `processed_emails.decision_trace`。这些数据用于审核追溯和 Web 详情页展示，不会写入知识库索引。
 
 ## 运行测试
 
-项目测试使用 Python 标准库 `unittest`：
+项目测试可直接使用 Python 标准库 `unittest`：
 
 ```powershell
 python -m unittest discover -s tests -v
+```
+
+开发环境安装了 `pytest` 时，也可以使用与持续验证相同的精简输出：
+
+```powershell
+python -m pytest -q -p no:cacheprovider
 ```
 
 编译检查：
@@ -417,7 +614,8 @@ python -m compileall -q src main.py web_app.py tests
 - 知识文件上传、删除和失败回滚；
 - 草稿编辑、可靠批准、SMTP 投递账本、结果不明阻断重发和人工处置审计；
 - 临时 SQLite 数据兼容；
-- Web URL、模板和 CSRF 校验。
+- 监控规则边界、告警去重、通知租约、钉钉错误处理、恢复通知和计划任务；
+- Web URL、模板、认证和 CSRF 校验。
 
 测试不会连接真实邮箱、发送真实邮件或删除真实知识文件。
 
@@ -436,6 +634,31 @@ python -m compileall -q src main.py web_app.py tests
 3. 是否使用客户端专用密码；
 4. `config.yaml` 中服务器地址和端口是否与邮箱服务商一致。
 
+### AI 意图分析连续失败
+
+按以下顺序检查：
+
+1. 确认 `.env` 中的 `AI_API_KEY` 有效，且账户余额、模型权限和请求额度正常；
+2. 确认 `config.yaml` 中 `ai.api_base`、`ai.provider` 和 `ai.model` 属于同一个服务；
+3. 在当前机器上确认能够访问对应 API 地址，并检查是否存在代理、证书或 DNS 问题；
+4. 查看 `logs/email_agent.log` 中首次失败的 HTTP 状态码和错误正文，不要只看后续重试提示；
+5. 修复配置后，在 Web 工作台“异常处理”中对死信选择“重新分析”。
+
+明确的临时错误会按 `processing.retry_delays_seconds` 自动退避重试；达到 `processing.max_attempts` 后进入死信，避免单封异常邮件无限重试。多模态失败还应单独检查 `MULTIMODAL_API_KEY` 和 `multimodal.model`。
+
+### 没有收到钉钉告警
+
+按以下顺序检查：
+
+1. 执行 `python main.py monitor-status`，确认 `dingtalk.configured` 为 `true`；
+2. 执行 `python main.py test-alert`，查看安全错误分类，不要把真实 Webhook 粘贴到日志或工单；
+3. 如果机器人启用了加签，确认 `.env` 中同时填写了 `DINGTALK_SECRET`；
+4. 在 Web 工作台“运行监控”中查看通知通道最近状态；
+5. 查看 `Get-ScheduledTaskInfo -TaskName "EmailAIAgentMonitor"`，确认最近结果为 `0`；
+6. 修改 `.env` 后重启相关进程，避免旧进程继续使用启动时读取的环境变量。
+
+钉钉返回 HTTP 200 但业务 `errcode` 非零时也会记为发送失败，并按配置退避重试。通知失败不会中断收信、AI 处理、草稿生成、SMTP 投递或知识库操作。
+
 ### 邮箱中存在新邮件，但任务没有发现
 
 按以下顺序检查：
@@ -446,21 +669,21 @@ python -m compileall -q src main.py web_app.py tests
 4. 查看 `logs/email_agent.log` 是否出现“开始新一轮邮件检查”；
 5. 如果任务配置异常，重新执行 `python main.py install-task`。
 
-计划任务成功执行时 `LastTaskResult` 应为 `0`。系统按 UID/UIDVALIDITY 记住扫描位置，不依赖未读标记去重。已入账任务可在 IMAP 暂时不可用时继续处理；需要人工关注的任务请在 Web 工作台“异常处理”中查看。
+计划任务成功执行时 `LastTaskResult` 应为 `0`。系统按 UID/UIDVALIDITY 记住扫描位置，不依赖未读标记去重。默认只发现最近 30 天的邮件；需要补处理更早邮件时，应先谨慎调大 `processing.mail_lookback_days`。已入账任务可在 IMAP 暂时不可用时继续处理；需要人工关注的任务请在 Web 工作台“异常处理”中查看。
 
 ### 发送结果不明或任务进入死信
 
 进入 Web 工作台的“异常处理”：
 
-1. `死信` 可在修复配置或知识问题后选择“重新分析”，也可以直接“转人工”；
+1. `死信` 可在核实历史回复及修复异常后选择“重新分析”，也可以转人工。原文无法解析时，系统会在转交时补建工单。原件仍可用时，登录后可在详情中下载原始邮件。
 2. `待确认发送` 应先到邮箱服务商的已发送目录核对；
 3. 已找到原邮件时选择“确认已发送”，该操作不会调用 SMTP；
 4. 只有明确确认原邮件未发送时，才选择“确认未发送并重发”，系统会创建一封新的外发邮件并记录原因；
-5. 无法确认时选择“转人工”，不要反复点击批准或尝试绕过异常中心。
+5. 无法确认时选择“转人工”记录交接原因。待确认投递仍保留在异常中心，核对完成前不要重复发送。
 
 ### 邮件生成草稿但没有自动发送
 
-这是 `semi_auto` 模式的正常行为。请进入 Web 工作台审核，或者使用：
+在 `semi_auto` 模式下，生成草稿后必须人工批准。全自动模式下请查看邮件详情里的阻断原因和备注，检查是否触发了人工审核规则，或发生投递准备超时。核对收件人和正文后，可在 Web 工作台批准，也可以执行以下命令。
 
 ```powershell
 python main.py approve MESSAGE_ID
@@ -471,6 +694,17 @@ python main.py approve MESSAGE_ID
 ### 知识文件上传后没有匹配结果
 
 检查文件是否包含客户邮件中的产品型号、错误代码或明确技术术语。当前默认使用 Hybrid 检索，融合 BM25、型号精确召回和向量召回；Embedding 不可用时会降级为 BM25。还应检查 `rag.min_confidence`，低于阈值的结果不会作为回复依据。
+
+### `start.bat` 启动的不是最新页面
+
+当前启动器会比较 `frontend/src/`、`package.json`、锁文件和 Vite 配置与 `src/email_agent/web/dist/index.html` 的更新时间。如果检测到前端变更，会自动重新构建并替换运行在目标端口上的本项目旧进程。
+
+如果仍看到旧页面：
+
+1. 确认根目录同时存在 `start.bat` 和 `scripts/start_web.ps1`；
+2. 查看启动窗口是否出现前端构建错误，必要时进入 `frontend/` 执行 `npm ci` 和 `npm run build`；
+3. 浏览器执行强制刷新，或清除该地址的缓存后重新登录；
+4. 确认访问的是启动窗口显示的实际地址和端口，而不是旧书签。
 
 ### 端口 8765 被占用
 
@@ -488,7 +722,25 @@ Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" |
 python main.py remove-web-task
 ```
 
-再重新启动或重新安装登录自启。
+新版 `start.bat` 会自动停止占用目标端口的本项目旧服务；如果端口属于其他程序，则会拒绝强行停止并显示进程号。此时可关闭对应程序，或设置其他 `WEB_PORT` 后重新启动。
+
+## 代码格式
+
+Python 采用 4 空格缩进，前端采用 2 空格缩进，建议行宽均为 100。项目根目录的 `.editorconfig`、`ruff.toml` 与 `frontend/.prettierrc.json` 定义具体规则。注释优先说明业务限制、异常处理和设计原因。
+
+在项目根目录运行以下命令。开发工具 Ruff 单独安装，前端工具由 `frontend/package-lock.json` 锁定。
+
+```powershell
+python -m pip install ruff==0.14.10
+python -m ruff check main.py web_app.py src/email_agent tests
+python -m ruff format --check main.py web_app.py src/email_agent tests
+npm --prefix frontend ci
+npm --prefix frontend run format:check
+npm --prefix frontend test
+npm --prefix frontend run build
+```
+
+需要自动排版时，去掉 `ruff format` 命令中的 `--check`，前端执行 `npm --prefix frontend run format`。`src/email_agent/web/dist/` 由构建命令生成，Flask 直接读取该目录。
 
 ## 开发说明
 

@@ -6,8 +6,9 @@ export const knowledgeApi = {
   },
 
   upload(files, onProgress) {
+    // 同一批文件重复使用 files 字段，后端通过 getlist 一次取出全部文件。
     const form = new FormData()
-    files.forEach(file => form.append('files', file.raw || file))
+    files.forEach((file) => form.append('files', file.raw || file))
     return request.post('/knowledge/upload', form, {
       timeout: 120000,
       onUploadProgress: onProgress
@@ -22,6 +23,7 @@ export const knowledgeApi = {
     return request.post('/knowledge/rebuild', null, { timeout: 120000 })
   },
 
+  // 预览只校验内容并生成 Markdown，创建或更新条目时才会写入知识库。
   previewArticle(article) {
     return request.post('/knowledge/articles/preview', article)
   },
@@ -35,6 +37,8 @@ export const knowledgeApi = {
   },
 
   updateArticle(filename, article) {
-    return request.put(`/knowledge/articles/${encodeURIComponent(filename)}`, article, { timeout: 120000 })
+    return request.put(`/knowledge/articles/${encodeURIComponent(filename)}`, article, {
+      timeout: 120000
+    })
   }
 }

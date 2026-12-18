@@ -1,0 +1,213 @@
+"""将邮件及其附件转换成检索条件，统一处理同步和异步入口的知识筛选。"""
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from email_agent.domain.mail_routing import requires_manual_review
+from email_agent.domain.models import MultimodalObservation, ParsedEmail, RetrievalQuery
+from email_agent.domain.repositories import KnowledgeContextFormatter, KnowledgeRetriever
+from email_agent.domain.web_query import public_search_text
+from email_agent.infrastructure.attachment_storage import StoredAttachment
+from email_agent.infrastructure.product_index import (
+    ProductIndex,
+    ProductRecord,
+    detect_product_conflicts,
+    format_product_context,
+)
+
+# 外搜词已经过脱敏。仅归并同一类故障的常用中英文说法，保留 VLAN 等专用术语。
+_TOPICS = (
+    "offline disconnect disconnected disconnection disconnecting connect connected connection connectivity connecting link cable ethernet 离线 掉线 断网 断连 无法连接 连接失败 不通 断开 连接 网线 以太网",
+    "power voltage budget watts watt 供电 电压 功率",
+    "speed bandwidth 速率 带宽",
+    "ports port 网口 端口",
+    "fiber fibre 光口 光模块",
+    "binding 绑定 添加设备",
+    "login 登录",
+    "configuration setup 配置 安装 设置",
+    "firmware 固件版本 版本号",
+    "indicator led blinking 指示灯 闪烁 不亮 亮灯",
+)
+_TOPIC_MAP = {word: group.split()[0] for group in _TOPICS for word in group.split()}
+_GENERIC = set(
+    "switch switches network troubleshooting error failed failure 交换机 网络 故障".split()
+)
+_MODEL = re.compile(r"[a-z][a-z-]*\d{2,4}[a-z]{0,2}")
+
+
+def _web_topics(public_terms: str) -> tuple[set[str], set[str]]:
+    words = set(public_terms.lower().split())
+    models = {term for term in words if term != "rj45" and _MODEL.fullmatch(term)}
+    topics = {_TOPIC_MAP.get(term, term) for term in words - models - _GENERIC}
+    return models, topics
+
+
+@dataclass(frozen=True)
+class MailEvidence:
+    """本地检索结果。外部查询留给调用方根据风险和命中数决定是否使用。"""
+
+    knowledge: str
+    hit_count: int
+    min_confidence: float
+    product_context: str
+    product_conflicts: list[str]
+    web_query: RetrievalQuery
+    trace: dict
+
+
+@dataclass(frozen=True)
+class MailRetrieval:
+    retriever: KnowledgeRetriever
+    extract_identifiers: Callable[[str], list[str]]
+    product_index: ProductIndex | None
+    top_k: int
+    min_confidence: float
+
+    @staticmethod
+    def external_relevance(search_query: str, title: str, snippet: str) -> float:
+        """仅用公开技术词估算主题覆盖率。分值不代表资料真实或适用的概率。"""
+        if requires_manual_review(f"{title}\n{snippet}"):
+            return 0.0
+        requested, topics = _web_topics(search_query)
+        models, found = _web_topics(public_search_text(title, snippet))
+        if requested and models and not requested.intersection(models):
+            return 0.0
+        if topics:
+            return len(topics.intersection(found)) / len(topics)
+        return float(bool(requested.intersection(models)))
+
+    def retrieve(
+        self,
+        email: ParsedEmail,
+        intent: str,
+        translated: dict,
+        observation: MultimodalObservation | None,
+        attachments: list[StoredAttachment],
+        attachment_context: str,
+    ) -> MailEvidence:
+        # 原文和译文一起提取型号，避免翻译时遗漏或改写产品标识。
+        base_text = (
+            f"{email.subject}\n{email.body_text}\n{translated['subject']}\n"
+            f"{translated['body']}\n{' '.join(translated['keywords'])}"
+        )
+        visual_ids = _visual_ids(observation)
+        local_ids = list(
+            dict.fromkeys(
+                self.extract_identifiers(f"{base_text}\n{attachment_context}") + visual_ids
+            )
+        )
+        records = self.product_index.find(local_ids) if self.product_index else []
+        product_context = format_product_context(records)
+        # 图片识别与产品资料冲突时，保留检索依据并将冲突交给自动发送规则处理。
+        conflicts = detect_product_conflicts(records, observation)
+        keywords = tuple(
+            translated["keywords"]
+            + _visual_terms(observation)
+            + _attachment_terms(attachments)
+            + _product_terms(records)
+        )
+        summary = observation.summary if observation else ""
+        local_query = RetrievalQuery(
+            text="\n".join(filter(None, (translated["body"], attachment_context, product_context))),
+            subject=translated["subject"],
+            summary="\n".join(filter(None, (summary, attachment_context, product_context))),
+            intent=intent,
+            keywords=keywords,
+            identifiers=tuple(local_ids),
+        )
+        results = self.retriever.retrieve(local_query, self.top_k)
+        # 先按 top_k 召回候选，再按置信度筛选。后续是否联网只看通过筛选的片段数。
+        hits = [hit for hit in results if hit.score >= self.min_confidence]
+        # 外搜仅从邮件、译文及图片型号提取公开词，排除附件、OCR 和产品库补充的字段。
+        public_text = ""
+        if not hits and not requires_manual_review(
+            f"{translated['subject']}\n{translated['body']}"
+        ):
+            public_text = public_search_text(
+                translated["subject"],
+                translated["body"],
+                email.subject,
+                email.body_text,
+                *(observation.model_numbers if observation else []),
+            )
+        web_query = RetrievalQuery(text=public_text, intent=intent)
+        trace = getattr(
+            self.retriever,
+            "last_trace",
+            {
+                "mode": "lexical",
+                "query": local_query.combined_text,
+                "hits": [
+                    {"source": hit.source, "section": hit.section, "score": hit.score}
+                    for hit in hits
+                ],
+            },
+        )
+        # 产品资料可以补充回复依据，但不计入知识库片段的命中数。
+        return MailEvidence(
+            knowledge="\n\n".join(
+                filter(None, (KnowledgeContextFormatter.format(hits), product_context))
+            ),
+            hit_count=len(hits),
+            min_confidence=self.min_confidence,
+            product_context=product_context,
+            product_conflicts=conflicts,
+            web_query=web_query,
+            trace=trace,
+        )
+
+
+def _visual_terms(observation: MultimodalObservation | None) -> list[str]:
+    if not observation:
+        return []
+    terms = []
+    for field in (
+        "product_identifiers",
+        "model_numbers",
+        "device_ids",
+        "port_composition",
+        "versions",
+        "label_text",
+        "fault_signals",
+        "connection_state",
+        "indicator_state",
+        "visible_text",
+    ):
+        terms.extend(getattr(observation, field, []) or [])
+    management_type = getattr(observation, "switch_management_type", "unknown")
+    if management_type == "managed":
+        terms.extend(["管理型交换机", "网管交换机", "managed switch"])
+    elif management_type == "unmanaged":
+        terms.extend(["非管理型交换机", "非网管交换机", "unmanaged switch"])
+    if observation.summary:
+        terms.append(observation.summary)
+    return list(dict.fromkeys(str(term).strip() for term in terms if str(term).strip()))
+
+
+def _visual_ids(observation: MultimodalObservation | None) -> list[str]:
+    if not observation:
+        return []
+    identifiers = []
+    for field in ("product_identifiers", "model_numbers", "device_ids"):
+        identifiers.extend(getattr(observation, field, []) or [])
+    return list(dict.fromkeys(str(value).lower() for value in identifiers if str(value).strip()))
+
+
+def _attachment_terms(stored_attachments: list[StoredAttachment]) -> list[str]:
+    terms = []
+    for item in stored_attachments:
+        filename = Path(item.filename).stem.strip()
+        if filename:
+            terms.append(filename)
+    return list(dict.fromkeys(terms))
+
+
+def _product_terms(records: list[ProductRecord]) -> list[str]:
+    terms = []
+    for record in records:
+        terms.extend([record.model, record.family, record.management_type, record.poe])
+        terms.extend(record.ports)
+        terms.extend(record.versions)
+    return list(dict.fromkeys(str(term).strip() for term in terms if str(term).strip()))

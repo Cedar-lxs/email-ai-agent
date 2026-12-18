@@ -49,15 +49,15 @@ class AttachmentStorageTests(unittest.TestCase):
                     "attachment",
                     data=b"xlsx",
                 ),
-                EmailAttachment("a4", "details.csv", "text/csv", "attachment", data=b"serial,ABC123\n"),
+                EmailAttachment(
+                    "a4", "details.csv", "text/csv", "attachment", data=b"serial,ABC123\n"
+                ),
             ]
             storage = AttachmentStorage(Path(root), {"max_attachment_bytes": 2000})
 
             stored, errors = storage.save("message/1@example.com", attachments)
 
-            expected_dir = Path(root) / hashlib.sha256(
-                b"message/1@example.com"
-            ).hexdigest()[:32]
+            expected_dir = Path(root) / hashlib.sha256(b"message/1@example.com").hexdigest()[:32]
             self.assertEqual(errors, [])
             self.assertEqual([item.attachment_id for item in stored], ["a1", "a2", "a3", "a4"])
             self.assertTrue(all(Path(item.path).is_file() for item in stored))
@@ -84,7 +84,9 @@ class AttachmentStorageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             attachments = [
                 EmailAttachment("a1", "small.txt", "text/plain", "attachment", data=b"okay"),
-                EmailAttachment("a2", "large.txt", "text/plain", "attachment", size_bytes=1, data=b"123456"),
+                EmailAttachment(
+                    "a2", "large.txt", "text/plain", "attachment", size_bytes=1, data=b"123456"
+                ),
                 EmailAttachment("a3", "extra.txt", "text/plain", "attachment", data=b"okay"),
             ]
             storage = AttachmentStorage(
@@ -143,7 +145,11 @@ class AttachmentStorageTests(unittest.TestCase):
     def test_truncates_extracted_text_and_context_to_configured_limits(self):
         with tempfile.TemporaryDirectory() as root:
             attachment = EmailAttachment(
-                "a1", "diagnosis.csv", "text/csv", "attachment", data=b"serial,ABC123\nresult,replace-cable\n"
+                "a1",
+                "diagnosis.csv",
+                "text/csv",
+                "attachment",
+                data=b"serial,ABC123\nresult,replace-cable\n",
             )
             storage = AttachmentStorage(
                 Path(root), {"max_attachment_bytes": 100, "max_extracted_chars": 12}

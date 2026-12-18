@@ -1,13 +1,21 @@
 """OpenAI 兼容 Embedding 客户端，适配阿里云百炼 DashScope。"""
+
 import time
 
 import httpx
 
 
 class OpenAICompatibleEmbeddingClient:
-    def __init__(self, api_key: str, base_url: str, model: str,
-                 dimensions: int = 1024, batch_size: int = 10,
-                 timeout: float = 60, retries: int = 3):
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str,
+        model: str,
+        dimensions: int = 1024,
+        batch_size: int = 10,
+        timeout: float = 60,
+        retries: int = 3,
+    ):
         self.api_key = api_key.strip()
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -29,7 +37,7 @@ class OpenAICompatibleEmbeddingClient:
             raise RuntimeError(reason)
         output = []
         for start in range(0, len(texts), self.batch_size):
-            output.extend(self._request(texts[start:start + self.batch_size]))
+            output.extend(self._request(texts[start : start + self.batch_size]))
         return output
 
     def embed_query(self, text: str) -> list[float]:
@@ -41,12 +49,19 @@ class OpenAICompatibleEmbeddingClient:
             try:
                 response = httpx.post(
                     f"{self.base_url}/embeddings",
-                    headers={"Authorization": f"Bearer {self.api_key}",
-                             "Content-Type": "application/json"},
-                    json={"model": self.model, "input": texts,
-                          "dimensions": self.dimensions, "encoding_format": "float"},
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": self.model,
+                        "input": texts,
+                        "dimensions": self.dimensions,
+                        "encoding_format": "float",
+                    },
                     timeout=self.timeout,
                 )
+                # 鉴权失败后暂停该客户端的向量请求，避免每次查询都重复消耗重试次数。
                 if response.status_code in {401, 403}:
                     self.disabled_reason = (
                         f"Embedding 鉴权失败（HTTP {response.status_code}），"
@@ -54,6 +69,7 @@ class OpenAICompatibleEmbeddingClient:
                     )
                     raise RuntimeError(self.disabled_reason)
                 response.raise_for_status()
+                # 按服务返回的输入序号恢复顺序，避免批量写入时把向量关联到错误的知识片段。
                 data = sorted(response.json()["data"], key=lambda item: item["index"])
                 vectors = [item["embedding"] for item in data]
                 if len(vectors) != len(texts):
@@ -68,5 +84,5 @@ class OpenAICompatibleEmbeddingClient:
             except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
                 error = exc
             if attempt + 1 < self.retries:
-                time.sleep(2 ** attempt)
+                time.sleep(2**attempt)
         raise RuntimeError(f"Embedding API 调用失败: {error}") from error

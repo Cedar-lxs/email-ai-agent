@@ -1,4 +1,5 @@
 """知识检索器工厂。"""
+
 import os
 
 from email_agent.infrastructure.knowledge.embeddings import OpenAICompatibleEmbeddingClient
@@ -13,11 +14,13 @@ def create_retriever(config: dict, knowledge_dir):
     mode = rag.get("mode", "lexical")
     if mode == "lexical":
         return LexicalKnowledgeRetriever(
-            knowledge_dir, chunk_size=int(rag.get("chunk_size", 900)),
+            knowledge_dir,
+            chunk_size=int(rag.get("chunk_size", 900)),
             chunk_overlap=int(rag.get("chunk_overlap", 120)),
         )
     if mode not in {"vector", "hybrid"}:
         raise ValueError(f"不支持的检索模式: {mode}")
+    # vector 与 hybrid 共用检索器，向量服务不可用时仍可通过本地 BM25 查询。
     embedding = rag.get("embedding", {})
     client = OpenAICompatibleEmbeddingClient(
         api_key=os.getenv("EMBEDDING_API_KEY", embedding.get("api_key", "")),
