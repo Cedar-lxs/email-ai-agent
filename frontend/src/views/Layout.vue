@@ -16,6 +16,11 @@
           <el-badge v-if="counts.draft_ready" :value="counts.draft_ready" class="menu-badge" />
         </el-menu-item>
 
+        <el-menu-item index="/tickets">
+          <el-icon><Tickets /></el-icon>
+          <span>人工工单</span>
+        </el-menu-item>
+
         <el-menu-item index="/operations">
           <el-icon><Warning /></el-icon>
           <span>异常处理</span>
@@ -89,6 +94,7 @@ import {
   Setting,
   User,
   SwitchButton,
+  Tickets,
   Warning,
   Monitor
 } from '@element-plus/icons-vue'

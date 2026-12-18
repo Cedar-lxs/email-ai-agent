@@ -82,6 +82,65 @@ class DingTalkMailEventsTests(unittest.TestCase):
         self.assertIsNone(monitor.collect_mail_notifications())
         monitor.disable_mail_notifications()
 
+    def test_existing_subscription_upgrade_does_not_remind_for_reimported_legacy_mail(self):
+        self.db.mark_processed("legacy", "old", "customer@example.org", status="escalated")
+        self.store.enable_mail_notifications()
+        with self.db.conn as conn:
+            conn.execute("DELETE FROM ticket_reminder_receipts")
+            conn.execute("UPDATE processed_emails SET first_processed_at='2026-10-01 10:30:00'")
+            conn.execute("DROP TABLE mail_notification_subscription")
+            conn.execute(
+                "CREATE TABLE mail_notification_subscription(id INTEGER PRIMARY KEY,enabled INTEGER,job_floor INTEGER,alert_floor INTEGER)"
+            )
+            conn.execute("INSERT INTO mail_notification_subscription VALUES (1,1,0,0)")
+        self.discover(1, "legacy", "escalated", sender=None)
+        upgraded = MonitoringStore(self.db, clock=lambda: self.now)
+        self.assertTrue(upgraded.mail_notifications_enabled())
+        self.assertIsNone(upgraded.collect_mail_notifications())
+
+    def test_overdue_is_counted_once_per_follow_up_and_never_for_old_mail(self):
+        from email_agent.infrastructure.ticket_store import TicketStore
+
+        tickets = TicketStore(self.db, clock=lambda: self.now)
+        self.discover(1, "old", "escalated")
+        self.store.enable_mail_notifications()
+        self.discover(2, "new", "escalated")
+        with self.db.conn as conn:
+            conn.execute("UPDATE processed_emails SET first_processed_at=?", (str(self.now),))
+        self.assert_counts(self.store.collect_mail_notifications(), 1, 0, 1)
+        self.now += timedelta(hours=24, minutes=1)
+        self.assertEqual(tickets.list_tickets(status="overdue")["total"], 2)
+
+        def check_overdue():
+            identifier = self.store.collect_mail_notifications()
+            payload = self.db.conn.execute(
+                "SELECT payload_json FROM alert_notifications WHERE id=?", (identifier,)
+            ).fetchone()[0]
+            self.assertEqual(
+                json.loads(payload),
+                {
+                    "new_count": 0,
+                    "draft_count": 0,
+                    "escalated_count": 0,
+                    "overdue_count": 1,
+                },
+            )
+            self.assertIsNone(self.store.collect_mail_notifications())
+
+        check_overdue()
+        tickets.update_ticket("new", action="claim", actor="admin", version=0)
+        self.assertIsNone(self.store.collect_mail_notifications())
+        self.now += timedelta(hours=25)
+        check_overdue()
+        tickets.update_ticket("new", action="wait", actor="admin", version=1)
+        self.now += timedelta(hours=25)
+        self.assertIsNone(self.store.collect_mail_notifications())
+        tickets.update_ticket("new", action="resume", actor="admin", version=2)
+        self.now += timedelta(hours=25)
+        self.store.disable_mail_notifications()
+        self.store.enable_mail_notifications()
+        self.assertIsNone(self.store.collect_mail_notifications())
+
     def test_empty_job_based_receipts_remain_untouched_after_activation(self):
         self.db = EmailDB(str(Path(self.db.db_path).with_name("previous.db")))
         self.addCleanup(self.db.conn.close)

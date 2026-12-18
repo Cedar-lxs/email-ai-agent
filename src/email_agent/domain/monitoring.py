@@ -51,3 +51,4 @@ class PendingNotification:
     payload: dict
     lease_owner: str = ""
     lease_token: int = 0
+    created_at: str = ""

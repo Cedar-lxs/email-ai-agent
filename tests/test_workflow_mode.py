@@ -11,17 +11,22 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from email_agent.application.delivery_service import DeliveryService, DeliveryUncertainError
 from email_agent.application.email_service import EmailAgent
 from email_agent.application.mail_worker import MailJobWorker
+from email_agent.application.monitoring_service import MonitoringService
 from email_agent.application.review_service import ReviewService
 from email_agent.domain.mail_jobs import JobLeaseLostError, JobStatus, current_job_lease
 from email_agent.domain.models import IntentResult, KnowledgeHit, ParsedEmail
 from email_agent.infrastructure.database import EmailDB
+from email_agent.infrastructure.dingtalk import DingTalkNotifier
 from email_agent.infrastructure.mail_job_store import MailJobStore
 from email_agent.infrastructure.mail_sender import MailSender
+from email_agent.infrastructure.monitoring_store import MonitoringStore
 from email_agent.web.app import create_app
 
 
@@ -475,6 +480,68 @@ class WorkflowModeTests(unittest.IsolatedAsyncioTestCase):
         row = self.db.get_email("m1")
         self.assertEqual(row["status"], "pending")
         self.assertEqual(self.db.parse_decision_trace(row), {})
+
+    async def test_semi_auto_worker_to_signed_robot_and_no_duplicate_after_restart(self):
+        """模拟两个新任务，贯穿处理、落库、独立监控与签名发送，不向外联网。"""
+        self.web_db.set_setting("workflow_mode", "semi_auto")
+        store = MonitoringStore(self.web_db)
+        self.assertTrue(store.enable_mail_notifications())
+        self.worker.ai.analyze_intent_async.side_effect = [
+            IntentResult("网络连接", "neutral", "low", "No link", [], False),
+            IntentResult("业务问题", "neutral", "low", "Price", [], True),
+        ]
+        messages = {
+            b"first": self.email,
+            b"second": ParsedEmail("m2", "Price list", "other@example.org", "", "Offer", "", ""),
+        }
+        for uid, (raw, message) in enumerate(messages.items(), 1):
+            self.store.record_discovery(
+                job_id=f"j{uid}",
+                account=self.sender.account,
+                folder="INBOX",
+                uid_validity="1",
+                imap_uid=uid,
+                message_id=message.message_id,
+                raw_path=raw.decode(),
+                raw_sha256=hashlib.sha256(raw).hexdigest(),
+            )
+        queue = MailJobWorker(
+            self.store,
+            SimpleNamespace(read=lambda path: path.encode()),
+            parse_raw_email=messages.__getitem__,
+            max_concurrent=1,
+        )
+        jobs = await queue.run_available(self.worker.process_job_email_async)
+        self.assertCountEqual(
+            [job.status for job in jobs], [JobStatus.DRAFT_READY, JobStatus.ESCALATED]
+        )
+        self.smtp.send_message.assert_not_called()
+        sent = []
+
+        def capture(request):
+            sent.append(request)
+            return httpx.Response(200, json={"errcode": 0})
+
+        with httpx.Client(transport=httpx.MockTransport(capture)) as client:
+            notifier = DingTalkNotifier(
+                "https://oapi.dingtalk.com/robot/send?access_token=offline",
+                "fake",
+                client=client,
+            )
+            for expected in [1, 0]:
+                monitor = MonitoringService(
+                    Mock(evaluate_and_persist=Mock(return_value=[])),
+                    MonitoringStore(self.web_db),
+                    notifier,
+                )
+                self.assertEqual(monitor.run_once()["sent"], expected)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("sign", sent[0].url.params)
+        body = sent[0].content.decode("utf-8")
+        for fragment in ("新邮件 2 封", "待审核 1 封", "转人工 1 封"):
+            self.assertIn(fragment, body)
+        for private in ("example.org", "Price list", "Offer", "No link", "Link down"):
+            self.assertNotIn(private, body)
 
     async def test_worker_drives_real_processing_and_ledger_for_two_independent_messages(self):
         messages = {

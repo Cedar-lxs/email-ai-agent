@@ -5,6 +5,13 @@
         <el-icon><ArrowLeft /></el-icon>
         返回列表
       </el-button>
+      <router-link
+        v-if="mail && mailStatus === 'escalated'"
+        :to="{ name: 'Tickets', query: { ticket: mail.message_id } }"
+        class="ticket-link"
+      >
+        查看人工工单
+      </router-link>
     </div>
 
     <div v-if="mail" class="detail-content">
@@ -673,7 +680,16 @@ onMounted(() => {
 }
 
 .page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   margin-bottom: 20px;
+}
+
+.ticket-link {
+  font-size: 14px;
+  color: #1f5bc4;
+  text-underline-offset: 3px;
 }
 
 .info-card,

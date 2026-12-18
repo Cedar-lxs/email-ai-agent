@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ..domain.mail_jobs import JobLeaseLostError, current_job_lease
+from .processing_time import repair_first_processed_at
 
 
 class EmailDB:
@@ -68,7 +69,7 @@ class EmailDB:
         # 旧库可能已有邮件和草稿。按现有表结构补齐缺列，允许应用多次启动。
         existing = {row[1] for row in self.conn.execute("PRAGMA table_info(processed_emails)")}
         migrations = {
-            # 老记录的收件时间可能实际是首次入库时间，保留原值，不推断或回填。
+            # 老库有的 received_at 记录的是入库时间。启动时只补列，不推断历史值。
             "first_processed_at": "TEXT",
             "original_body": "TEXT",
             "draft_path": "TEXT",
@@ -109,6 +110,15 @@ class EmailDB:
                 (message_id, row["rowid"]),
             )
         self.conn.commit()
+
+    def repair_first_processed_at(
+        self, *, apply: bool = False, status: str | None = "draft_ready"
+    ) -> dict[str, int]:
+        """默认只读预览旧版待审邮件。修复时使用独立事务重新核对同一批证据。"""
+        mode = "rw" if apply else "ro"
+        uri = f"{Path(self.db_path).resolve().as_uri()}?mode={mode}"
+        with closing(sqlite3.connect(uri, uri=True, timeout=15)) as conn:
+            return repair_first_processed_at(conn, apply=apply, status=status)
 
     def is_processed(self, message_id: str) -> bool:
         row = self.conn.execute(

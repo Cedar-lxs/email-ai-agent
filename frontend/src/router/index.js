@@ -25,6 +25,11 @@ const routes = [
         component: () => import('@/views/MailDetail.vue')
       },
       {
+        path: '/tickets',
+        name: 'Tickets',
+        component: () => import('@/views/Tickets.vue')
+      },
+      {
         path: '/operations',
         name: 'Operations',
         component: () => import('@/views/Operations.vue')

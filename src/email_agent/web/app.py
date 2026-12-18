@@ -6,6 +6,7 @@ from pathlib import Path
 from flask import Flask, jsonify, redirect, send_from_directory
 
 from email_agent.bootstrap import create_services
+from email_agent.infrastructure.ticket_store import TicketStore
 from email_agent.web.auth import AuthManager
 from email_agent.web.routes import api
 
@@ -16,6 +17,7 @@ class WebServices:
     review: object
     knowledge: object
     monitoring: object = None
+    tickets: TicketStore | None = None
 
 
 def create_app(agent=None, review=None, knowledge_service=None, testing=False):
@@ -26,7 +28,7 @@ def create_app(agent=None, review=None, knowledge_service=None, testing=False):
     if agent is None:
         agent, review, knowledge_service = create_services()
     app.extensions["services"] = WebServices(
-        agent, review, knowledge_service, getattr(agent, "monitoring", None)
+        agent, review, knowledge_service, getattr(agent, "monitoring", None), TicketStore(agent.db)
     )
     app.extensions["auth"] = AuthManager(agent.db)
     app.register_blueprint(api.bp)

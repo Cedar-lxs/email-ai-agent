@@ -1,21 +1,54 @@
 """命令行入口。"""
 
 import json
+import sqlite3
 import sys
+from contextlib import closing
 
 from email_agent.application.email_service import EmailAgent, usage
 from email_agent.application.evaluation_service import RetrievalEvaluator
 from email_agent.application.knowledge_service import KnowledgeService
+from email_agent.config import load_config
 from email_agent.domain.models import RetrievalQuery
-from email_agent.paths import get_project_paths
+from email_agent.infrastructure.database_backup import backup_database
+from email_agent.paths import get_project_paths, resolve_from_root
+
+
+def _maintenance(args: list[str]) -> int:
+    """维护命令不创建邮件客户机，预览走只读连接，正式修复前先验证备份。"""
+    if args not in (["backup-db"], ["repair-ticket-times"], ["repair-ticket-times", "--apply"]):
+        print("用法：python main.py backup-db 或 python main.py repair-ticket-times [--apply]")
+        return 2
+    settings = load_config()
+    paths = get_project_paths()
+    source = resolve_from_root(settings["database"]["path"], paths.runtime_root).resolve(
+        strict=True
+    )
+    apply = "--apply" in args
+    if args[0] == "backup-db" or apply:
+        backup = backup_database(source, paths.data / "backups")
+        print(f"已验证数据库备份 {backup}")
+    if args[0] == "repair-ticket-times":
+        from email_agent.infrastructure.processing_time import repair_first_processed_at
+
+        mode = "rw" if apply else "ro"
+        with closing(
+            sqlite3.connect(source.as_uri() + "?mode=" + mode, uri=True, timeout=15)
+        ) as db:
+            db.row_factory = sqlite3.Row
+            result = repair_first_processed_at(db, apply=apply)
+        print(json.dumps(result, ensure_ascii=False))
+    return 0
 
 
 def main(args=None) -> int:
-    agent = EmailAgent()
     args = list(sys.argv[1:] if args is None else args)
     # 无参数启动会实际处理一轮邮件。只检查邮箱连接时应显式传入 test。
     command = args[0] if args else "once"
     try:
+        if command in {"backup-db", "repair-ticket-times"}:
+            return _maintenance(args)
+        agent = EmailAgent()
         if command == "once":
             agent.run_once()
         elif command == "forever":

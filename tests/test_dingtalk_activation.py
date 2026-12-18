@@ -123,3 +123,18 @@ class DingTalkActivationTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertNotIn("private", str(result))
         self.assertEqual(self.store.get_heartbeat("monitor")["last_status"], "failure")
+
+    def test_overdue_reminder_contains_only_the_count(self):
+        item = SimpleNamespace(
+            kind="mail_activity",
+            created_at="2026-12-18 09:07:00.000000",
+            payload={
+                "overdue_count": 2,
+                "assignee": "private-name",
+                "note": "private-note",
+            },
+        )
+        message = self.service._message(item)
+        self.assertIn("跟进超时 2 封", message["text"])
+        self.assertIn("2026-12-18 09:07", message["text"])
+        self.assertNotIn("private", str(message))

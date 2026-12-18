@@ -14,6 +14,7 @@ from email_agent.domain.monitoring import (
     PendingNotification,
     RuleEvaluation,
 )
+from email_agent.infrastructure.ticket_store import TicketStore
 
 
 class MonitoringStore:
@@ -145,14 +146,33 @@ class MonitoringStore:
                     id INTEGER PRIMARY KEY CHECK(id=1),
                     enabled INTEGER NOT NULL,
                     job_floor INTEGER NOT NULL,
-                    alert_floor INTEGER NOT NULL
+                    alert_floor INTEGER NOT NULL,
+                    ticket_reminders_ready INTEGER NOT NULL DEFAULT 1
                 );
                 CREATE TABLE IF NOT EXISTS mail_message_receipts (
                     message_id TEXT PRIMARY KEY,
                     draft_counted INTEGER NOT NULL,
                     escalation_counted INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS ticket_reminder_receipts (
+                    message_id TEXT PRIMARY KEY,
+                    cycle_start TEXT NOT NULL
+                );
             """)
+            conn.execute("BEGIN IMMEDIATE")
+            subscription_columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(mail_notification_subscription)")
+            }
+            if "ticket_reminders_ready" not in subscription_columns:
+                # 旧版订阅用两项都已计数标记历史原件。升级仅做一次保守迁移，
+                # 防止历史原件重收后因新任务的行号较大而产生超时催办。
+                conn.execute("""ALTER TABLE mail_notification_subscription
+                              ADD COLUMN ticket_reminders_ready INTEGER NOT NULL DEFAULT 1""")
+                conn.execute("""
+                    INSERT OR IGNORE INTO ticket_reminder_receipts(message_id,cycle_start)
+                    SELECT message_id, '*' FROM mail_message_receipts
+                    WHERE draft_counted=1 AND escalation_counted=1
+                """)
             heartbeat_columns = {
                 row[1] for row in conn.execute("PRAGMA table_info(monitor_heartbeats)")
             }
@@ -634,6 +654,10 @@ class MonitoringStore:
                 SELECT p.message_id,1,1 FROM processed_emails p
                 WHERE NOT EXISTS (SELECT 1 FROM mail_jobs j WHERE j.message_id=p.message_id)
             """)
+            conn.execute("""
+                INSERT OR IGNORE INTO ticket_reminder_receipts(message_id,cycle_start)
+                SELECT message_id, '*' FROM mail_message_receipts
+            """)
             # 仅撤销尚未提交的领取。已向外发送的请求仍由原租约记录最终结果。
             self._suppress_obsolete(conn, self._now())
             return True
@@ -644,6 +668,7 @@ class MonitoringStore:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("UPDATE mail_notification_subscription SET enabled=0")
             conn.execute("DELETE FROM mail_message_receipts")
+            conn.execute("DELETE FROM ticket_reminder_receipts")
             conn.execute(
                 """
                 UPDATE alert_notifications SET status='suppressed', next_attempt_at=NULL,
@@ -708,7 +733,10 @@ class MonitoringStore:
                     counts["draft_count"] += draft
                     counts["escalated_count"] += escalated
                     receipts.append((row["message_id"], draft, escalated))
-            if not receipts:
+            overdue = self._record_overdue(conn, subscription["job_floor"])
+            if overdue:
+                counts["overdue_count"] = overdue
+            if not receipts and not overdue:
                 return None
             # 计数标记与队列共用事务，入队失败后下一轮可重算，多个进程也不会重复入队。
             conn.executemany(
@@ -723,6 +751,21 @@ class MonitoringStore:
             return self._queue_notification(
                 conn, None, NotificationKind.MAIL_ACTIVITY.value, counts, self._now()
             )
+
+    def _record_overdue(self, conn, floor: int) -> int:
+        """同一次跟进只提醒一次。与通知入队共用事务，* 表示订阅前的历史原件。"""
+        overdue = TicketStore.overdue_since(conn, floor, self._now_value())
+        if not overdue:
+            return 0
+        cursor = conn.executemany(
+            """
+            INSERT INTO ticket_reminder_receipts(message_id,cycle_start) VALUES (?,?)
+            ON CONFLICT(message_id) DO UPDATE SET cycle_start=excluded.cycle_start
+            WHERE cycle_start <> '*' AND cycle_start <> excluded.cycle_start
+            """,
+            overdue,
+        )
+        return cursor.rowcount
 
     @staticmethod
     def _suppress_obsolete(conn, now, *, recovery_cutoff=None, sending_id=None):
@@ -848,6 +891,7 @@ class MonitoringStore:
                         payload=payload,
                         lease_owner=worker_id,
                         lease_token=token,
+                        created_at=row["created_at"],
                     )
                 )
                 if len(claimed) >= min(100, max(1, int(limit))):

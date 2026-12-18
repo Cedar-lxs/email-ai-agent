@@ -1623,5 +1623,5 @@ class EmailAgent:
 
 def usage():
     _safe_print(
-        "用法: python main.py [once|forever|monitor|monitor-status|test-alert|enable-mail-alerts|disable-mail-alerts|test|drafts|review ID|edit ID 正文文件|approve ID|reject ID [原因]|stats|rag-build|rag-search 查询|rag-eval|install-task|remove-task|install-web-task|remove-web-task]"
+        "用法: python main.py [once|forever|monitor|monitor-status|test-alert|enable-mail-alerts|disable-mail-alerts|backup-db|repair-ticket-times [--apply]|test|drafts|review ID|edit ID 正文文件|approve ID|reject ID [原因]|stats|rag-build|rag-search 查询|rag-eval|install-task|remove-task|install-web-task|remove-web-task]"
     )

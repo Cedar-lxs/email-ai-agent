@@ -47,11 +47,19 @@ class MonitoringService:
                 ("new_count", "新邮件"),
                 ("draft_count", "待审核"),
                 ("escalated_count", "转人工"),
+                ("overdue_count", "跟进超时"),
             ):
                 count = payload.get(key)
                 if type(count) is int and count > 0:
                     lines.append(f"- {label} {count} 封")
-            lines.append("详情请在邮件工作台查看。同一封邮件可能计入多项。")
+            # 重试时保留最初汇总的时间，不能将旧统计误当成目前的待办数量。
+            try:
+                collected = datetime.fromisoformat(getattr(item, "created_at", ""))
+            except (TypeError, ValueError):
+                collected = None
+            if collected:
+                lines.append(f"统计时间 {collected:%Y-%m-%d %H:%M}")
+            lines.append("同一封邮件可能计入多项。当前状态请查看邮件工作台。")
             return {"title": "AI 邮件助手 · 邮件动态", "text": "\n\n".join(lines)}
 
         title = str(payload.get("title") or "运行监控通知")[:100]
