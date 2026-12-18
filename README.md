@@ -290,6 +290,8 @@ Web 工作台支持：
 | `python main.py monitor` | 立即执行一次监控规则检查并投递待发送通知 |
 | `python main.py monitor-status` | 查看当前告警、任务心跳和钉钉通道状态 |
 | `python main.py test-alert` | 向已配置的钉钉机器人发送一条测试通知 |
+| `python main.py enable-mail-alerts` | 发送一次测试，钉钉确认接收后启用新增邮件提醒。已启用时重复执行不会再发送 |
+| `python main.py disable-mail-alerts` | 停用邮件数量提醒，保留运行告警 |
 | `python main.py rag-build` | 增量构建知识向量索引 |
 | `python main.py rag-search 查询` | 调试检索命中、来源和置信度 |
 | `python main.py rag-eval` | 计算 Hit@1、Hit@3、MRR 和来源命中率 |
@@ -375,13 +377,20 @@ python main.py remove-web-task
 
 ### 配置钉钉机器人
 
-1. 在需要接收告警的钉钉群中添加“自定义机器人”；
-2. 选择合适的安全设置。建议开启“加签”，并妥善保存机器人提供的 Webhook 和加签密钥；
-3. 将 Webhook 写入本机 `.env` 的 `DINGTALK_WEBHOOK_URL`；开启加签时，再填写 `DINGTALK_SECRET`；
-4. 重启 Web 服务或计划任务进程，使新环境变量生效；
-5. 执行 `python main.py test-alert`，或在 Web 工作台“运行监控”页面点击测试通知。
+1. 首次接入前暂停监控计划任务，保留收信任务。这样配置期间不会向群内发送队列里的旧告警。
+2. 在目标钉钉群中添加自定义机器人，选择加签。将机器人提供的完整地址写入项目根目录 `.env` 的 `DINGTALK_WEBHOOK_URL`，将加签密钥写入 `DINGTALK_SECRET`。
+3. 在项目根目录执行 `python main.py enable-mail-alerts`。此命令会向群里发送一条不含邮件信息的测试通知。钉钉确认成功后，系统才记录启用起点。若回执超时，先查看群消息，程序不会自动重试测试通知。
+4. 执行 `python main.py monitor-status`，确认 `dingtalk.configured` 和 `dingtalk.mail_notifications_enabled` 均为 `true`。启用 `EmailAIAgentMonitor` 计划任务。已在运行的 Web 工作台需要重启以读取新配置。
+
+工作台的“测试通知”和 `python main.py test-alert` 只测试通道，每次确认后会发出一条群消息，不会改变邮件订阅。已经接入的环境可直接查看“运行监控”或执行 `monitor-status`，无需重复测试。
 
 不要把真实 Webhook 或加签密钥写入 `config.yaml`、日志、截图、工单或版本库。未配置 Webhook 时，监控规则和 Web 页面仍可正常使用，通知会保留在 SQLite 中等待通道配置完成。
+
+### 群内提醒范围
+
+运行告警沿用下方阈值。邮件提醒默认每 5 分钟汇总一次，只包含本轮新增的新邮件、待审核和转人工数量，不包含客户地址、姓名、主题、正文或附件。没有新增时不发送邮件汇总。邮件须先完成收件解析，同一封信可同时计入新邮件和待审核，不能把三项相加作为收件总数。
+
+首次启用和停用后重新启用都会跳过已有收件任务和历史告警。系统按邮件标识和处理状态去重，重复收取、自发邮件、已跳过的旧邮件不会重复计数。只想停用邮件汇总时执行 `python main.py disable-mail-alerts`，尚未提交的邮件汇总也会停止补发。更换目标群前先停用邮件汇总并暂停监控任务，再按首次接入流程操作。
 
 ### 默认告警规则
 

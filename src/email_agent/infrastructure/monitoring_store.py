@@ -140,6 +140,18 @@ class MonitoringStore:
                     ON alert_notifications(status, next_attempt_at, created_at);
                 CREATE INDEX IF NOT EXISTS ix_alert_notifications_alert
                     ON alert_notifications(alert_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS mail_notification_subscription (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    enabled INTEGER NOT NULL,
+                    job_floor INTEGER NOT NULL,
+                    alert_floor INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS mail_message_receipts (
+                    message_id TEXT PRIMARY KEY,
+                    draft_counted INTEGER NOT NULL,
+                    escalation_counted INTEGER NOT NULL
+                );
             """)
             heartbeat_columns = {
                 row[1] for row in conn.execute("PRAGMA table_info(monitor_heartbeats)")
@@ -583,6 +595,136 @@ class MonitoringStore:
             return self._queue_notification(conn, None, NotificationKind.TEST.value, payload, now)
 
     @staticmethod
+    def _has_mail_sources(conn) -> bool:
+        # 监控工具也可独立运行，不应在缺少收件库时默认从第一封开始推送。
+        count = conn.execute("""
+            SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+              AND name IN ('mail_jobs','processed_emails','outbound_deliveries')
+        """).fetchone()[0]
+        return count == 3
+
+    def mail_notifications_enabled(self) -> bool:
+        with self._connect() as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM mail_notification_subscription WHERE enabled=1"
+                ).fetchone()
+                is not None
+            )
+
+    def enable_mail_notifications(self) -> bool:
+        """测试成功后显式订阅。与收件、告警共用写锁，以提交顺序划定起点。"""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._has_mail_sources(conn):
+                return False
+            if conn.execute(
+                "SELECT 1 FROM mail_notification_subscription WHERE enabled=1"
+            ).fetchone():
+                return True
+            conn.execute("""
+                INSERT OR REPLACE INTO mail_notification_subscription
+                    (id, enabled, job_floor, alert_floor)
+                VALUES (1, 1, (SELECT COALESCE(MAX(rowid),0) FROM mail_jobs),
+                              (SELECT COALESCE(MAX(rowid),0) FROM monitor_alerts))
+            """)
+            # 早期版本只有工单、没有收件任务。重新拉取这些原件时也不能当成新邮件。
+            conn.execute("""
+                INSERT INTO mail_message_receipts(message_id,draft_counted,escalation_counted)
+                SELECT p.message_id,1,1 FROM processed_emails p
+                WHERE NOT EXISTS (SELECT 1 FROM mail_jobs j WHERE j.message_id=p.message_id)
+            """)
+            # 仅撤销尚未提交的领取。已向外发送的请求仍由原租约记录最终结果。
+            self._suppress_obsolete(conn, self._now())
+            return True
+
+    def disable_mail_notifications(self) -> None:
+        """关闭后不补发。重新开启会建立新起点，因此无需继续保存旧邮件的计数标记。"""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE mail_notification_subscription SET enabled=0")
+            conn.execute("DELETE FROM mail_message_receipts")
+            conn.execute(
+                """
+                UPDATE alert_notifications SET status='suppressed', next_attempt_at=NULL,
+                    lease_owner=NULL, lease_expires_at=NULL, updated_at=?,
+                    error_code='subscription_disabled', error_summary='邮件提醒已停用，停止补发'
+                WHERE kind='mail_activity' AND (status IN ('pending','sending')
+                    OR (status='failed' AND next_attempt_at IS NOT NULL))
+                """,
+                (self._now(),),
+            )
+            # 正在提交的请求不能撤回。保留租约以记录真实结果，即使期间重新启用也不重试。
+            conn.execute("""
+                UPDATE alert_notifications SET error_code='subscription_disabled'
+                WHERE kind='mail_activity' AND status='dispatching'
+            """)
+
+    def collect_mail_notifications(self) -> str | None:
+        """每次轮询最多入队一条。工单解析后识别自发件，后续转为草稿或人工时分别计数。"""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            subscription = conn.execute(
+                "SELECT job_floor FROM mail_notification_subscription WHERE enabled=1"
+            ).fetchone()
+            if not subscription or not self._has_mail_sources(conn):
+                return None
+
+            # 同一 Message-ID 只认最早的收件任务，防止 UID 重置或重收历史原件。
+            # 已有投递记录时沿用审核入口的判断，不能把旧草稿当作仍需审核的邮件。
+            rows = conn.execute(
+                """
+                SELECT j.message_id, r.message_id IS NULL AS is_new,
+                    j.status='draft_ready' AND p.status='draft_ready'
+                        AND NOT COALESCE(r.draft_counted,0) AS draft,
+                    j.status='escalated' AND p.status='escalated'
+                        AND NOT COALESCE(r.escalation_counted,0) AS escalated,
+                    EXISTS (SELECT 1 FROM outbound_deliveries d
+                            WHERE d.business_message_id=j.message_id
+                              AND d.status IN ('prepared','sending','uncertain','accepted')
+                    ) AS has_delivery
+                FROM mail_jobs j
+                JOIN processed_emails p ON p.message_id=j.message_id
+                LEFT JOIN mail_message_receipts r ON r.message_id=j.message_id
+                WHERE j.rowid>? AND j.folder='INBOX' AND j.imap_uid>0 AND j.message_id<>''
+                  AND j.status NOT IN ('duplicate','skipped_stale')
+                  AND p.status NOT IN ('skipped_self','duplicate','skipped_stale')
+                  AND lower(trim(p.sender))<>lower(trim(j.account))
+                  AND NOT EXISTS (SELECT 1 FROM mail_jobs earlier
+                                  WHERE earlier.message_id=j.message_id AND earlier.rowid<j.rowid)
+                  AND (r.message_id IS NULL
+                       OR (j.status='draft_ready' AND r.draft_counted=0)
+                       OR (j.status='escalated' AND r.escalation_counted=0))
+                """,
+                (subscription["job_floor"],),
+            )
+            counts = {"new_count": 0, "draft_count": 0, "escalated_count": 0}
+            receipts = []
+            for row in rows:
+                draft = int(row["draft"] and not row["has_delivery"])
+                escalated = int(row["escalated"] and not row["has_delivery"])
+                if row["is_new"] or draft or escalated:
+                    counts["new_count"] += row["is_new"]
+                    counts["draft_count"] += draft
+                    counts["escalated_count"] += escalated
+                    receipts.append((row["message_id"], draft, escalated))
+            if not receipts:
+                return None
+            # 计数标记与队列共用事务，入队失败后下一轮可重算，多个进程也不会重复入队。
+            conn.executemany(
+                """
+                INSERT INTO mail_message_receipts(message_id,draft_counted,escalation_counted)
+                VALUES (?,?,?) ON CONFLICT(message_id) DO UPDATE SET
+                    draft_counted=MAX(draft_counted,excluded.draft_counted),
+                    escalation_counted=MAX(escalation_counted,excluded.escalation_counted)
+                """,
+                receipts,
+            )
+            return self._queue_notification(
+                conn, None, NotificationKind.MAIL_ACTIVITY.value, counts, self._now()
+            )
+
+    @staticmethod
     def _suppress_obsolete(conn, now, *, recovery_cutoff=None, sending_id=None):
         """核对告警当前状态，跳过已处理、已有更新或超过时限的历史通知。"""
         # 其他进程可能已提交 HTTP 请求，不抢占尚未到期的发送。领取者提交前可检查自己。
@@ -594,10 +736,14 @@ class MonitoringStore:
                 error_summary='告警状态已变更或通知已过期，停止补发', updated_at=:now
             WHERE (n.status='pending'
                 OR (n.status='failed' AND n.next_attempt_at IS NOT NULL)
-                OR (n.status='sending' AND (n.lease_expires_at<=:now OR n.id=:sending_id)))
+                OR (n.status='sending' AND (n.lease_expires_at<=:now OR n.id=:sending_id
+                    OR EXISTS (SELECT 1 FROM monitor_alerts a, mail_notification_subscription s
+                               WHERE a.id=n.alert_id AND a.rowid<=s.alert_floor))))
               AND n.kind IN ('triggered','reminder','recovered')
               AND NOT EXISTS (
-                SELECT 1 FROM monitor_alerts a WHERE a.id=n.alert_id AND (
+                SELECT 1 FROM monitor_alerts a WHERE a.id=n.alert_id
+                    AND a.rowid>COALESCE((SELECT alert_floor FROM mail_notification_subscription),0)
+                    AND (
                     (n.kind IN ('triggered','reminder') AND a.status='open'
                         AND NOT EXISTS (
                             SELECT 1 FROM alert_notifications newer
@@ -623,6 +769,7 @@ class MonitoringStore:
         *,
         notification_id: str | None = None,
         exclude_ids=(),
+        include_tests: bool = True,
         recovery_window_minutes: int = 60,
     ) -> list[PendingNotification]:
         if not worker_id:
@@ -659,10 +806,11 @@ class MonitoringStore:
                     OR (status='sending' AND lease_expires_at IS NOT NULL AND lease_expires_at<=?)
                 )
                 AND (next_attempt_at IS NULL OR next_attempt_at<=?)
+                AND (? OR kind<>'test')
                 AND (? IS NULL OR id=?) {skip}
                 ORDER BY created_at, rowid
                 """,
-                (now, now, now, notification_id, notification_id, *excluded),
+                (now, now, now, include_tests, notification_id, notification_id, *excluded),
             )
             claimed = []
             for row in rows:
@@ -791,7 +939,9 @@ class MonitoringStore:
                 )
             conn.execute(
                 """
-                UPDATE alert_notifications SET status=?, next_attempt_at=?,
+                UPDATE alert_notifications SET status=?,
+                    next_attempt_at=CASE WHEN kind='mail_activity'
+                        AND error_code='subscription_disabled' THEN NULL ELSE ? END,
                     lease_owner=NULL, lease_expires_at=NULL, response_code=?,
                     error_code=?, error_summary=?, sent_at=?, updated_at=? WHERE id=?
                 """,

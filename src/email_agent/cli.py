@@ -22,13 +22,21 @@ def main(args=None) -> int:
             agent.run_forever()
         # monitor 会执行告警检查并可能发送通知，monitor-status 只读取当前概况。
         elif command == "monitor":
-            print(json.dumps(agent.monitoring.run_once(), ensure_ascii=False, indent=2))
-        elif command == "monitor-status":
-            print(json.dumps(agent.monitoring.summary(), ensure_ascii=False, indent=2))
-        elif command == "test-alert":
-            result = agent.monitoring.send_test_notification()
+            result = agent.monitoring.run_once()
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result.get("ok") else 1
+        elif command == "monitor-status":
+            print(json.dumps(agent.monitoring.summary(), ensure_ascii=False, indent=2))
+        elif command in {"test-alert", "enable-mail-alerts"}:
+            if command == "enable-mail-alerts":
+                result = agent.monitoring.send_test_notification(enable_mail=True)
+            else:
+                result = agent.monitoring.send_test_notification()
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("ok") else 1
+        elif command == "disable-mail-alerts":
+            agent.monitoring.disable_mail_notifications()
+            print("已停用邮件数量提醒，保留运行告警。")
         elif command == "test":
             agent.test_connection()
         elif command == "drafts":

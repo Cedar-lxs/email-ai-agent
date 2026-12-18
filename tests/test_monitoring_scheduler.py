@@ -70,6 +70,17 @@ class MonitoringConfigurationTests(unittest.TestCase):
         self.assertIn("DINGTALK_WEBHOOK_URL=\n", env)
         self.assertIn("DINGTALK_SECRET=\n", env)
 
+    def test_mail_reminders_require_explicit_opt_in_and_can_be_stopped_without_sending(self):
+        monitoring = Mock()
+        monitoring.send_test_notification.return_value = {"ok": False}
+        agent = SimpleNamespace(monitoring=monitoring)
+        with patch("email_agent.cli.EmailAgent", return_value=agent):
+            self.assertEqual(main(["enable-mail-alerts"]), 1)
+            self.assertEqual(main(["disable-mail-alerts"]), 0)
+        monitoring.send_test_notification.assert_called_once_with(enable_mail=True)
+        monitoring.disable_mail_notifications.assert_called_once_with()
+        monitoring.run_once.assert_not_called()
+
     def test_cli_monitor_commands_delegate_and_fail_test_alert_safely(self):
         monitoring = SimpleNamespace(
             run_once=Mock(return_value={"ok": True}),

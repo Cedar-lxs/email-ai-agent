@@ -12,7 +12,6 @@ class MonitoringService:
         "triggered": "触发",
         "reminder": "提醒",
         "recovered": "恢复",
-        "test": "测试",
     }
 
     def __init__(self, engine, store, notifier, config=None, clock=None, worker_id=None):
@@ -36,6 +35,25 @@ class MonitoringService:
 
     def _message(self, item) -> dict:
         payload = item.payload or {}
+        if item.kind == "test":
+            return {
+                "title": "AI 邮件助手 · 接入测试",
+                "text": "### AI 邮件助手 · 接入测试\n\n这是一条钉钉通知测试，无需处理。",
+            }
+        if item.kind == "mail_activity":
+            # 仅允许预定义名称和非负整数。即使队列里多了其他字段，也不向群里转发。
+            lines = ["### AI 邮件助手 · 邮件动态"]
+            for key, label in (
+                ("new_count", "新邮件"),
+                ("draft_count", "待审核"),
+                ("escalated_count", "转人工"),
+            ):
+                count = payload.get(key)
+                if type(count) is int and count > 0:
+                    lines.append(f"- {label} {count} 封")
+            lines.append("详情请在邮件工作台查看。同一封邮件可能计入多项。")
+            return {"title": "AI 邮件助手 · 邮件动态", "text": "\n\n".join(lines)}
+
         title = str(payload.get("title") or "运行监控通知")[:100]
         severity = str(payload.get("severity") or "info")[:20]
         summary = str(payload.get("summary") or "运行监控测试通知")[:300]
@@ -74,7 +92,10 @@ class MonitoringService:
         ):
             return None
         try:
-            result = self.notifier.send(message)
+            send = self.notifier.send
+            if item.kind == "test":
+                send = getattr(self.notifier, "send_once", send)
+            result = send(message)
         except Exception:
             # 单条通知失败不能影响后续通知，不保存可能含地址及密钥的异常原文。
             result = DingTalkResult(False, None, "transport_error", "钉钉通知发送失败")
@@ -86,9 +107,9 @@ class MonitoringService:
             response_code=result.response_code,
             error_code=result.error_code,
             safe_summary=result.safe_summary,
-            retry_delays_seconds=self.config.get(
-                "notification_retry_delays_seconds", [60, 300, 1800]
-            ),
+            retry_delays_seconds=[]
+            if item.kind == "test"
+            else self.config.get("notification_retry_delays_seconds", [60, 300, 1800]),
         )
         return result if recorded else None
 
@@ -109,10 +130,16 @@ class MonitoringService:
         failed = 0
         claimed = set()
         evaluation_results = []
+        collection_error = ""
         try:
             # 先持久化告警，再尝试通知。未配置钉钉时，工作台仍可以查看告警。
             evaluation_results = self.engine.evaluate_and_persist(now=self.clock())
             if self.notifier.configured:
+                try:
+                    self.store.collect_mail_notifications()
+                except Exception:
+                    # 汇总失败会回滚计数，下轮可重新统计，先继续投递独立的运行告警。
+                    collection_error = "mail_notification_collection_failed"
                 # 每次只领取马上要发的那条。慢请求不消耗后续通知的租约。
                 limit = min(100, max(1, int(self.config.get("notification_batch_size", 20))))
                 while len(claimed) < limit:
@@ -122,6 +149,7 @@ class MonitoringService:
                         lease_seconds=self.lease_seconds,
                         recovery_window_minutes=self.recovery_window_minutes,
                         exclude_ids=claimed,
+                        include_tests=False,
                     )
                     if not items:
                         break
@@ -139,9 +167,11 @@ class MonitoringService:
                 int(self.config.get("notification_retention_days", 90)),
             )
             # 心跳表示监控流程执行完成，通知投递失败次数由 failed 单独统计。
-            self.store.finish_heartbeat("monitor", success=True)
+            self.store.finish_heartbeat(
+                "monitor", success=not collection_error, error_code=collection_error
+            )
             return {
-                "ok": True,
+                "ok": not collection_error,
                 "enabled": True,
                 "configured": self.notifier.configured,
                 "evaluated": len(evaluation_results),
@@ -164,6 +194,11 @@ class MonitoringService:
             },
             "dingtalk": {
                 "configured": self.enabled and self.notifier.configured,
+                "mail_notifications_enabled": (
+                    self.enabled
+                    and self.notifier.configured
+                    and self.store.mail_notifications_enabled()
+                ),
                 "channel": self.store.notification_channel_status(),
             },
         }
@@ -177,7 +212,11 @@ class MonitoringService:
     def acknowledge(self, alert_id, actor, reason):
         return self.store.acknowledge_alert(alert_id, actor, reason)
 
-    def send_test_notification(self) -> dict:
+    def disable_mail_notifications(self) -> None:
+        self.store.disable_mail_notifications()
+
+    def send_test_notification(self, *, enable_mail: bool = False) -> dict:
+        """默认只验证通道，显式要求启用时再为新邮件建立起点。"""
         if not self.enabled:
             return {
                 "ok": False,
@@ -190,15 +229,9 @@ class MonitoringService:
                 "error_code": "not_configured",
                 "safe_summary": "钉钉通知尚未配置",
             }
-        notification_id = self.store.queue_test_notification(
-            {
-                "title": "运行监控测试通知",
-                "severity": "info",
-                "summary": "钉钉告警通道测试成功",
-                "current_value": {},
-                "threshold": {},
-            }
-        )
+        if enable_mail and self.store.mail_notifications_enabled():
+            return {"ok": True, "safe_summary": "新增邮件提醒已启用，未重复发送测试通知"}
+        notification_id = self.store.queue_test_notification({"title": "AI 邮件助手 · 接入测试"})
         # 只领取本次创建的测试通知，避免测试通道时顺带发送队列中的业务告警。
         test_item = self.store.claim_notification(
             notification_id,
@@ -218,9 +251,23 @@ class MonitoringService:
                 "error_code": "notification_lease_lost",
                 "safe_summary": "测试通知已失去领取凭证，请核对状态",
             }
+        if enable_mail and result.ok:
+            try:
+                enabled = self.store.enable_mail_notifications()
+            except Exception:
+                enabled = False
+            if not enabled:
+                return {
+                    "ok": False,
+                    "test_sent": True,
+                    "error_code": "mail_activation_failed",
+                    "safe_summary": "测试已发送，建立邮件提醒起点失败。请先检查收件库，勿重复测试。",
+                }
         return {
             "ok": result.ok,
             "response_code": result.response_code,
             "error_code": result.error_code,
-            "safe_summary": result.safe_summary,
+            "safe_summary": "测试已发送，新增邮件提醒已启用"
+            if enable_mail and result.ok
+            else result.safe_summary,
         }

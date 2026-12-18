@@ -10,14 +10,31 @@
           <el-button :icon="Refresh" circle :loading="loading" @click="refreshAll" />
         </el-tooltip>
         <el-button :icon="VideoPlay" :loading="running" @click="runNow">立即检查</el-button>
-        <el-button :icon="Bell" :loading="testing" @click="sendTest">测试通知</el-button>
+        <el-button :icon="Bell" :loading="testing" :disabled="!canTest" @click="sendTest">
+          测试通知
+        </el-button>
       </div>
     </header>
 
     <el-alert
-      v-if="summary.dingtalk && !summary.dingtalk.configured"
-      title="钉钉通知尚未配置"
+      v-if="summary.dingtalk && !channelConfigured"
+      :title="summary.enabled === false ? '运行监控已停用' : '钉钉通知尚未配置'"
       type="warning"
+      show-icon
+      :closable="false"
+      class="channel-alert"
+    />
+    <el-alert
+      v-else-if="channelConfigured"
+      :title="
+        summary.dingtalk.mail_notifications_enabled ? '新增邮件提醒已启用' : '新增邮件提醒未启用'
+      "
+      :description="
+        summary.dingtalk.mail_notifications_enabled
+          ? '仅推送新邮件、待审核和转人工的数量，不包含发件人、邮件主题或正文。'
+          : '钉钉通道已配置，当前仅用于运行告警。'
+      "
+      type="info"
       show-icon
       :closable="false"
       class="channel-alert"
@@ -49,10 +66,10 @@
         <time>{{ formatTime(summary.heartbeats?.monitor?.updated_at) }}</time>
       </div>
       <div class="health-item">
-        <span class="status-dot" :class="channelClass" />
+        <span class="status-dot" :class="channelState.color" />
         <div>
           <small>钉钉通道</small>
-          <strong>{{ channelLabel }}</strong>
+          <strong>{{ channelState.label }}</strong>
         </div>
         <time>{{ formatTime(summary.dingtalk?.channel?.updated_at) }}</time>
       </div>
@@ -259,11 +276,11 @@
 
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Bell, Refresh, VideoPlay } from '@element-plus/icons-vue'
 import { monitoringApi } from '@/api/monitoring'
 
-const summary = ref({ alerts: {}, heartbeats: {}, dingtalk: {} })
+const summary = ref({ alerts: {}, heartbeats: {}, dingtalk: null })
 const alerts = ref([])
 const total = ref(0)
 const page = ref(1)
@@ -285,13 +302,24 @@ const acknowledging = ref(false)
 const currentCount = computed(
   () => (summary.value.alerts?.open || 0) + (summary.value.alerts?.acknowledged || 0)
 )
-const channelLabel = computed(() => {
-  if (!summary.value.dingtalk?.configured) return '未配置'
-  return summary.value.dingtalk?.channel?.status === 'failed' ? '发送异常' : '可用'
-})
-const channelClass = computed(() => {
-  if (!summary.value.dingtalk?.configured) return 'warning'
-  return summary.value.dingtalk?.channel?.status === 'failed' ? 'danger' : 'success'
+const channelConfigured = computed(
+  () => summary.value.enabled !== false && summary.value.dingtalk?.configured === true
+)
+const canTest = computed(
+  () => channelConfigured.value && !loading.value && !running.value && !loadError.value
+)
+// 通道配置和投递回执分别展示。仅有配置不能证明群里已收到通知。
+const channelState = computed(() => {
+  if (!summary.value.dingtalk) return { label: '暂无记录', color: 'neutral' }
+  if (summary.value.enabled === false) return { label: '已停用', color: 'neutral' }
+  if (!channelConfigured.value) return { label: '未配置', color: 'warning' }
+  const status = summary.value.dingtalk.channel?.status
+  if (status === 'sent') return { label: '上次发送成功', color: 'success' }
+  if (status === 'failed') return { label: '上次发送异常', color: 'danger' }
+  if (['pending', 'sending', 'dispatching'].includes(status)) {
+    return { label: notificationLabel(status), color: 'running' }
+  }
+  return { label: '已配置，待验证', color: 'warning' }
 })
 const heartbeatLabel = (item) =>
   ({ success: '正常', failure: '失败', running: '运行中' })[item?.last_status] || '暂无记录'
@@ -408,11 +436,21 @@ const runNow = async () => {
   }
 }
 const sendTest = async () => {
+  if (!canTest.value || testing.value) return
   testing.value = true
   try {
-    await monitoringApi.testNotification()
-    ElMessage.success('测试通知已发送')
-    await loadSummary()
+    const confirmed = await ElMessageBox.confirm(
+      '将向已配置的钉钉群发送一条测试通知，群成员可见。是否继续？',
+      '确认发送测试通知',
+      { type: 'warning', confirmButtonText: '确认发送', cancelButtonText: '取消' }
+    ).catch(() => false)
+    if (!confirmed || !canTest.value) return
+    try {
+      await monitoringApi.testNotification()
+      ElMessage.success('钉钉已接受测试通知，请在群内核对')
+    } finally {
+      await loadSummary()
+    }
   } finally {
     testing.value = false
   }

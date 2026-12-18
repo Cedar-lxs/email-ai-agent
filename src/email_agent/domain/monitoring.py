@@ -15,6 +15,7 @@ class NotificationKind(str, Enum):
     TRIGGERED = "triggered"
     REMINDER = "reminder"
     RECOVERED = "recovered"
+    MAIL_ACTIVITY = "mail_activity"
     TEST = "test"
 
 
