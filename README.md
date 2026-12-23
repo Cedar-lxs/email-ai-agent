@@ -23,11 +23,12 @@
 - SMTP 投递前先写入 SQLite 投递账本；发送前明确失败可重试，发送结果不明时停止自动重发并等待人工确认。
 - 提供异常处理中心，支持查看重试、死信和待确认发送任务，并审计人工重试、转交、确认与授权重发。
 - 人工工单按待认领、处理中、等待客户、已解决跟踪转人工邮件，记录负责人、处理备注、结案及重开历史。
+- 历史案例可从当前邮件或关键词检索已发送回复和人工结案说明。售后分析支持按日期、类型查看占比、处理状态及转人工原因，并可导出离线图表。
 - 提供运行监控中心，持续检测收信、AI 服务、SMTP、死信、知识库重建和 API 额度异常，并通过钉钉机器人发送触发、提醒和恢复通知。
 - 提供本机 Web 审核工作台和 CSRF 防护。
 - 支持知识文件上传、解析校验、失败回滚、删除和索引重建。
 - 支持 Windows 邮件轮询计划任务和 Web 登录自启。
-- 内置 BM25、型号精确召回、DashScope 向量召回和 RRF 融合，并支持可选的本地重排模型。
+- 内置 BM25、型号精确召回、Ollama 或云端向量召回和 RRF 融合，并支持可选的本地重排模型。
 
 ## 安全边界
 
@@ -84,9 +85,10 @@ Copy-Item .env.example .env
 MAIL_ACCOUNT=your-account@example.com
 MAIL_PASSWORD=your-client-specific-password
 AI_API_KEY=your-ai-api-key
-EMBEDDING_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-EMBEDDING_API_KEY=your-dashscope-api-key
-EMBEDDING_MODEL=qwen3.7-text-embedding
+# 仅在 rag.embedding.provider 为 openai_compatible 时使用下列云端配置
+# EMBEDDING_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+# EMBEDDING_API_KEY=your-dashscope-api-key
+# EMBEDDING_MODEL=qwen3.7-text-embedding
 MULTIMODAL_API_KEY=your-deepseek-vision-api-key
 BOCHA_API_KEY=your-bocha-api-key
 DINGTALK_WEBHOOK_URL=
@@ -153,7 +155,11 @@ processing:
 
 原始邮件保存在 `data/inbox_spool/`。待审核草稿、未办结的转人工邮件、待处理、重试、死信和待确认投递的原件均保留。已发送、已拒绝、跳过自身或过期邮件的原件在超过 `spool_retention_days` 后可清理。对未办结工单需要另行关注磁盘占用。
 
-`hybrid` 已内置 BM25、型号精确召回、DashScope 向量召回和 RRF 融合，可按需启用本地重排。Embedding 不可用时自动降级为 BM25，低置信度结果转人工。使用可直接调用百炼 API 的 `EMBEDDING_API_KEY` 后运行 `python main.py rag-build` 构建增量向量索引。
+默认使用 [本机 Ollama 与 BGE-M3](docs/BGE-M3-Windows.md)。`rag.embedding.provider: ollama` 只读取 YAML 中的本机模型和地址，忽略启动进程继承的云端向量环境变量。切换为 `openai_compatible` 时，环境变量、`.env`、YAML 按此顺序生效。不同模型请使用独立的 `rag.index_path`，先执行 `python main.py rag-build` 建库。
+
+工作台「系统设置 → 连接检测 → 检测向量服务」使用一条固定测试文本检查实际客户端与本地索引，不读取客户邮件。向量调用失败时先用 BM25。当前进程遇到一般故障后等待 30 秒，HTTP 401/403 等待 300 秒，到期后由下一次检索自动重试。手动检测可提前复检。此机制不会自动启动 Ollama 或重建索引。
+
+售后检索对端口、扫码绑定、PoE、DHCP、VLAN 等词做中英扩展。相同售后条目中，已达到门槛的原因或解决方案可优先于重复的症状表述。明确的询价和开票请求不会仅因出现型号而命中技术资料。
 
 当前 `config.yaml` 已启用 DeepSeek 多模态。投入实际邮箱处理前，请确认 API Key、模型权限、费用和人工审核流程：
 
@@ -300,6 +306,9 @@ Web 工作台支持：
 | `python main.py quality-report 7` | 只读统计最近 7 个自然日的 AI 处理决定、阻断原因和知识缺口 |
 | `python main.py rag-build` | 增量构建知识向量索引 |
 | `python main.py rag-search 查询` | 调试检索命中、来源和置信度 |
+| `python main.py rag-health` | 主动检测向量服务、模型维度和有效索引覆盖率，不收发邮件 |
+| `python main.py rag-eval-support` | 用 [中英文售后题集](evaluation/support_cases.jsonl) 评估回答依据与无答案误命中，不改写原评测集 |
+| `python main.py rag-eval-support --holdout` | 用 [独立验收题集](evaluation/support_holdout.jsonl) 检查其他表达方式，指标释义见 [评测说明](evaluation/README.md) |
 | `python main.py rag-eval` | 计算 Hit@1、Hit@3、MRR 和来源命中率 |
 | `python main.py install-task` | 安装 Windows 邮件轮询计划任务 |
 | `python main.py remove-task` | 删除 Windows 邮件轮询计划任务 |
@@ -307,6 +316,24 @@ Web 工作台支持：
 | `python main.py remove-web-task` | 取消 Web 登录自启并停止对应进程 |
 
 `ID` 是数据库中保存的邮件 `Message-ID`。
+
+## 相似历史案例
+
+登录后打开「历史案例」，输入型号或现象，如 PoE 供电、VLAN、光模块等，可按问题类型筛选。也可以在邮件详情中展开「相似历史案例」，以当前来信为检索条件，再补充关键词。
+
+- 系统优先从已确认投递的回复中取证。旧邮件没有投递记录时，要求邮件状态为已回复、有回复时间，且同一发件人和邮件编号只有一份不同的客服回复。人工工单只使用已解决状态的最近一次结案说明。未审批草稿、状态不确定的投递、重开未结案的工单均不作为处理方案。
+- 检索在本机完成。根据可识别的型号、常见中英文网络术语和关键词排序，排除当前会话并合并重复内容。相关度分值反映文本匹配程度，不代表方案有多大概率有效。无法确认型号时，仍可能显示通用案例。使用前应核对型号、硬件版本、固件和现场条件。
+- 检索不会修改草稿、向客户发信或将历史回复发给模型。结果摘录过滤了常见联系方式、凭据、签名和引用内容。客户在正文中提到的人名、公司名和其他非标准敏感内容可能保留。带有邮件标识的内部链接与案例均不应对外分享。
+
+## 售后分析
+
+打开「售后分析」后，页面默认展示全时段技术售后。可切换至全部来信，按自然日选择日期范围。在环形图、饼图、矩形树图、层级树或明细表中选择某一类型，可联动下方来信趋势、处理状态和转人工原因。点击趋势柱能放大时段。点击「导出 CSV」下载当前时段和统计范围的类型明细。
+
+每封邮件按唯一邮件编号统计一次，排除自发、重复或明确跳过的过期邮件。同一问题的多轮往来可能有多个编号。技术售后包括故障排查、安装配置、网络连接、软件固件、使用指导、其他技术问题、兼容性问题和技术参数咨询。沿用已有意图分类，旧标签「故障」归入故障排查，其余无法识别的分类单列为未分类。选择全部来信时另纳入业务问题、其他和未分类。
+
+趋势按系统记录的收件日期统计，部分旧版记录保存的是入库时间。收件日期缺失时使用首次处理日期，两者均不可用的邮件只纳入全时段总量。处理状态是当前状态。转人工原因取首个阻断原因，历史转交复核单独统计。转人工占比不能作为故障率或客户问题未解决率。
+
+在项目根目录运行 `python scripts/export_support_report.py` 可将报表导出到 `outputs/`。依赖已安装的 Python 项目环境和前端 Node.js 依赖。导出的 HTML 仅包含汇总数，使用浏览器直接打开即可切换图表、筛选和导出 CSV。它是生成时的静态数据快照，不会同步最新邮件。
 
 ## AI 回复质量排查
 

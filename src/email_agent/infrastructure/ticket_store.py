@@ -17,12 +17,14 @@ _FIRST_PROCESSED = """
                    substr(p.first_processed_at,20) GLOB '.[0-9][0-9][0-9][0-9][0-9][0-9]')
          THEN p.first_processed_at END
 """
+# 人工工单表尚未建立时，从转人工邮件的首次处理时间开始计算待认领时长。
 _UNASSIGNED = f"""
     WITH tickets AS (
         SELECT p.message_id, p.sender, {_FIRST_PROCESSED} AS followup_since
         FROM processed_emails p WHERE p.status='escalated'
     )
 """
+# 合并邮件和人工操作记录，按当前状态选择跟进计时起点。
 _TICKETS = f"""
     WITH source AS (
         SELECT p.message_id, p.subject, p.sender,
@@ -42,6 +44,7 @@ _TICKETS = f"""
         FROM source
     )
 """
+# 列表和详情共用的字段，只有存在有效跟进起点且达到时限才标记为超时。
 _FIELDS = """
     message_id, subject, sender, status, assignee, version, created_at, updated_at, resolved_at,
     COALESCE(followup_since <= :cutoff, 0) AS overdue
@@ -49,21 +52,29 @@ _FIELDS = """
 
 
 def _cutoff(now: datetime) -> str:
+    """计算本地时间往前 24 小时的跟进截止点。"""
     return (now - timedelta(hours=24)).isoformat(" ", timespec="microseconds")
 
 
 def _ticket(row: sqlite3.Row) -> dict:
+    """将工单查询结果转成字典，并将 SQLite 的超时标记转换为布尔值。"""
     return dict(row, overdue=bool(row["overdue"]))
 
 
 class TicketStore:
+    """管理转人工邮件的负责人、跟进进度和按版本保存的操作历史。"""
+
     def __init__(self, db, clock=None):
+        """初始化人工工单数据和历史表，可指定跟进计时使用的时钟。"""
+        # 工单与原邮件共享的业务库，通过 Message-ID 关联。
         self.db = db
+        # 计算超时状态和记录人工操作时间所用的本地时钟。
         self.clock = clock or datetime.now
         self._init_schema()
 
     @contextmanager
     def _connect(self, *, write=False):
+        """按读写模式开启工单事务，退出时自动提交或回滚并关闭连接。"""
         # 列表统计和分页读取同一快照。修改时先获取写锁，再判断版本及来源状态。
         with closing(sqlite3.connect(self.db.db_path, timeout=15)) as conn, conn:
             conn.row_factory = sqlite3.Row
@@ -72,9 +83,11 @@ class TicketStore:
             yield conn
 
     def _init_schema(self):
+        """建立工单表、操作历史表及原邮件变更时使用的清理触发器。"""
         with closing(sqlite3.connect(self.db.db_path, timeout=15)) as conn, conn:
             # 原有的邮件库连接未必启用外键。删除邮件或同 ID 替换原件时，
             # 由触发器清理该邮件的处理状态和备注，避免新工单继承旧记录。
+            # version 标识最新操作版本，started_at 记录本轮跟进起点，resolved_at 记录结案时间。
             conn.executescript("""
                 BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS manual_tickets (
@@ -115,6 +128,7 @@ class TicketStore:
             """)
 
     def list_tickets(self, status="open", page=1, page_size=20, query="", assignee=""):
+        """分页查询人工工单，并返回相同负责人及关键词条件下的各状态数量。"""
         if status not in (*STATES, "open", "all", "overdue"):
             raise ValueError("无效的工单筛选状态")
         if type(page) is not int or type(page_size) is not int or not 1 <= page_size <= 100:
@@ -173,6 +187,7 @@ class TicketStore:
 
     @staticmethod
     def _read(conn, message_id, now, *, history):
+        """从当前事务读取已转人工的邮件，按需附上按版本倒序排列的操作历史。"""
         row = conn.execute(
             _TICKETS + "SELECT " + _FIELDS + " FROM tickets WHERE message_id=:message_id",
             {"message_id": message_id, "cutoff": _cutoff(now)},
@@ -192,10 +207,12 @@ class TicketStore:
         return ticket
 
     def get_ticket(self, message_id):
+        """按原邮件编号读取工单详情和完整操作历史。"""
         with self._connect() as conn:
             return self._read(conn, message_id, self.clock(), history=True)
 
     def update_ticket(self, message_id, *, action, actor, version, note="", assignee=""):
+        """按提交版本校验变更，在同一事务内更新负责人、计时状态和操作历史。"""
         change = TicketAction.validate(action, actor, version, note, assignee)
         with self._connect(write=True) as conn:
             now = self.clock()

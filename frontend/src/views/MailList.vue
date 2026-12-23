@@ -145,14 +145,18 @@ import { getStatusLabel, getStatusType, formatMailTime } from '@/utils/mailDispl
 
 const router = useRouter()
 
+// 加载标记和当前页的邮件明细，切换条件后由最新查询更新。
 const loading = ref(false)
 const mails = ref([])
+// 关键词和处理状态共同限定检索范围，默认展示待审核邮件。
 const searchQuery = ref('')
 const currentStatus = ref('draft_ready')
+// 页码从 1 开始，pageSize 为每页条数，total 为所有匹配项的数量。
 const currentPage = ref(1)
 const pageSize = ref(20)
 const total = ref(0)
 
+// 概览卡片按全邮箱状态计数，total 汇总后端返回的所有状态。
 const stats = ref({
   draft_ready: 0,
   replied: 0,
@@ -161,12 +165,15 @@ const stats = ref({
   total: 0
 })
 
+// 取地址中 @ 前的部分作为简短显示名，缺失时使用占位名称。
 const senderName = (sender) => String(sender || '未知发件人').split('@')[0]
+// 用显示名的首字符生成列表头像。
 const senderInitial = (sender) => senderName(sender).charAt(0).toUpperCase() || '?'
 
 // 切换筛选条件时，较早发出的请求可能更晚返回。只有最新请求能更新列表。
 let requestSequence = 0
 
+// 根据筛选条件和页码读取邮件列表，忽略已失效的响应。
 const loadMails = async () => {
   const sequence = ++requestSequence
   loading.value = true
@@ -198,17 +205,20 @@ const loadStats = async () => {
   }
 }
 
+// 将新筛选条件应用到第一页。
 const handleSearch = () => {
   // 筛选条件改变后结果页数可能减少，从首页开始查询，避免停留在空页。
   currentPage.value = 1
   loadMails()
 }
 
+// 保留当前筛选条件，同时刷新列表和全局统计。
 const handleRefresh = () => {
   loadMails()
   loadStats()
 }
 
+// 将邮件标识编码后打开详情，避免标识中的斜线改变路由。
 const handleView = (row) => {
   router.push(`/mails/${encodeURIComponent(row.message_id)}`)
 }

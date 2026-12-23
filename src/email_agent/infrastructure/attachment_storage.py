@@ -11,38 +11,49 @@ from email_agent.domain.models import EmailAttachment
 
 @dataclass(frozen=True)
 class StoredAttachment:
-    attachment_id: str
-    filename: str
-    content_type: str
-    source: str
-    path: str
-    size_bytes: int
-    extracted_text: str = ""
-    extraction_status: str = "not_extracted"
-    extraction_error: str = ""
-    metadata: dict[str, Any] = field(default_factory=dict)
+    """已保存的普通附件，提取结果和原始文件分开记录。"""
+
+    attachment_id: str  # 关联下载请求和附件清单的标识
+    filename: str  # 审核时展示的文件名
+    content_type: str  # 选择提取方式所依据的 MIME 类型
+    source: str  # 附件在原始邮件中的呈现方式
+    path: str  # 原件的本地存储位置
+    size_bytes: int  # 原件的字节数
+    extracted_text: str = ""  # 按单文件字符上限保留的正文预览
+    extraction_status: str = "not_extracted"  # 区分已提取、仅记录元数据或提取失败
+    extraction_error: str = ""  # 解析失败、解码异常或文本截断的说明
+    metadata: dict[str, Any] = field(default_factory=dict)  # 过滤原始载荷后的扩展信息
 
 
 class AttachmentStorage:
-    PDF_TYPES = {"application/pdf"}
+    """按来信隔离普通附件的存储位置，限制单个文件的提取量。"""
+
+    PDF_TYPES = {"application/pdf"}  # 使用 PDF 文本解析器的类型
+    # 使用 Word 段落解析器的类型
     DOCX_TYPES = {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     }
+    # 使用工作簿解析器的类型
     XLSX_TYPES = {
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     }
-    TEXT_TYPES = {"text/csv", "text/plain"}
+    TEXT_TYPES = {"text/csv", "text/plain"}  # 可按 UTF-8 文本读取的类型
 
     def __init__(self, root: Path, config: dict | None = None):
-        self.root = Path(root)
-        self.config = config or {}
+        """从配置读取数量、文件大小和提取字符数三项独立限制。"""
+        self.root = Path(root)  # 所有来信附件的存储根目录
+        self.config = config or {}  # 普通附件的保存和文本提取配置
+        # 单封邮件允许处理的附件数量上限。
         self.max_attachments_per_email = int(self.config.get("max_attachments_per_email", 8))
+        # 单个附件允许保存的最大字节数。
         self.max_attachment_bytes = int(self.config.get("max_attachment_bytes", 10 * 1024 * 1024))
+        # 每个文件可保留的正文字符数，超出时记录截断提示。
         self.max_extracted_chars = max(0, int(self.config.get("max_extracted_chars", 12000)))
 
     def save(
         self, message_id: str, attachments: list[EmailAttachment]
     ) -> tuple[list[StoredAttachment], list[str]]:
+        """校验并保存附件，分别返回已保存的文件和超限等处理错误。"""
         message_dir = self._message_dir(message_id)
         message_dir.mkdir(parents=True, exist_ok=True)
         stored, errors = [], []
@@ -77,6 +88,7 @@ class AttachmentStorage:
 
     @staticmethod
     def manifest(stored: list[StoredAttachment]) -> list[dict]:
+        """将文件位置、有限的文本预览及提取状态整理为可持久化的附件清单。"""
         return [
             {
                 "attachment_id": item.attachment_id,
@@ -94,6 +106,7 @@ class AttachmentStorage:
         ]
 
     def _message_dir(self, message_id: str) -> Path:
+        """根据邮件 ID 摘要生成子目录，解析后的目录必须仍在附件根目录下。"""
         digest = hashlib.sha256(str(message_id or "unknown").encode("utf-8")).hexdigest()[:32]
         directory = (self.root / digest).resolve()
         root = self.root.resolve()
@@ -102,6 +115,7 @@ class AttachmentStorage:
         return directory
 
     def _unique_path(self, directory: Path, filename: str, attachment_id: str) -> Path:
+        """结合文件名和附件标识生成存储路径，拒绝指向邮件目录之外的路径。"""
         clean = self._safe_filename(filename)
         stem = Path(clean).stem[:80] or "attachment"
         suffix = Path(clean).suffix.lower()[:10] or ".bin"
@@ -114,11 +128,13 @@ class AttachmentStorage:
 
     @staticmethod
     def _safe_filename(filename: str) -> str:
+        """去除文件名中的路径和不支持字符，缺少有效名称时使用默认文件名。"""
         name = Path(str(filename or "")).name.strip()
         name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" ._")
         return name or "attachment.bin"
 
     def _extract(self, item: EmailAttachment, path: Path) -> tuple[str, str, str]:
+        """根据文件类型提取正文，分别返回预览、处理状态及失败或截断说明。"""
         content_type = item.content_type.lower().split(";", 1)[0].strip()
         # 探测上限之外的一个字符。超限时仍保留预览，同时阻止普通邮件直接发送。
         probe_limit = self.max_extracted_chars + 1
@@ -144,6 +160,7 @@ class AttachmentStorage:
 
     @staticmethod
     def _extract_pdf(path: Path, max_chars: int) -> str:
+        """在字符预算内逐页提取 PDF 可读文本，不对扫描图片执行文字识别。"""
         from pypdf import PdfReader
 
         reader = PdfReader(str(path))
@@ -161,10 +178,12 @@ class AttachmentStorage:
 
     @staticmethod
     def _safe_metadata(value) -> dict[str, Any]:
+        """从扩展属性中移除二进制内容和原始载荷字段。"""
         if not isinstance(value, dict):
             return {}
 
         def clean(item):
+            """递归清理嵌套字典和列表，避免把附件原件写入清单。"""
             if isinstance(item, (bytes, bytearray, memoryview)):
                 return None
             if isinstance(item, dict):
@@ -187,6 +206,7 @@ class AttachmentStorage:
 
     @staticmethod
     def _extract_docx(path: Path, max_chars: int) -> str:
+        """按文档顺序提取正文及表格内段落，达到字符预算时停止。"""
         from docx import Document
         from docx.oxml.ns import qn
         from docx.text.paragraph import Paragraph
@@ -208,6 +228,7 @@ class AttachmentStorage:
 
     @staticmethod
     def _extract_xlsx(path: Path, max_chars: int) -> str:
+        """只读提取非空单元格及对应工作表名，公式使用文件中已有的缓存结果。"""
         from openpyxl import load_workbook
 
         # 只读取表格中已保存的值。公式单元格若没有缓存结果，在这里会读到空值。
@@ -238,6 +259,7 @@ class AttachmentStorage:
 
 
 def format_attachment_context(stored: list[StoredAttachment], max_chars: int) -> str:
+    """汇总各附件文件名和可读文本，再应用整封邮件的上下文字符上限。"""
     if max_chars <= 0:
         return ""
     # 单个文件的提取限额和整封邮件的上下文限额分别生效。

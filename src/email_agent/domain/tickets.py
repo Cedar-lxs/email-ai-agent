@@ -7,7 +7,7 @@ class TicketConflict(Exception):
     """当前状态不允许操作或工单已被其他人更新，客户端应先刷新。"""
 
 
-STATES = ("unassigned", "in_progress", "waiting_customer", "resolved")
+STATES = ("unassigned", "in_progress", "waiting_customer", "resolved")  # 工单从待认领到已解决的可用状态。
 # 备注不会改变负责人或跟进周期。改派待客户回复的工单时，沿用等待状态。
 _TRANSITIONS = {
     "claim": {"unassigned": "in_progress"},
@@ -25,6 +25,7 @@ _TRANSITIONS = {
 
 
 def clean_text(value: str, label: str, limit: int, *, multiline: bool = False) -> str:
+    """去除首尾空白并检查字符数和控制字符，多行备注允许换行与制表符。"""
     if not isinstance(value, str):
         raise ValueError(f"{label}必须为文本")  # noqa: TRY004 - 业务输入校验统一对应 HTTP 400
     value = value.strip()
@@ -37,14 +38,17 @@ def clean_text(value: str, label: str, limit: int, *, multiline: bool = False) -
 
 @dataclass(frozen=True)
 class TicketAction:
-    action: str
-    actor: str
-    version: int
-    note: str
-    assignee: str
+    """一次工单操作的输入快照，包含操作者看到的工单版本。"""
+
+    action: str  # 认领、分派、结单等操作类型
+    actor: str  # 执行本次操作的人员
+    version: int  # 操作前读取的版本号，防止覆盖他人的变更
+    note: str  # 处理说明，备注、结单和重开时必填
+    assignee: str  # 分派时指定的新负责人，其他操作留空
 
     @classmethod
     def validate(cls, action, actor, version, note, assignee):
+        """校验动作及其必填项，生成可用于状态变更的操作记录。"""
         if not isinstance(action, str) or action not in _TRANSITIONS:
             raise ValueError("不支持该工单操作")
         if type(version) is not int or version < 0:
@@ -63,6 +67,7 @@ class TicketAction:
         return cls(action, actor, version, note, assignee)
 
     def apply(self, status: str, assignee: str, version: int) -> tuple[str, str]:
+        """核对版本和当前状态后返回新状态与负责人，冲突时要求刷新。"""
         if version != self.version:
             raise TicketConflict("工单已更新，请刷新后重试")
         target = _TRANSITIONS[self.action].get(status)

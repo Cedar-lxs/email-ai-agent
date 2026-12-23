@@ -13,9 +13,12 @@ const statusMap = {
   skipped_self: { label: '已跳过', type: 'info' }
 }
 
+// 将状态码转换为审核页面显示的名称。
 export const getStatusLabel = (status) => statusMap[status]?.label ?? status
+// 返回 Element Plus 标签类型，未映射时沿用默认样式。
 export const getStatusType = (status) => statusMap[status]?.type ?? ''
 
+// 将决策记录中的阻断原因转换为审核人可核对的说明。
 const reasonLabels = {
   recipient_unverified: '收件地址需人工核对',
   smtp_uncertain: 'SMTP 发送结果待核实',
@@ -35,6 +38,7 @@ const reasonLabels = {
   unknown: '原因未记录'
 }
 
+// 合并初始决策和最新投递状态，避免已处理的待确认记录继续提示发送风险。
 export function getDecisionSummary(decision, status) {
   if (['prepared', 'sending'].includes(status)) return { action: status, reasons: [] }
   // 投递账本同时覆盖人工发送和中断恢复。旧记录中缺失的决策不能据此推断为发送失败。
@@ -54,6 +58,7 @@ export function getDecisionSummary(decision, status) {
   return { action: !action || action === 'unknown' ? status : action, reasons }
 }
 
+// 按本地时间显示邮件日期，详情页可额外显示秒数，无法解析时保留原值。
 export function formatMailTime(time, showSeconds = false) {
   if (!time) return '—'
   // SQLite 的时间戳以空格分隔日期和时间，转成浏览器可识别的本地时间格式。

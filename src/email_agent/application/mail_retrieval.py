@@ -30,14 +30,18 @@ _TOPICS = (
     "firmware 固件版本 版本号",
     "indicator led blinking 指示灯 闪烁 不亮 亮灯",
 )
+# 同组中英文词统一映射到首词，用于比较公开搜索结果的主题。
 _TOPIC_MAP = {word: group.split()[0] for group in _TOPICS for word in group.split()}
+# 外搜主题比对时排除的通用词，防止仅凭设备大类判定相关。
 _GENERIC = set(
     "switch switches network troubleshooting error failed failure 交换机 网络 故障".split()
 )
+# 从公开词中识别疑似设备型号，另行检查型号是否一致。
 _MODEL = re.compile(r"[a-z][a-z-]*\d{2,4}[a-z]{0,2}")
 
 
 def _web_topics(public_terms: str) -> tuple[set[str], set[str]]:
+    """分离公开检索词中的型号和故障主题，排除 RJ45 等通用接口词。"""
     words = set(public_terms.lower().split())
     models = {term for term in words if term != "rj45" and _MODEL.fullmatch(term)}
     topics = {_TOPIC_MAP.get(term, term) for term in words - models - _GENERIC}
@@ -48,21 +52,35 @@ def _web_topics(public_terms: str) -> tuple[set[str], set[str]]:
 class MailEvidence:
     """本地检索结果。外部查询留给调用方根据风险和命中数决定是否使用。"""
 
+    # 供生成回复参考的知识片段、产品资料或型号冲突时的澄清提示。
     knowledge: str
+    # 通过分数筛选的本地知识片段数，不含产品资料。
     hit_count: int
+    # 本次检索采用的本地片段最低分。
     min_confidence: float
+    # 命中产品的规格摘要，未找到产品时为空。
     product_context: str
+    # 产品资料与来信、图片等证据之间的冲突，供发信前复核。
     product_conflicts: list[str]
+    # 仅供外部搜索的公开检索条件，不需要外搜时查询文本为空。
     web_query: RetrievalQuery
+    # 本地检索方式、候选命中或跳过原因，供工作台追溯。
     trace: dict
 
 
 @dataclass(frozen=True)
 class MailRetrieval:
+    """综合原文、译文、媒体与附件生成本地检索依据及可用的外搜词。"""
+
+    # 按结构化条件返回本地知识候选片段。
     retriever: KnowledgeRetriever
+    # 从邮件和附件文本提取型号等标识的函数。
     extract_identifiers: Callable[[str], list[str]]
+    # 可选产品索引，用于统一型号及核对规格。
     product_index: ProductIndex | None
+    # 置信度筛选前最多召回的知识片段数。
     top_k: int
+    # 片段分数达到该值才计入本地命中。
     min_confidence: float
 
     @staticmethod
@@ -81,6 +99,7 @@ class MailRetrieval:
     def _models_disagree(
         self, email: ParsedEmail, observation: MultimodalObservation | None
     ) -> bool:
+        """判断来信与图片中可识别的标准型号是否完全没有交集。"""
         if not self.product_index or not observation:
             return False
         # 只比较客户原文与图片中的产品型号。译文、普通附件和设备序列号不能覆盖任一方。
@@ -107,6 +126,7 @@ class MailRetrieval:
         attachments: list[StoredAttachment],
         attachment_context: str,
     ) -> MailEvidence:
+        """先核对型号，再检索本地资料并准备外搜条件，此处不发起联网请求。"""
         if self._models_disagree(email, observation):
             # 两套产品资料都不能作为回复依据。仅提供澄清指引，沿用冲突草稿的人工审核流程。
             return MailEvidence(
@@ -200,6 +220,7 @@ class MailRetrieval:
 
 
 def _visual_terms(observation: MultimodalObservation | None) -> list[str]:
+    """合并图像识别出的文字、设备状态和管理类型同义词，供本地检索。"""
     if not observation:
         return []
     terms = []
@@ -227,6 +248,7 @@ def _visual_terms(observation: MultimodalObservation | None) -> list[str]:
 
 
 def _visual_ids(observation: MultimodalObservation | None) -> list[str]:
+    """从识别结果提取产品与设备标识，转成小写后去重。"""
     if not observation:
         return []
     identifiers = []
@@ -236,6 +258,7 @@ def _visual_ids(observation: MultimodalObservation | None) -> list[str]:
 
 
 def _attachment_terms(stored_attachments: list[StoredAttachment]) -> list[str]:
+    """取附件文件名去掉最后一个扩展名，作为本地检索词。"""
     terms = []
     for item in stored_attachments:
         filename = Path(item.filename).stem.strip()
@@ -245,6 +268,7 @@ def _attachment_terms(stored_attachments: list[StoredAttachment]) -> list[str]:
 
 
 def _product_terms(records: list[ProductRecord]) -> list[str]:
+    """汇总产品型号、管理类型、供电、端口和版本等规格词。"""
     terms = []
     for record in records:
         terms.extend([record.model, record.family, record.management_type, record.poe])

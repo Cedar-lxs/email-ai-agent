@@ -8,6 +8,9 @@ from email_agent.infrastructure.dingtalk import DingTalkResult
 
 
 class MonitoringService:
+    """协调监控检查、钉钉通知和工作台上的告警处置。"""
+
+    # 告警生命周期对应的钉钉标题标签。
     KIND_LABELS = {
         "triggered": "触发",
         "reminder": "提醒",
@@ -15,17 +18,27 @@ class MonitoringService:
     }
 
     def __init__(self, engine, store, notifier, config=None, clock=None, worker_id=None):
+        """载入监控配置，根据通知超时和重试次数为发送任务预留租期。"""
+        # 按当前运行信号计算告警并登记待发通知。
         self.engine = engine
+        # 保存心跳、告警、邮件订阅和通知投递状态。
         self.store = store
+        # 负责向已配置的钉钉通道发送消息。
         self.notifier = notifier
         source = config or {}
         if isinstance(source.get("monitoring"), dict):
             source = source["monitoring"]
+        # 当前监控配置，包含工作台链接、通知批量和数据保留策略。
         self.config = source
+        # 监控总开关，关闭时跳过定期检查和测试通知。
         self.enabled = bool(source.get("enabled", True))
+        # 告警评估和通知显示时间使用的本地时钟。
         self.clock = clock or datetime.now
+        # 领取通知的执行者标识，用于核验发送权限。
         self.worker_id = worker_id or f"monitor-{uuid.uuid4().hex[:12]}"
+        # 恢复通知的有效时长，沿用重复提醒间隔，单位为分钟。
         self.recovery_window_minutes = max(1, int(source.get("reminder_cooldown_minutes", 60)))
+        # 当前执行者持有单条通知的租期，单位为秒。
         self.lease_seconds = max(1, int(source.get("notification_lease_seconds", 60)))
         timeout = getattr(notifier, "timeout_seconds", None)
         retries = getattr(notifier, "retries", None)
@@ -34,6 +47,7 @@ class MonitoringService:
             self.lease_seconds = max(self.lease_seconds, 4 * timeout * (retries + 1) + 5)
 
     def _message(self, item) -> dict:
+        """根据通知类型组装钉钉标题和正文，邮件动态只展示计数及统计时间。"""
         payload = item.payload or {}
         if item.kind == "test":
             return {
@@ -94,6 +108,7 @@ class MonitoringService:
         return {"title": title, "text": text}
 
     def _deliver(self, item):
+        """复核领取凭证后发送并登记结果，失去处理权时返回 None。"""
         message = self._message(item)
         if item.lease_owner != self.worker_id or not self.store.begin_dispatch(
             item, recovery_window_minutes=self.recovery_window_minutes
@@ -122,6 +137,7 @@ class MonitoringService:
         return result if recorded else None
 
     def run_once(self) -> dict:
+        """评估告警、汇总邮件动态、发送到期通知并清理超过保留期的记录。"""
         if not self.enabled:
             return {
                 "ok": True,
@@ -193,6 +209,7 @@ class MonitoringService:
             raise
 
     def summary(self) -> dict:
+        """汇总告警数量、收信和监控心跳以及钉钉通道状态。"""
         return {
             "enabled": self.enabled,
             "alerts": self.store.alert_counts(),
@@ -212,15 +229,19 @@ class MonitoringService:
         }
 
     def list_alerts(self, statuses, page=1, page_size=20):
+        """按告警状态筛选并分页返回结果。"""
         return self.store.list_alerts(statuses, page, page_size)
 
     def alert_detail(self, alert_id):
+        """按告警编号查询详情，供工作台核实异常。"""
         return self.store.get_alert_detail(alert_id)
 
     def acknowledge(self, alert_id, actor, reason):
+        """记录确认人和处理原因，故障是否恢复仍由规则判断。"""
         return self.store.acknowledge_alert(alert_id, actor, reason)
 
     def disable_mail_notifications(self) -> None:
+        """关闭新增邮件提醒，重新启用时不补发停用期间的记录。"""
         self.store.disable_mail_notifications()
 
     def send_test_notification(self, *, enable_mail: bool = False) -> dict:

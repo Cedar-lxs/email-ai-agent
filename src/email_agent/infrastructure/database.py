@@ -12,9 +12,14 @@ from .processing_time import repair_first_processed_at
 
 
 class EmailDB:
+    """邮件工作台的 SQLite 存储，按 Message-ID 关联处理结果、审核草稿和客户会话。"""
+
     def __init__(self, db_path: str = "./data/emails.db"):
+        """打开运行库并初始化表结构，写入时允许其他连接继续读取已提交的记录。"""
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        # 任务、监控等独立事务也使用此路径打开同一个数据库。
         self.db_path = str(Path(db_path))
+        # 业务查询连接，按列名读取结果，遇到写锁最多等待 15 秒。
         self.conn = sqlite3.connect(self.db_path, timeout=15, check_same_thread=False)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA busy_timeout=15000")
@@ -22,6 +27,10 @@ class EmailDB:
         self._init_tables()
 
     def _init_tables(self):
+        """初始化邮件、配置和会话表，并为旧记录补齐字段与可用的邮件标识。"""
+        # received_at 记录收件时间，first_processed_at 记录首次处理时间，供工单跟进计时。
+        # draft_text 保存正文快照，draft_path 指向可编辑的草稿文件，in_reply_to 指向上一封邮件。
+        # *_trace 存放检索、识别和决策过程，*_manifest 只存文件清单，均按 JSON 读写。
         self.conn.executescript("""
             CREATE TABLE IF NOT EXISTS processed_emails (
                 message_id TEXT PRIMARY KEY,
@@ -121,6 +130,7 @@ class EmailDB:
             return repair_first_processed_at(conn, apply=apply, status=status)
 
     def is_processed(self, message_id: str) -> bool:
+        """判断再次遇到同一邮件时能否跳过处理，失败和待重试记录仍需处理。"""
         row = self.conn.execute(
             "SELECT status FROM processed_emails WHERE message_id = ?", (message_id,)
         ).fetchone()
@@ -206,6 +216,7 @@ class EmailDB:
         *,
         received_at: str = "",
     ):
+        """按邮件标识写入最新分类、正文与处理状态，并清除先前的错误信息。"""
         # 首次处理时间与收件时间分别保存，重试或跨日补收都不覆盖原始时间。
         first_processed = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self._write_mail(
@@ -244,6 +255,7 @@ class EmailDB:
         *,
         delivery_id: str = "",
     ):
+        """同步审核状态和草稿信息，切换至 replied 时记录本次回复时间。"""
         replied_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S") if status == "replied" else None
         # 只更新状态时，空参数表示沿用原有草稿和备注。
         self._write_mail(
@@ -271,6 +283,7 @@ class EmailDB:
         )
 
     def record_error(self, message_id: str, error: str, keep_status: bool = False):
+        """截取前 1000 个字符记录最近错误并累加重试次数，可选择保留原状态。"""
         status_sql = "status=status" if keep_status else "status='failed'"
         self._write_mail(
             f"""
@@ -281,6 +294,7 @@ class EmailDB:
         )
 
     def mark_failed(self, message_id: str, error: str):
+        """将邮件标记为处理失败，使其能够再次进入处理流程。"""
         self.record_error(message_id, error)
 
     def _mail_overview(self):
@@ -298,6 +312,7 @@ class EmailDB:
         return f"(SELECT p.*, p.rowid AS sort_id, {effective} AS visible_status FROM processed_emails p) AS m"
 
     def get_pending_drafts(self):
+        """按收件时间倒序列出仍可审核的草稿及其文件路径。"""
         # 命令行需要列出全部待审邮件，只读取展示字段，避免同时加载正文和附件清单。
         return self.conn.execute(f"""
             SELECT message_id, sender, subject, draft_path
@@ -328,12 +343,14 @@ class EmailDB:
         return where, params
 
     def count_emails(self, status: str = "all", query: str = "") -> int:
+        """按工作台可见状态和关键词统计匹配总数，供分页使用。"""
         where, params = self._email_filter(status, query)
         return self.conn.execute(
             f"SELECT COUNT(*) FROM {self._mail_overview()}{where}", params
         ).fetchone()[0]
 
     def get_emails(self, status: str = "all", query: str = "", limit: int = 200, offset: int = 0):
+        """按收件时间倒序读取一页邮件，返回投递记录修正后的状态。"""
         where, params = self._email_filter(status, query)
         # 收件时间只精确到秒，同秒入库按 rowid 倒序，避免相邻页出现重复记录。
         rows = self.conn.execute(
@@ -352,6 +369,7 @@ class EmailDB:
         return result
 
     def get_status_counts(self):
+        """按工作台显示的状态汇总封数，返回状态到数量的映射。"""
         return {
             row["status"]: row["count"]
             for row in self.conn.execute(f"""
@@ -361,11 +379,13 @@ class EmailDB:
         }
 
     def get_email(self, message_id: str):
+        """按 Message-ID 读取原始业务记录，找不到时返回 None。"""
         return self.conn.execute(
             "SELECT * FROM processed_emails WHERE message_id=?", (message_id,)
         ).fetchone()
 
     def get_stats(self):
+        """返回按状态排序的邮件计数行，供统计列表展示。"""
         return self.conn.execute(f"""
             SELECT visible_status AS status, COUNT(*) AS count
             FROM {self._mail_overview()} GROUP BY visible_status
@@ -373,6 +393,7 @@ class EmailDB:
         """).fetchall()
 
     def _has_delivery_ledger(self) -> bool:
+        """判断当前库是否已建投递表，以兼容未记录投递流水的旧库。"""
         return (
             self.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_deliveries'"
@@ -441,6 +462,7 @@ class EmailDB:
         return history[::-1]
 
     def count_customer_tickets(self, sender_email: str) -> int:
+        """按发件地址统计历史工单总数，匹配时忽略地址大小写。"""
         return self.conn.execute(
             "SELECT COUNT(*) FROM processed_emails WHERE lower(sender) = lower(?)",
             (sender_email.strip(),),
@@ -459,6 +481,32 @@ class EmailDB:
         """,
             (sender_email.strip(), limit),
         ).fetchall()
+
+    def support_overview(self):
+        """每个原始邮件编号只取一条。用 EXISTS 避免多次收取或多条处理记录放大计数。"""
+        tables = {
+            row[0] for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        accounts = "SELECT lower(trim(value)) FROM app_settings WHERE key='mailbox_owner'"
+        if "mail_jobs" in tables:
+            accounts += " UNION SELECT DISTINCT lower(trim(account)) FROM mail_jobs"
+        state = "m.visible_status"
+        if "manual_tickets" in tables:
+            state = """CASE WHEN m.visible_status='escalated' AND EXISTS (
+                SELECT 1 FROM manual_tickets t WHERE t.message_id=m.message_id AND t.status='resolved'
+            ) THEN 'resolved' ELSE m.visible_status END"""
+        historical = "0"
+        if {"mail_jobs", "mail_job_events"} <= tables:
+            historical = """EXISTS (SELECT 1 FROM mail_jobs j
+                JOIN mail_job_events e ON e.job_id=j.id AND e.event_type='historical_review'
+                WHERE j.message_id=m.message_id)"""
+        return self.conn.execute(f"""
+            SELECT m.received_at, m.first_processed_at, m.intent, m.decision_trace,
+                   {historical} AS historical, {state} AS status,
+                   trim(COALESCE(m.sender,'')) <> ''
+                       AND lower(trim(m.sender)) IN ({accounts}) AS is_self
+            FROM {self._mail_overview()}
+        """)
 
     def get_today_ticket_stats(self):
         """按本地日期汇总今日接收的工单。"""
@@ -492,10 +540,12 @@ class EmailDB:
         }
 
     def get_setting(self, key: str, default: str = "") -> str:
+        """读取持久化的运行设置，仅在键不存在时使用默认值。"""
         row = self.conn.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
         return row["value"] if row else default
 
     def set_setting(self, key: str, value: str):
+        """新增或覆盖指定配置值，并提交本地更新时间。"""
         self.conn.execute(
             """
             INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, datetime('now','localtime'))
@@ -506,6 +556,7 @@ class EmailDB:
         self.conn.commit()
 
     def delete_emails(self, message_ids: list[str]) -> list[str]:
+        """删除本地邮件和关联会话，尝试清理草稿文件，返回实际查到的邮件编号。"""
         ids = list(dict.fromkeys(value for value in message_ids if value))
         if not ids:
             return []
@@ -531,24 +582,28 @@ class EmailDB:
         return found
 
     def save_retrieval_trace(self, message_id: str, trace: dict):
+        """保存本次检索的命中依据和降级信息，供审核时回溯。"""
         self._write_mail(
             "UPDATE processed_emails SET retrieval_trace=? WHERE message_id=?",
             (json.dumps(trace, ensure_ascii=False), message_id),
         )
 
     def save_media_manifest(self, message_id: str, manifest: list[dict]):
+        """保存图片、视频及衍生文件的索引，供工作台定位媒体。"""
         self._write_mail(
             "UPDATE processed_emails SET media_manifest=? WHERE message_id=?",
             (json.dumps(manifest, ensure_ascii=False), message_id),
         )
 
     def save_multimodal_trace(self, message_id: str, trace: dict):
+        """保存媒体识别结果和诊断信息，供人工复核模型判断。"""
         self._write_mail(
             "UPDATE processed_emails SET multimodal_trace=? WHERE message_id=?",
             (json.dumps(trace, ensure_ascii=False), message_id),
         )
 
     def save_decision_trace(self, message_id: str, trace: dict, *, delivery_id: str = ""):
+        """保存处置动作和判断依据，传入投递编号时一并用于写入校验。"""
         self._write_mail(
             "UPDATE processed_emails SET decision_trace=? WHERE message_id=?",
             (json.dumps(trace, ensure_ascii=False), message_id),
@@ -558,6 +613,7 @@ class EmailDB:
         )
 
     def save_attachment_manifest(self, message_id: str, manifest: list[dict]):
+        """将附件清单与原邮件关联，供下载时查找文件信息。"""
         self._write_mail(
             "UPDATE processed_emails SET attachment_manifest=? WHERE message_id=?",
             (json.dumps(manifest, ensure_ascii=False), message_id),
@@ -565,6 +621,7 @@ class EmailDB:
 
     @staticmethod
     def parse_retrieval_trace(row) -> dict:
+        """解析检索记录，空值或 JSON 解码失败时返回空字典。"""
         try:
             return json.loads(row["retrieval_trace"] or "{}")
         except (json.JSONDecodeError, KeyError, TypeError):
@@ -572,6 +629,7 @@ class EmailDB:
 
     @staticmethod
     def parse_media_manifest(row) -> list[dict]:
+        """读取媒体清单，缺少有效列表时返回空列表。"""
         try:
             value = json.loads(row["media_manifest"] or "[]")
         except (json.JSONDecodeError, KeyError, TypeError):
@@ -580,6 +638,7 @@ class EmailDB:
 
     @staticmethod
     def parse_multimodal_trace(row) -> dict:
+        """读取多模态识别记录，仅接受 JSON 对象。"""
         try:
             value = json.loads(row["multimodal_trace"] or "{}")
         except (json.JSONDecodeError, KeyError, TypeError):
@@ -588,6 +647,7 @@ class EmailDB:
 
     @staticmethod
     def parse_decision_trace(row) -> dict:
+        """读取邮件处置依据，无法解析为对象时返回空字典。"""
         try:
             value = json.loads(row["decision_trace"] or "{}")
         except (json.JSONDecodeError, KeyError, TypeError):
@@ -596,6 +656,7 @@ class EmailDB:
 
     @staticmethod
     def parse_attachment_manifest(row) -> list[dict]:
+        """读取附件列表，兼容没有附件记录的旧邮件。"""
         try:
             value = json.loads(row["attachment_manifest"] or "[]")
         except (json.JSONDecodeError, KeyError, TypeError):
@@ -603,6 +664,7 @@ class EmailDB:
         return value if isinstance(value, list) else []
 
     def save_conversation(self, sender_email: str, message_id: str, role: str, content: str):
+        """追加一条带角色的会话消息，通过客户地址和邮件编号关联回复上下文。"""
         self._write_mail(
             """
             INSERT INTO conversation_history (sender_email, message_id, role, content)

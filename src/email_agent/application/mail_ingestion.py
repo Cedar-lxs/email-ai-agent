@@ -1,4 +1,4 @@
-"""邮件接收"""
+"""按 IMAP 游标接收新邮件并补拉失败的原件。"""
 
 import imaplib
 import uuid
@@ -10,6 +10,8 @@ from email_agent.infrastructure.mail_fetcher import MailFetcher
 
 
 class MailIngestionService:
+    """从 IMAP 文件夹增量收件，保存原件并登记处理任务。"""
+
     def __init__(
         self,
         store,
@@ -20,15 +22,24 @@ class MailIngestionService:
         lookback_days: int = 30,
         clock=None,
     ):
+        """绑定收件来源、原件暂存区和每轮扫描的范围。"""
+        # 管理各邮箱文件夹的扫描游标、补拉计划和新任务。
         self.store = store
+        # 在任务入库前保存原始字节，提供文件路径和校验摘要。
         self.spool = spool
+        # 收件账号，与文件夹共同限定游标归属。
         self.account = account
+        # 当前扫描的 IMAP 文件夹，切换文件夹后 UID 不能混用。
         self.folder = folder
+        # 每轮拉取新 UID 的上限，失败补拉另计名额。
         self.batch_size = max(1, int(batch_size))
+        # 按 IMAP 收件日期回溯的天数，最少一天。
         self.lookback_days = max(1, int(lookback_days))
+        # 用于计算本轮收件起始日期的本地时钟。
         self.clock = clock or datetime.now
 
     def ingest(self, fetcher) -> IngestionResult:
+        """扫描新 UID 并补拉到期邮件，返回新任务、已扫描和延期的 UID。"""
         uid_validity = str(fetcher.select_folder(self.folder))
         if not uid_validity.isdigit():
             raise RuntimeError("IMAP 未返回有效 UIDVALIDITY")

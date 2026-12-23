@@ -1,4 +1,4 @@
-"""经过美化处理、却无法改变业务结果的健康状况报告."""
+"""对外部服务调用进行错误分类和耗时统计，监控写入失败不影响业务处理。"""
 
 import inspect
 import logging
@@ -13,12 +13,19 @@ T = TypeVar("T")
 
 @dataclass(frozen=True)
 class ClassifiedError:
+    """监控可使用的结构化异常信息，避免暴露第三方响应正文。"""
+
+    # 用于按原因聚合故障的稳定错误码。
     code: str
+    # HTTP 状态码，未收到响应或异常与 HTTP 无关时为空。
     http_status: int | None
+    # 是否涉及鉴权失败、拒绝访问或额度耗尽。
     access_or_quota: bool
+    # 从固定文案中选取的提示，可供告警展示。
     safe_summary: str
 
 
+# 错误码对应的提示，不拼接外部异常详情。
 _SUMMARIES = {
     "timeout": "外部服务请求超时",
     "connection_error": "外部服务连接失败",
@@ -34,6 +41,7 @@ _SUMMARIES = {
 
 
 def classify_error(exc: Exception) -> ClassifiedError:
+    """结合异常类型、状态码和额度提示识别外部服务故障。"""
     code = "unexpected_error"
     status = None
     access_or_quota = False
@@ -75,11 +83,17 @@ def classify_error(exc: Exception) -> ClassifiedError:
 
 
 class HealthReporter:
+    """记录外部操作结果和耗时，隔离监控写入异常。"""
+
     def __init__(self, store, logger=None):
+        """指定健康事件的存储位置及写入失败时使用的日志。"""
+        # 保存供告警规则统计的健康事件。
         self.store = store
+        # 持久化失败时仅记录异常类型。
         self.logger = logger or logging.getLogger("email_agent")
 
     def _record(self, *args, **kwargs) -> None:
+        """尝试保存事件，保存失败仅告警，不改变业务结果。"""
         try:
             self.store.record_event(*args, **kwargs)
         except Exception as exc:
@@ -89,6 +103,7 @@ class HealthReporter:
     def success(
         self, component: str, operation: str, *, provider: str = "", metadata: dict | None = None
     ) -> None:
+        """按组件和操作名登记一次成功调用。"""
         self._record(component, operation, "success", provider=provider, metadata=metadata)
 
     def failure(
@@ -100,6 +115,7 @@ class HealthReporter:
         provider: str = "",
         metadata: dict | None = None,
     ) -> ClassifiedError:
+        """登记脱敏后的错误码、状态码和异常类型，返回分类结果。"""
         classified = classify_error(exc)
         safe_metadata = dict(metadata or {})
         safe_metadata["error_class"] = exc.__class__.__name__
@@ -117,6 +133,7 @@ class HealthReporter:
     def track(
         self, component: str, operation: str, callback: Callable[[], T], *, provider: str = ""
     ) -> T:
+        """统计同步调用耗时并原样抛出业务异常，拒绝尚未执行完的协程。"""
         started = time.monotonic()
         try:
             result = callback()
@@ -148,6 +165,7 @@ class HealthReporter:
         *,
         provider: str = "",
     ) -> T:
+        """等待异步操作完成后记录耗时，保留返回值或原始异常。"""
         started = time.monotonic()
         try:
             result = await callback()

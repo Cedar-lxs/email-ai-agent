@@ -1,4 +1,4 @@
-"""邮件流程总调度"""
+"""收件、分流、起草、审核与投递的应用入口。"""
 
 import asyncio
 import imaplib
@@ -59,16 +59,21 @@ def _safe_print(*args, **kwargs):
 
 
 class EmailAgent:
+    """协调收件、意图分流、知识检索、回复审核和投递，供定时任务与工作台共用。"""
+
     def __init__(self, config_path: str = None):
+        """根据运行配置建立邮箱、队列和审核服务，绑定当前邮箱的资料目录。"""
+        # 当前实例使用的邮件、模型、检索和工作流配置。
         self.config = load_config(config_path)
         paths = get_project_paths()
 
-        # 设置日志
+        # 日志路径相对于运行目录解析，便于在计划任务和手动启动时写入同一位置。
         log_dir = resolve_from_root(
             self.config.get("logging", {}).get("dir", "./logs"), paths.runtime_root
         )
         log_level = self.config.get("logging", {}).get("level", "INFO")
         setup_logger("email_agent", log_dir, log_level)
+        # 记录单轮收件、任务处理和依赖服务的异常。
         self.logger = get_logger("email_agent")
         self.logger.info("=" * 60)
         self.logger.info("EmailAgent 初始化开始")
@@ -76,8 +81,10 @@ class EmailAgent:
         # 数据库和草稿跟随运行目录，升级代码后仍可沿用原有邮件和审核记录。
         db_path = resolve_from_root(self.config["database"]["path"], paths.runtime_root)
         draft_path = resolve_from_root(self.config["workflow"]["draft_dir"], paths.runtime_root)
+        # 保存邮件内容、处理状态、决策摘要和工作台设置。
         self.db = EmailDB(str(db_path))
         mail = self.config["mail"]
+        # 以当前邮箱身份生成草稿或向 SMTP 提交回复。
         self.sender = MailSender(
             mail["smtp_server"],
             mail["smtp_port"],
@@ -85,22 +92,34 @@ class EmailAgent:
             mail["password"],
             self.config["ai"].get("company", "Technical Support"),
         )
+        # 用于意图识别、翻译及回复生成的模型客户端。
         self.ai = AIProcessor(self.config["ai"])
+        # 兼容旧调用的知识库入口，提供本地索引和标识符提取。
         self.kb = create_retriever(self.config, paths.knowledge)
+        # 与知识库共用同一实例，供邮件处理和检索评测调用。
         self.retriever = self.kb
+        # 每次本地检索最多召回的候选片段数，后续还需按分数筛选。
         self.top_k = int(self.config.get("rag", {}).get("top_k", 3))
         # 优先沿用工作台上次保存的模式，首次运行才取配置文件的默认值。
         self._refresh_workflow_mode()
+        # 待审核回复的本地文件目录。
         self.draft_dir = str(draft_path)
+        # 本地知识不足时可用的公开技术资料搜索客户端。
         self.web_search = BochaWebSearchClient(self.config.get("web_search", {}))
+        # 允许外搜的意图及引用搜索结果后的自动发信限制。
         self.web_search_config = self.config.get("web_search", {})
+        # 图片、视频及衍生关键帧的存放根目录。
         self.media_root = paths.data / "media"
+        # 保存邮件媒体并生成供审核页读取的文件清单。
         self.media_storage = MediaStorage(self.media_root, self.config.get("multimodal", {}))
+        # 保存普通附件，按配置提取可供起草参考的文本。
         self.attachment_storage = AttachmentStorage(
             paths.data / "attachments", self.config.get("attachments", {})
         )
+        # 从邮件媒体中识别设备信息、故障表现和操作风险。
         self.multimodal_analyzer = MultimodalAnalyzer(self.config)
         product_index_config = self.config.get("product_index", {})
+        # 通过型号核对产品规格，关闭产品索引时使用空索引。
         self.product_index = (
             ProductIndex.from_knowledge(paths.knowledge)
             if (product_index_config.get("enabled", True))
@@ -108,15 +127,22 @@ class EmailAgent:
         )
 
         processing = self.config.get("processing", {})
+        # 同时处理的邮件数量上限。
         self.max_concurrent = int(processing.get("max_concurrent", 3))
+        # IMAP 初筛和任务过期检查共用的回溯天数。
         self.mail_lookback_days = int(processing.get("mail_lookback_days", 30))
+        # 当前收件账号，限定任务归属及原件访问范围。
         self.mail_account = mail["account"]
+        # 管理收件游标、处理租约、审核版本和投递记录。
         self.mail_jobs = MailJobStore(
             self.db, prepared_lease_seconds=processing.get("lease_seconds", 600)
         )
+        # 保存轮询心跳、健康事件、告警和待发通知。
         self.monitoring_store = MonitoringStore(self.db)
+        # 将外部调用结果转为监控事件，避免写入异常中断收件。
         self.health_reporter = HealthReporter(self.monitoring_store, self.logger)
         monitoring_config = self.config.get("monitoring", {})
+        # 按运行信号和邮件队列积压量评估告警。
         self.alert_engine = AlertEngine(
             self.monitoring_store,
             self.mail_jobs,
@@ -124,6 +150,7 @@ class EmailAgent:
             logger=self.logger,
         )
         dingtalk_config = monitoring_config.get("dingtalk", {})
+        # 钉钉通知客户端，地址和签名密钥从运行环境读取。
         self.dingtalk_notifier = DingTalkNotifier(
             os.getenv("DINGTALK_WEBHOOK_URL", ""),
             secret=os.getenv("DINGTALK_SECRET", ""),
@@ -131,14 +158,17 @@ class EmailAgent:
             retries=dingtalk_config.get("retries", 2),
             enabled=dingtalk_config.get("enabled", True),
         )
+        # 负责独立的监控轮询、通知投递与工作台查询。
         self.monitoring = MonitoringService(
             self.alert_engine,
             self.monitoring_store,
             self.dingtalk_notifier,
             monitoring_config,
         )
+        # 暂存原始邮件，供失败重试和收件地址复核。
         self.raw_spool = RawMailSpool(paths.data / "inbox_spool")
         self.mail_jobs.bind_mailbox(self.mail_account, self.raw_spool)
+        # 按 UID 增量扫描收件箱并登记持久化任务。
         self.ingestion = MailIngestionService(
             self.mail_jobs,
             self.raw_spool,
@@ -147,12 +177,14 @@ class EmailAgent:
             batch_size=processing.get("batch_size", 20),
             lookback_days=self.mail_lookback_days,
         )
+        # 在发信前登记回复快照，按 SMTP 结果更新投递状态。
         self.delivery = DeliveryService(
             self.mail_jobs,
             self.sender,
             smtp_timeout=processing.get("smtp_timeout", 30),
             send_lease_seconds=processing.get("lease_seconds", 600),
         )
+        # 按并发上限领取队列任务，处理续租与失败重试。
         self.worker = MailJobWorker(
             self.mail_jobs,
             self.raw_spool,
@@ -164,7 +196,9 @@ class EmailAgent:
             lease_seconds=processing.get("lease_seconds", 600),
             lookback_days=self.mail_lookback_days,
         )
+        # 可清理任务的邮件原件保留天数。
         self.spool_retention_days = int(processing.get("spool_retention_days", 30))
+        # 为命令行及工作台提供统一的草稿审核和批准发送流程。
         self.review = ReviewService(self.db, self.delivery, draft_path)
         self.logger.info(
             f"EmailAgent 初始化完成: mode={self.mode}, max_concurrent={self.max_concurrent}"
@@ -172,6 +206,7 @@ class EmailAgent:
         self.logger.info("=" * 60)
 
     def _fetcher(self):
+        """按当前邮箱配置创建独立的 IMAP 客户端，连接由调用方管理。"""
         mail = self.config["mail"]
         return MailFetcher(
             mail["imap_server"],
@@ -182,10 +217,11 @@ class EmailAgent:
         )
 
     def run_once(self):
-        """同步兼容入口；实际轮询与处理运行在同一个事件循环中。"""
+        """以同步方式运行一次异步收件和队列处理，返回本轮任务结果。"""
         return asyncio.run(self.run_once_async())
 
     async def run_once_async(self):
+        """恢复过期任务、拉取来信、处理队列并将已完成任务的已读状态同步回邮箱。"""
         _safe_print(f"\n{'=' * 50}\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] 开始检查新邮件")
         self._refresh_workflow_mode()
         self.logger.info("开始新一轮邮件检查")
@@ -270,6 +306,7 @@ class EmailAgent:
         return results
 
     def _cleanup_expired_spool(self):
+        """清理超过宽限期的孤立原件和可回收任务的过期原件，成功后更新引用。"""
         referenced = self.mail_jobs.referenced_raw_paths()
         # 原文先于任务记录写入，给新文件留出登记时间，避免并发清理误删。
         try:
@@ -288,6 +325,7 @@ class EmailAgent:
             self.mail_jobs.record_raw_pruned(job["id"])
 
     async def process_job_email_async(self, email, job_id: str) -> JobStatus:
+        """复用已完成的业务结果，或处理邮件并将落库状态映射为队列状态。"""
         # 进程可能在业务结果落库后、任务完成前退出。重跑时复用结果，避免重复回复。
         existing = self.db.get_email(email.message_id)
         if existing and existing["status"] in {
@@ -320,10 +358,11 @@ class EmailAgent:
         raise RuntimeError(f"邮件业务状态未完成: {row['status']}")
 
     async def _process_emails_concurrently(self, emails):
-        """并发处理多封邮件"""
+        """限制同时处理的邮件数，按输入顺序返回各封邮件的完成标记。"""
         semaphore = asyncio.Semaphore(self.max_concurrent)
 
         async def process_with_limit(email, index, total):
+            """占用一个并发名额处理邮件，保留投递待确认和取消后的草稿状态。"""
             async with semaphore:
                 _safe_print(f"\n[{index}/{total}] {email.subject[:60]} | {email.sender}")
                 self.logger.info(f"开始处理邮件 [{index}/{total}]: {email.message_id}")
@@ -351,11 +390,13 @@ class EmailAgent:
         return await asyncio.gather(*tasks, return_exceptions=False)
 
     def _check_processing_lease(self, job_id: str):
+        """如果当前协程持有任务租约，则核对其是否仍有权提交处理结果。"""
         # 兼容直接调用的同步、异步入口。队列任务需在耗时操作后确认仍有权继续。
         if current_job_lease.get() is not None:
             self.mail_jobs.assert_processing_lease(job_id)
 
     def _hold_ambiguous_address(self, email):
+        """将地址有歧义的邮件转交人工，返回是否已拦截后续处理。"""
         reason = getattr(email, "address_error", "")
         if not reason:
             return False
@@ -373,7 +414,7 @@ class EmailAgent:
         return True
 
     async def _process_email_async(self, email, job_id: str = "") -> bool:
-        """异步处理单封邮件"""
+        """异步完成分流、起草与投递决策，返回成功也可能表示已转人工或生成草稿。"""
         self._check_processing_lease(job_id)
         if self._hold_ambiguous_address(email):
             return True
@@ -679,7 +720,7 @@ class EmailAgent:
         return True
 
     def _process_email(self, email) -> bool:
-        """同步处理单封邮件（保留向后兼容）"""
+        """兼容同步调用，按同一审核策略处理单封邮件并保存结果。"""
         self.logger.info(f"开始同步处理邮件: {email.message_id}")
         if self._hold_ambiguous_address(email):
             return True
@@ -962,6 +1003,7 @@ class EmailAgent:
     def _retrieve_evidence(
         self, email, intent, translated, observation, attachments, attachment_context
     ) -> MailEvidence:
+        """刷新本地知识和产品索引并保存检索记录，检索期间资料变化时要求重试。"""
         # Web 管理端与常驻收件进程各自持有检索器。产品记录必须跟随本轮本地索引。
         refresh = getattr(self.retriever, "refresh_local", None)
         if refresh:
@@ -972,6 +1014,7 @@ class EmailAgent:
                     if self.config.get("product_index", {}).get("enabled", True)
                     else ProductIndex()
                 )
+                # 当前产品索引所对应的本地知识库实例，用于判断是否需要重新加载。
                 self._product_store = current
         retrieval = MailRetrieval(
             retriever=self.retriever,
@@ -990,6 +1033,7 @@ class EmailAgent:
         return evidence
 
     def _record_failure(self, email, exc):
+        """补齐邮件档案并登记处理失败的决策和异常。"""
         if not self.db.get_email(email.message_id):
             self.db.mark_processed(
                 email.message_id,
@@ -1006,6 +1050,7 @@ class EmailAgent:
     def _record_paused_reply(
         self, email, intent, evidence, used_web_search, media_count, delivery_id
     ):
+        """自动投递被撤回时，将处理依据补记为半自动审核。"""
         # 投递事务已保存回复正文和任务状态。这里只补充审核依据，避免覆盖并发的人工编辑。
         self.mode = "semi_auto"
         self._save_decision_trace(
@@ -1031,7 +1076,7 @@ class EmailAgent:
         signals=None,
         delivery_id: str = "",
     ):
-        """Persist only concise decision metadata, never customer content or model reasoning."""
+        """只保存分类、计数及决策依据，不记录客户正文或模型推理内容。"""
         auto_reply_types = self.config.get("workflow", {}).get("auto_reply_types", [])
         known_intents = set(auto_reply_types)
         known_intents.update(self.config.get("workflow", {}).get("always_human_types", []))
@@ -1077,6 +1122,7 @@ class EmailAgent:
         *,
         review_required: bool = False,
     ) -> list[str]:
+        """汇总业务风险、检索来源、媒体附件和产品冲突导致的自动发信限制。"""
         # 发送决策与审核页共用同一组检查，避免页面遗漏实际阻断原因。
         reasons = []
         if review_required:
@@ -1096,11 +1142,13 @@ class EmailAgent:
         return reasons
 
     def _health_success(self, component, operation, *, provider="", metadata=None):
+        """在监控可用时登记一次成功的组件操作。"""
         reporter = getattr(self, "health_reporter", None)
         if reporter:
             reporter.success(component, operation, provider=provider, metadata=metadata)
 
     def _health_failure(self, component, operation, exc, *, provider="", metadata=None):
+        """记录失败并返回脱敏错误码，未启用监控时返回通用错误码。"""
         reporter = getattr(self, "health_reporter", None)
         if not reporter:
             return "unexpected_error"
@@ -1110,9 +1158,11 @@ class EmailAgent:
         return classified.code
 
     def _ai_provider(self):
+        """读取用于按服务商归类模型健康事件的配置名称。"""
         return str(getattr(self, "config", {}).get("ai", {}).get("provider", ""))
 
     def _retry(self, operation, name: str, attempts: int = 3, health_operation: str | None = None):
+        """按指数退避重试同步模型操作，耗尽尝试次数后抛出异常。"""
         # 这里重试的是单次模型操作。整封邮件的重试次数和等待时间由 MailJobWorker 管理。
         last_error = None
         logger = get_logger("email_agent")
@@ -1148,7 +1198,7 @@ class EmailAgent:
     async def _retry_async(
         self, operation, name: str, attempts: int = 3, health_operation: str | None = None
     ):
-        """异步重试装饰器"""
+        """异步重试单次模型操作，在两次尝试之间按指数递增等待秒数。"""
         last_error = None
         logger = get_logger("email_agent")
         for attempt in range(1, attempts + 1):
@@ -1184,9 +1234,11 @@ class EmailAgent:
 
     @staticmethod
     def _web_search_query(query: RetrievalQuery) -> str:
+        """从查询字段提取允许发送到外部搜索服务的公开技术词。"""
         return public_search_text(query.subject, query.text, *query.keywords, *query.identifiers)
 
     def _search_web_context(self, query: RetrievalQuery) -> tuple[str, dict]:
+        """筛选与问题相关的外部参考并返回检索记录，无可用结果时正文为空。"""
         search_query = self._web_search_query(query)
         if not search_query:
             return "", {
@@ -1241,6 +1293,7 @@ class EmailAgent:
         }
 
     def _can_use_web_search(self, intent, query: RetrievalQuery) -> bool:
+        """根据服务可用性、意图、紧急程度及公开查询内容判断是否允许联网。"""
         if not self.web_search.available or intent.sentiment == "angry" or intent.urgency == "high":
             return False
         if intent.intent not in set(self.web_search_config.get("allowed_intents", [])):
@@ -1251,13 +1304,16 @@ class EmailAgent:
         )
 
     async def _search_web_context_async(self, query: RetrievalQuery) -> tuple[str, dict]:
+        """在线程中执行阻塞式外部搜索，返回参考正文和检索记录。"""
         # 搜索客户端是同步的。复用相同的脱敏、失败降级和审计逻辑，避免阻塞事件循环。
         return await asyncio.to_thread(self._search_web_context, query)
 
     def _multimodal_enabled(self) -> bool:
+        """判断是否启用图片与视频分析，未配置时默认关闭。"""
         return bool(self.config.get("multimodal", {}).get("enabled", False))
 
     async def _prepare_multimodal_async(self, email):
+        """保存媒体并异步分析，返回识别结果、上下文和已保存的媒体数。"""
         if not self._multimodal_enabled() or not getattr(email, "media", []):
             return None, "", 0
         stored, storage_errors = self.media_storage.save(email.message_id, email.media)
@@ -1284,6 +1340,7 @@ class EmailAgent:
         return observation, format_multimodal_context(observation), len(stored)
 
     def _prepare_multimodal(self, email):
+        """同步保存并分析媒体，记录文件清单、识别结果和健康事件。"""
         if not self._multimodal_enabled() or not getattr(email, "media", []):
             return None, "", 0
         stored, storage_errors = self.media_storage.save(email.message_id, email.media)
@@ -1307,6 +1364,7 @@ class EmailAgent:
         return observation, format_multimodal_context(observation), len(stored)
 
     def _report_multimodal_health(self, observation):
+        """根据媒体保存与识别错误上报分析结果。"""
         provider = str(self.config.get("multimodal", {}).get("provider", ""))
         if getattr(observation, "errors", []):
             self._health_failure(
@@ -1319,9 +1377,11 @@ class EmailAgent:
             self._health_success("multimodal", "analysis", provider=provider)
 
     async def _prepare_attachments_async(self, email):
+        """在线程中保存附件并提取文本，避免阻塞其他邮件处理。"""
         return await asyncio.to_thread(self._prepare_attachments, email)
 
     def _prepare_attachments(self, email):
+        """保存附件及清单，返回已存文件、限长文本和需要审核的错误。"""
         attachments = getattr(email, "attachments", [])
         if not attachments:
             return [], "", []
@@ -1346,12 +1406,14 @@ class EmailAgent:
 
     @staticmethod
     def _multimodal_trace(observation) -> dict:
+        """将识别数据转换为可持久化的字典，无结果时返回空字典。"""
         if not observation:
             return {}
         return asdict(observation)
 
     @staticmethod
     def _visual_requires_human(observation, media_count: int = 0) -> bool:
+        """从媒体风险信号中识别需人工核对的硬件隐患或高风险操作。"""
         if not observation:
             return False
         risk_text = " ".join(observation.risk_signals).lower()
@@ -1406,6 +1468,7 @@ class EmailAgent:
         except sqlite3.Error:
             self.logger.warning("读取发送模式失败，本次只允许生成待审核草稿")
             mode = "semi_auto"
+        # 当前发送模式，仅显式配置 full_auto 时允许继续评估自动发送。
         self.mode = "full_auto" if mode == "full_auto" else "semi_auto"
 
     def _can_auto_send(
@@ -1419,6 +1482,7 @@ class EmailAgent:
         *,
         review_required: bool = False,
     ) -> bool:
+        """重新读取工作台模式，仅在全自动且没有阻断原因时允许自动发送。"""
         # 模型生成可能耗时较长，每封邮件做决定时都要重新检查模式。
         self._refresh_workflow_mode()
         return self.mode == "full_auto" and not self._draft_blocking_reasons(
@@ -1432,6 +1496,7 @@ class EmailAgent:
         )
 
     def _normalize_intent(self, intent, message_text: str):
+        """在有有效分类信息且规则允许时，将其他意图原地细分为其他技术问题。"""
         # 分类解析失败时会返回没有摘要和关键词的“其他”，不能自动归入低风险技术类。
         if intent.intent != "其他" or not (intent.summary or intent.keywords):
             return intent
@@ -1442,6 +1507,7 @@ class EmailAgent:
         return intent
 
     def _needs_human(self, intent, message_text: str = "") -> bool:
+        """判断是否应在起草前直接转人工，通过此检查仍须单独核验发送权限。"""
         # 强制转人工类型、愤怒和高紧急度优先于低风险类别的放行规则。
         if (
             intent.intent == "其他"
@@ -1459,6 +1525,7 @@ class EmailAgent:
         return intent.needs_human
 
     def list_drafts(self):
+        """在命令行列出待审核邮件及其草稿路径。"""
         rows = self.db.get_pending_drafts()
         if not rows:
             _safe_print("没有待审核草稿")
@@ -1470,6 +1537,7 @@ class EmailAgent:
             )
 
     def review_draft(self, message_id: str):
+        """在命令行依次展示原邮件和当前回复草稿。"""
         row = self._require_draft(message_id)
         _safe_print(f"ID: {row['message_id']}\n发件人: {row['sender']}\n原主题: {row['subject']}")
         _safe_print(f"回复主题: {self.sender.build_reply_subject(row['subject'])}")
@@ -1478,19 +1546,23 @@ class EmailAgent:
         _safe_print("\n回复草稿:\n" + self._draft_body(row))
 
     def edit_draft(self, message_id: str, body_file: str):
+        """读取 UTF-8 正文文件并保存为指定邮件的新草稿。"""
         path = self.review.edit(message_id, Path(body_file).read_text(encoding="utf-8"))
         _safe_print(f"草稿已更新: {path}")
 
     def approve_draft(self, message_id: str):
+        """通过命令行批准当前草稿并立即提交投递。"""
         row = self.review.require_draft(message_id)
         self.review.approve(message_id)
         _safe_print(f"发送成功，主题: {self.sender.build_reply_subject(row['subject'])}")
 
     def reject_draft(self, message_id: str, reason: str = "人工拒绝"):
+        """登记人工拒绝原因并终止该草稿的发送流程。"""
         self.review.reject(message_id, reason)
         _safe_print("草稿已拒绝，不会发送")
 
     def show_stats(self):
+        """在命令行按处理状态显示邮件数量。"""
         rows = self.db.get_stats()
         if not rows:
             _safe_print("暂无处理记录")
@@ -1498,9 +1570,11 @@ class EmailAgent:
             _safe_print(f"{row['status']}: {row['count']}")
 
     def _require_draft(self, message_id: str):
+        """取得仍允许审核的草稿，已登记投递或状态变化时拒绝操作。"""
         return self.review.require_draft(message_id)
 
     def _draft_body(self, row) -> str:
+        """读取审核人可见的当前回复正文。"""
         return self.review.draft_body(row)
 
     def install_task(self):
@@ -1517,6 +1591,7 @@ class EmailAgent:
         _safe_print("计划任务已安装：邮件处理与运行监控均每 5 分钟无窗口执行")
 
     def remove_task(self):
+        """尝试移除 Windows 的收件和监控计划任务。"""
         if sys.platform != "win32":
             raise RuntimeError("自动移除目前仅支持 Windows")
         result = WindowsTaskManager().remove_pair()
@@ -1566,6 +1641,7 @@ class EmailAgent:
         _safe_print("Web 审核后台已注册为登录自启并启动：http://127.0.0.1:8765")
 
     def remove_web_task(self):
+        """取消当前用户的登录自启并尝试停止本项目的后台审核进程。"""
         if sys.platform != "win32":
             raise RuntimeError("自动移除目前仅支持 Windows")
         result = subprocess.run(
@@ -1594,13 +1670,14 @@ class EmailAgent:
         _safe_print("Web 审核后台已停止并取消登录自启")
 
     def run_forever(self):
-        """同步兼容入口。"""
+        """同步启动常驻轮询，收到键盘中断时结束。"""
         try:
             asyncio.run(self.run_forever_async())
         except KeyboardInterrupt:
             _safe_print("已停止")
 
     async def run_forever_async(self):
+        """连续执行收件和任务处理，每轮结束后按配置间隔等待。"""
         interval = self.config["mail"]["poll_interval"]
         _safe_print(f"邮件 Agent 已启动，模式: {self.mode}，间隔: {interval} 秒")
         # 上一轮处理结束后再计时，避免同一进程的两个轮询批次重叠执行。
@@ -1609,9 +1686,11 @@ class EmailAgent:
             await asyncio.sleep(interval)
 
     def test_connection(self):
+        """从命令行验证 IMAP 登录，不执行邮件收发。"""
         asyncio.run(self.test_connection_async())
 
     async def test_connection_async(self):
+        """建立并释放 IMAP 连接，不触发 SMTP 测试投递。"""
         fetcher = self._fetcher()
         try:
             await fetcher.connect_async()
@@ -1622,6 +1701,7 @@ class EmailAgent:
 
 
 def usage():
+    """在命令行显示可用的收件、审核、监控和检索命令。"""
     _safe_print(
-        "用法: python main.py [once|forever|monitor|monitor-status|test-alert|enable-mail-alerts|disable-mail-alerts|backup-db|repair-ticket-times [--all-statuses] [--apply]|quality-report [天数]|test|drafts|review ID|edit ID 正文文件|approve ID|reject ID [原因]|stats|rag-build|rag-search 查询|rag-eval|install-task|remove-task|install-web-task|remove-web-task]"
+        "用法: python main.py [once|forever|monitor|monitor-status|test-alert|enable-mail-alerts|disable-mail-alerts|backup-db|repair-ticket-times [--all-statuses] [--apply]|quality-report [天数]|test|drafts|review ID|edit ID 正文文件|approve ID|reject ID [原因]|stats|rag-build|rag-search 查询|rag-health|rag-eval|rag-eval-support|install-task|remove-task|install-web-task|remove-web-task]"
     )

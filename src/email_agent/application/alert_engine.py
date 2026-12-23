@@ -1,4 +1,4 @@
-"""对照配置好的告警阈值，评估经过清洗的运行时信号."""
+"""根据健康事件、队列状态及监控阈值评估运行告警。"""
 
 import logging
 from collections import Counter
@@ -9,6 +9,9 @@ from email_agent.domain.monitoring import RuleEvaluation
 
 
 class AlertEngine:
+    """根据收件、投递和外部服务的运行记录判断是否需要告警。"""
+
+    # 告警触发阈值及恢复策略。失败率用 0 到 1 的比例表示，时长均以分钟计。
     DEFAULTS = {
         "imap_consecutive_failures": 3,
         "mail_poll_stale_minutes": 15,
@@ -21,22 +24,31 @@ class AlertEngine:
         "reminder_cooldown_minutes": 60,
         "recovery_consecutive_checks": 2,
     }
+    # 这些错误按服务商独立告警，不必等待整体失败率超限。
     ACCESS_OR_QUOTA_CODES = {"authentication_failed", "access_denied", "quota_exhausted"}
+    # 监控记录保存到微秒，便于判定同一秒内的故障和恢复顺序。
     TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S.%f"
 
     def __init__(self, monitoring_store, mail_job_store, config, clock=None, logger=None):
+        """合并运行配置，优先采用 monitoring.rules 中的阈值。"""
+        # 读取心跳和健康事件，保存告警状态及通知任务。
         self.monitoring_store = monitoring_store
+        # 提供待确认投递和未处置死信的实时数量。
         self.mail_job_store = mail_job_store
+        # 同一轮规则共用一个检查时刻。
         self.clock = clock or datetime.now
+        # 记录评估失败的规则名和异常类型。
         self.logger = logger or logging.getLogger("email_agent")
         source = config or {}
         if isinstance(source.get("monitoring"), dict):
             source = source["monitoring"]
         rules = source.get("rules", {}) if isinstance(source.get("rules"), dict) else {}
+        # 合并后的阈值，缺失项沿用默认值。
         self.config = {**self.DEFAULTS, **source, **rules}
 
     @classmethod
     def _parse_time(cls, value):
+        """解析监控时间，缺失或格式错误时返回 None。"""
         if not value:
             return None
         if isinstance(value, datetime):
@@ -47,6 +59,7 @@ class AlertEngine:
             return None
 
     def _events(self, *, now, component=None, operation=None, since=None):
+        """取起点之后、检查时刻及以前的有效事件，按时间和编号升序排列。"""
         events = self.monitoring_store.recent_events(
             component=component, operation=operation, since=since
         )
@@ -63,6 +76,7 @@ class AlertEngine:
         return sorted(result, key=lambda item: (item["_occurred_at"], item.get("id", 0)))
 
     def _imap(self, now):
+        """从最后一次收信结果回溯，判断连续失败次数是否超限。"""
         events = self._events(now=now, component="imap", operation="ingest")
         failures = []
         # 从最新事件向前统计，遇到非失败结果即结束本轮连续失败计数。
@@ -90,6 +104,7 @@ class AlertEngine:
         )
 
     def _mail_poll_stale(self, now):
+        """按上次轮询成功时间判断超时，尚未成功时使用首次监控时间。"""
         threshold = int(self.config["mail_poll_stale_minutes"])
         poll = self.monitoring_store.get_heartbeat("mail_poll") or {}
         succeeded_at = self._parse_time(poll.get("succeeded_at"))
@@ -123,6 +138,7 @@ class AlertEngine:
         )
 
     def _llm_failure_rate(self, now):
+        """仅在窗口内请求量达到下限时判断模型失败率是否超限。"""
         window = int(self.config["llm_window_minutes"])
         events = self._events(now=now, component="llm", since=now - timedelta(minutes=window))
         total = len(events)
@@ -154,6 +170,7 @@ class AlertEngine:
         )
 
     def _api_access_or_quota(self, now):
+        """逐个服务商检查最近一次鉴权、权限或额度故障之后是否已有成功记录。"""
         events = self._events(now=now)
         providers = sorted({event.get("provider", "") for event in events if event.get("provider")})
         evaluations = []
@@ -203,6 +220,7 @@ class AlertEngine:
         return evaluations
 
     def _mail_counts(self, now):
+        """分别检查待确认投递的积压程度和死信数量。"""
         counts = self.mail_job_store.get_monitoring_counts(now=now)
         awaiting_count = int(counts.get("awaiting_confirmation_count", 0))
         oldest_minutes = counts.get("oldest_awaiting_minutes")
@@ -239,6 +257,7 @@ class AlertEngine:
         return [smtp, dead]
 
     def _knowledge_rebuild(self, now):
+        """以最近一次重建结果判断知识库故障是否仍存在。"""
         events = self._events(now=now, component="knowledge", operation="rebuild")
         latest = events[-1] if events else {}
         active = latest.get("outcome") == "failure"
@@ -257,6 +276,7 @@ class AlertEngine:
         )
 
     def evaluate_all(self, now=None):
+        """评估全部规则并跳过出错的规则，此步骤不写入告警。"""
         now_value = now or self.clock()
         evaluations = []
         for name, evaluator in (
@@ -280,6 +300,7 @@ class AlertEngine:
         return evaluations
 
     def evaluate_and_persist(self, now=None):
+        """按恢复次数和提醒间隔更新告警，返回各规则结果和新建通知编号。"""
         recovery_checks = int(self.config["recovery_consecutive_checks"])
         cooldown = int(self.config["reminder_cooldown_minutes"])
         results = []

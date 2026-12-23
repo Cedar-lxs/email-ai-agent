@@ -75,6 +75,29 @@
           </div>
           <el-button :loading="testingAi" @click="testAi">测试 AI</el-button>
         </div>
+        <template v-if="embedding && embedding.status !== 'disabled'">
+          <el-divider />
+          <div class="test-row">
+            <div>
+              <strong>知识库向量检索</strong>
+              <span>
+                {{ embedding.model }} · {{ embedding.dimensions }} 维 · {{ embedding.vectors }} /
+                {{ embedding.chunks }} 个片段可用
+              </span>
+            </div>
+            <el-button :loading="testingEmbedding" @click="testEmbedding">检测向量服务</el-button>
+          </div>
+          <div class="embedding-status" :class="embedding.status" role="status">
+            <strong v-if="embedding.status === 'healthy'">检测通过</strong>
+            <strong v-else-if="embedding.status === 'degraded'">已降级到关键词检索</strong>
+            <strong v-else-if="embedding.status.startsWith('index_')">索引需检查</strong>
+            {{ embedding.message }}
+            <span v-if="embedding.latency_ms != null">· {{ embedding.latency_ms }} ms</span>
+            <div v-if="embedding.retry_after_seconds">
+              约 {{ embedding.retry_after_seconds }} 秒后，下次查询将自动重试。也可以手动检测。
+            </div>
+          </div>
+        </template>
       </el-card>
 
       <el-card shadow="never">
@@ -212,7 +235,7 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { CircleCheck, Connection, Cpu, Lock, Message, Switch } from '@element-plus/icons-vue'
@@ -223,22 +246,34 @@ import { useAuthStore } from '@/store/auth'
 const router = useRouter()
 const authStore = useAuthStore()
 
+// 仅保存后端允许展示的运行配置，加载前默认显示半自动模式。
 const settings = ref({
   mode: 'semi_auto',
+  // 邮箱与对话模型的连接参数，不包含认证凭据。
   mail: {},
   ai: {},
+  // 本地知识检索与联网搜索分别配置，向量健康记录位于 rag 中。
   rag: {},
   web_search: {},
+  // 可进入自动回复判断的意图类型，实际投递还受模式和风险规则限制。
   auto_reply_types: []
 })
+// 读取配置和保存发送模式使用各自的忙碌标记。
 const loading = ref(false)
 const savingMode = ref(false)
+// 分别记录邮箱、对话模型和嵌入模型的连接测试进度。
 const testingMail = ref(false)
 const testingAi = ref(false)
+const testingEmbedding = ref(false)
+// 当前向量服务健康状态和本地索引覆盖数据。
+const embedding = computed(() => settings.value.rag?.embedding_health)
+// 改密表单实例和提交状态，独立于其他配置操作。
 const passwordFormRef = ref(null)
 const changingPassword = ref(false)
+// 当前密码用于身份核对，新密码和确认值必须一致。
 const passwordForm = reactive({ currentPassword: '', newPassword: '', confirmPassword: '' })
 
+// 新密码至少 12 位，并覆盖大小写、数字和其他字符中的至少三类。
 const validateNewPassword = (_, value, callback) => {
   if (!value) return callback(new Error('请输入新密码'))
   if (value.length < 12) return callback(new Error('密码长度不能少于 12 位'))
@@ -248,17 +283,20 @@ const validateNewPassword = (_, value, callback) => {
   if (categories < 3) return callback(new Error('密码需包含至少三类字符'))
   callback()
 }
+// 再次输入的密码必须与新密码完全一致。
 const validatePasswordConfirmation = (_, value, callback) => {
   if (!value) return callback(new Error('请再次输入新密码'))
   if (value !== passwordForm.newPassword) return callback(new Error('两次输入的新密码不一致'))
   callback()
 }
+// 当前密码检查必填，新密码和确认值在输入变化或失焦时重新校验。
 const passwordRules = {
   currentPassword: [{ required: true, message: '请输入当前密码', trigger: 'blur' }],
   newPassword: [{ validator: validateNewPassword, trigger: ['blur', 'change'] }],
   confirmPassword: [{ validator: validatePasswordConfirmation, trigger: ['blur', 'change'] }]
 }
 
+// 以工作台返回的运行配置更新页面。
 const loadSettings = async () => {
   loading.value = true
   try {
@@ -268,6 +306,7 @@ const loadSettings = async () => {
   }
 }
 
+// 切换到全自动前要求确认，取消或写入失败时恢复原选项。
 const changeMode = async (mode) => {
   // 单选框已通过 v-model 切换到新模式。取消确认或保存失败时需要还原原选项。
   const previous = mode === 'full_auto' ? 'semi_auto' : 'full_auto'
@@ -297,6 +336,7 @@ const changeMode = async (mode) => {
   }
 }
 
+// 验证邮箱 IMAP 登录，测试过程不发送邮件。
 const testMail = async () => {
   testingMail.value = true
   try {
@@ -305,6 +345,7 @@ const testMail = async () => {
     testingMail.value = false
   }
 }
+// 用固定短请求验证对话服务能否响应。
 const testAi = async () => {
   testingAi.value = true
   try {
@@ -313,6 +354,26 @@ const testAi = async () => {
     testingAi.value = false
   }
 }
+// 刷新嵌入模型和向量覆盖情况，无法取得结果时标记为未知。
+const testEmbedding = async () => {
+  testingEmbedding.value = true
+  try {
+    settings.value.rag.embedding_health = await settingsApi.testEmbedding()
+  } catch {
+    // 请求工作台失败时不能继续展示上次的成功结果。
+    settings.value.rag.embedding_health = {
+      ...embedding.value,
+      status: 'unknown',
+      message: '未收到工作台的检测结果，请稍后重试',
+      // 请求耗时以毫秒计，建议再次检测的等待时间以秒计。
+      latency_ms: null,
+      retry_after_seconds: 0
+    }
+  } finally {
+    testingEmbedding.value = false
+  }
+}
+// 校验表单并修改密码，成功后清除本地登录状态并要求重新登录。
 const changePassword = async () => {
   if (!passwordFormRef.value) return
   const valid = await passwordFormRef.value.validate().catch(() => false)
@@ -332,6 +393,7 @@ const changePassword = async () => {
     changingPassword.value = false
   }
 }
+// 组合主机名与可选端口，缺少主机时显示占位符。
 const endpoint = (host, port) => (host ? `${host}${port ? `:${port}` : ''}` : '—')
 
 onMounted(loadSettings)
@@ -446,6 +508,28 @@ h1 {
   margin-top: 5px;
   color: #98a2b3;
   font-size: 12px;
+}
+.embedding-status {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f5f7fb;
+  color: #475467;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.embedding-status strong {
+  margin-right: 8px;
+}
+.embedding-status.healthy {
+  background: #ecfdf3;
+  color: #067647;
+}
+.embedding-status.degraded,
+.embedding-status.index_incomplete,
+.embedding-status.index_error {
+  background: #fffaeb;
+  color: #93370d;
 }
 .types-card {
   margin-top: 20px;

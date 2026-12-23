@@ -4,8 +4,11 @@ import re
 
 
 class TokenOverlapReranker:
+    """无需模型服务，按候选正文覆盖查询词项的比例重排。"""
+
     @staticmethod
     def _tokens(text: str) -> set[str]:
+        """提取去重的英文词、数字和中文二至三字片段。"""
         text = text.lower()
         tokens = set(re.findall(r"[a-z][a-z0-9]*(?:[-_/\.][a-z0-9]+)*|\d+(?:\.\d+)?", text))
         for sequence in re.findall(r"[\u4e00-\u9fff]+", text):
@@ -14,6 +17,7 @@ class TokenOverlapReranker:
         return tokens
 
     def rerank(self, query: str, documents: list[str]):
+        """按覆盖率降序返回得分及原文档下标，便于回填候选记录。"""
         query_tokens = self._tokens(query)
         results = []
         for index, document in enumerate(documents):

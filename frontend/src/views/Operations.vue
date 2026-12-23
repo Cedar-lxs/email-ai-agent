@@ -288,12 +288,14 @@ import { CircleCheck, Promotion, RefreshRight, UserFilled, Warning } from '@elem
 import { mailApi } from '@/api/mail'
 import { operationsApi } from '@/api/operations'
 
+// 异常队列只提供待重试、死信和待确认发送三类筛选。
 const statusOptions = [
   { value: 'retry_wait', label: '待重试' },
   { value: 'dead_letter', label: '死信' },
   { value: 'awaiting_confirmation', label: '待确认发送' }
 ]
 
+// 详情还可能展示人工处理后的状态，范围比列表筛选项更广。
 const statusLabels = {
   retry_wait: '待重试',
   dead_letter: '死信',
@@ -303,6 +305,7 @@ const statusLabels = {
   sent: '已发送'
 }
 
+// 处理时间线使用的事件名称，包括分析、人工介入和投递结果。
 const eventLabels = {
   discovered: '发现邮件',
   claimed: '开始处理',
@@ -322,13 +325,17 @@ const eventLabels = {
   imap_seen_synced: '同步已读状态'
 }
 
+// 默认优先显示已停止自动重试的死信任务。
 const currentStatus = ref('dead_letter')
+// 当前页的任务与所选状态的匹配总数，页码从 1 开始。
 const jobs = ref([])
 const total = ref(0)
 const page = ref(1)
 const pageSize = 20
+// 队列请求的加载状态与失败说明，和详情请求分开处理。
 const loading = ref(false)
 const loadError = ref('')
+// 全局异常任务分类计数、待关注总数和最早的待关注时间。
 const operationCounts = ref({
   retry_wait: 0,
   dead_letter: 0,
@@ -336,12 +343,15 @@ const operationCounts = ref({
   total_attention: 0,
   oldest_attention_at: ''
 })
+// 详情抽屉维护当前任务、处理历史和多次投递记录。
 const drawerVisible = ref(false)
 const detailLoading = ref(false)
 const detail = ref(null)
+// 人工操作弹窗中的处理原因和提交状态。
 const reasonVisible = ref(false)
 const reason = ref('')
 const pending = ref(false)
+// 固定用户确认时的操作类型、任务及目标投递，避免刷新后对象变化。
 const pendingAction = ref({ type: '', job: null, delivery: null })
 
 // 后端按创建时间升序返回投递记录。优先展示最近尚未结束的投递，便于核对发送结果。
@@ -356,6 +366,7 @@ const activeDelivery = computed(() => {
   )
 })
 
+// 各操作的确认文案、按钮和图标，明确区分重新分析与重新发送。
 const actionConfigs = {
   retry: {
     title: '重新分析邮件',
@@ -383,17 +394,22 @@ const actionConfigs = {
   }
 }
 
+// 为弹窗选择本次操作对应的提示。
 const actionConfig = computed(
   () => actionConfigs[pendingAction.value.type] || actionConfigs.escalate
 )
+// 读取任务状态的中文名称，未知时保留原始值。
 const statusLabel = (status) => statusLabels[status] || status
+// 将时间线事件码换成可读的处理步骤。
 const eventLabel = (event) => eventLabels[event] || event
+// 按任务需要关注的程度显示状态颜色。
 const statusType = (status) =>
   ({
     retry_wait: 'warning',
     dead_letter: 'danger',
     awaiting_confirmation: 'warning'
   })[status] || 'info'
+// 解析单次投递结果，区分明确未发出的失败与结果待核实。
 const deliveryStatusLabel = (status) =>
   ({
     uncertain: '结果待确认',
@@ -404,7 +420,9 @@ const deliveryStatusLabel = (status) =>
     prepared: '待发送'
   })[status] || status
 
+// 将数据库日期时间转换为浏览器可解析的格式。
 const parseTime = (value) => new Date(String(value || '').replace(' ', 'T'))
+// 按本地时间显示任务记录，解析失败时保留原始时间。
 const formatTime = (value) => {
   if (!value) return '—'
   const parsed = parseTime(value)
@@ -418,6 +436,7 @@ const formatTime = (value) => {
         minute: '2-digit'
       })
 }
+// 估算从给定时间至今的等待时长，按整分钟、小时或天显示。
 const waitingTime = (value) => {
   const parsed = parseTime(value)
   if (Number.isNaN(parsed.getTime())) return '—'
@@ -427,6 +446,7 @@ const waitingTime = (value) => {
   return `${Math.floor(minutes / 1440)} 天`
 }
 
+// 按所选异常类型和页码读取任务列表。
 const loadJobs = async () => {
   loading.value = true
   loadError.value = ''
@@ -445,6 +465,7 @@ const loadJobs = async () => {
   }
 }
 
+// 独立更新各类异常总数，获取失败时保留上次统计。
 const loadStats = async () => {
   try {
     const data = await mailApi.getStats()
@@ -454,13 +475,16 @@ const loadStats = async () => {
   }
 }
 
+// 并行刷新当前分页和跨状态统计。
 const refreshAll = async () => Promise.all([loadJobs(), loadStats()])
+// 切换异常类型并从第一页查询。
 const changeStatus = (status) => {
   currentStatus.value = status
   page.value = 1
   loadJobs()
 }
 
+// 打开任务详情前清除上一项内容，读取失败时关闭抽屉。
 const openDetail = async (row) => {
   drawerVisible.value = true
   detailLoading.value = true
@@ -481,6 +505,7 @@ const requestAction = (type, job, delivery = null) => {
   reasonVisible.value = true
 }
 
+// 校验处理原因，按任务或投递编号执行已选动作并同步队列。
 const submitAction = async () => {
   const cleanReason = reason.value.trim()
   if (cleanReason.length < 3) return

@@ -14,6 +14,7 @@ def backup_database(source: Path, destination: Path) -> Path:
     deadline = time.monotonic() + 120
 
     def check_timeout(_status, _remaining, _total):
+        """作为 SQLite 备份进度回调，达到两分钟时限即中止备份。"""
         if time.monotonic() >= deadline:
             raise TimeoutError("数据库长时间忙碌，备份未完成")
 

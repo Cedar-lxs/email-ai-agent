@@ -222,51 +222,68 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, Check, Download } from '@element-plus/icons-vue'
 import { knowledgeApi } from '@/api/knowledge'
 import ListField from '@/components/KnowledgeListField.vue'
+// 表单分区共用的标题组件，依次展示章节号、标题和填写提示。
 const SectionTitle = defineComponent({
   props: { number: String, title: String, description: String },
+  // 按传入的章节信息渲染标题和说明。
   setup: (p) => () =>
     h('div', { class: 'section-title' }, [
       h('span', p.number),
       h('div', [h('h2', p.title), h('p', p.description)])
     ])
 })
+// 为每个知识条目创建独立表单，空字符串为可直接输入的初始行。
 const emptyForm = () => ({
+  // 问题编号用于识别条目，标题、问题分类和产品类型用于归类。
   question_id: '',
   title: '',
   category: '',
   product_type: '',
+  // 适用型号限定解决方案的范围，排除型号记录已知例外。
   applicable_models: [''],
   excluded_models: [],
+  // 保留同一问题的中英文常见问法，供不同语言的来信匹配。
   english_expressions: ['', '', ''],
   chinese_expressions: ['', '', ''],
+  // 标准问题概括客户诉求，关键词补充检索线索。
   standard_question: '',
   keywords: '',
+  // 分别记录出现条件、可能原因和通用排查步骤。
   conditions: [''],
   causes: [''],
   general_steps: ['', '', ''],
+  // 按型号补充专属步骤，每项包含型号和有序步骤列表。
   model_solutions: [],
+  // 操作风险、需向客户确认的信息、转人工条件和答复限制。
   risk: '',
   required_information: [''],
   escalation_conditions: [''],
   reply_restrictions: [''],
+  // 英语参考回复和来源信息，后者用于追溯版本与维护人。
   english_reply: '',
   source: { name: '', version: '', maintainer: '' }
 })
 const route = useRoute(),
   router = useRouter(),
+  // 表单组件负责校验，form 保存可编辑条目。
   formRef = ref(),
   form = reactive(emptyForm()),
+  // 分别记录读取条目、提交保存和生成预览的进度。
   loading = ref(false),
   saving = ref(false),
   previewing = ref(false),
+  // 预览内容和建议下载名由服务端生成，原文件名用于定位已有条目。
   markdown = ref(''),
   suggestedFilename = ref(''),
   originalFilename = ref(''),
+  // dirty 标记待保存修改，initialized 用于排除加载阶段的表单回填。
   dirty = ref(false),
   initialized = ref(false)
 // 以原始文件名区分已有条目的草稿。编辑标题后，保存仍指向最初打开的文件。
 const editing = computed(() => Boolean(route.params.filename)),
+  // 浏览器草稿按原文件名隔离，未命名的新条目共用 new 键。
   draftKey = computed(() => `knowledge-article-draft:${originalFilename.value || 'new'}`)
+// 编辑器可选的问题类别。
 const categories = [
     '技术参数咨询',
     '安装配置',
@@ -276,6 +293,7 @@ const categories = [
     '软件固件',
     '兼容性问题'
   ],
+  // 必填字段清单，同时驱动填写进度和表单校验规则。
   requiredFields = [
     'question_id',
     'title',
@@ -286,6 +304,7 @@ const categories = [
     'risk',
     'english_reply'
   ]
+// 按去除首尾空白后仍有内容的必填项计算完成数和百分比。
 const completedRequired = computed(
     () => requiredFields.filter((k) => String(form[k] || '').trim()).length
   ),
@@ -293,12 +312,16 @@ const completedRequired = computed(
   rules = Object.fromEntries(
     requiredFields.map((k) => [k, [{ required: true, message: '此项为必填项', trigger: 'blur' }]])
   )
+// 用默认值补齐旧条目或草稿遗漏的字段，来源信息按子字段合并。
 const assignForm = (data) => {
     Object.assign(form, emptyForm(), data)
     form.source = { ...emptyForm().source, ...(data.source || {}) }
   },
+  // 生成用于预览、保存和本地草稿的独立数据快照。
   payload = () => JSON.parse(JSON.stringify(form)),
+  // 新增一组型号专属的排查步骤。
   addVariant = () => form.model_solutions.push({ model: '', steps: [''] })
+// 请求服务端校验表单并返回 Markdown 和建议文件名，预览不写入知识库。
 const refreshPreview = async () => {
   previewing.value = true
   try {
@@ -310,6 +333,7 @@ const refreshPreview = async () => {
     previewing.value = false
   }
 }
+// 将本次表单生成的 Markdown 下载到本机。
 const downloadMarkdown = async () => {
   // 下载前用当前表单重新生成预览，避免导出上一次预览的旧内容。
   const data = await refreshPreview(),
@@ -320,6 +344,7 @@ const downloadMarkdown = async () => {
   link.click()
   URL.revokeObjectURL(url)
 }
+// 通过表单校验后区分新建与更新，成功写入后再清除本地草稿。
 const saveArticle = async () => {
     await formRef.value.validate()
     saving.value = true
@@ -336,7 +361,9 @@ const saveArticle = async () => {
       saving.value = false
     }
   },
+  // 返回清单，未保存内容由离开页面时的确认框处理。
   goBack = () => router.push('/knowledge')
+// 将初始化后的表单修改按文件名写入当前浏览器，供下次恢复。
 watch(
   form,
   () => {

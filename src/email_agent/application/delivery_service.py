@@ -1,4 +1,4 @@
-"""在跨越SMTP发送边界之前持久化出站回复."""
+"""出站回复的登记、SMTP 投递及结果核实。"""
 
 import hashlib
 import uuid
@@ -14,21 +14,31 @@ class AutomaticDeliveryPaused(DeliveryCancelledError):
 
 
 class DeliveryUncertainError(RuntimeError):
+    """SMTP 结果不明确，需人工核对是否已发出。"""
     pass
 
 
 class DeliveryService:
+    """在联系 SMTP 服务器前登记投递内容，并按发送结果更新账本。"""
+
     def __init__(self, store, sender, smtp_timeout: float = 30, send_lease_seconds: int = 600):
+        """绑定同一邮箱的投递记录和发信客户端，配置发送时限。"""
+        # 负责投递状态流转及同一封原邮件的防重复检查。
         self.store = store
+        # 使用当前邮箱身份构造并提交 SMTP 邮件。
         self.sender = sender
+        # SMTP 操作超时秒数，超时后需根据发送阶段判断能否安全重试。
         self.smtp_timeout = float(smtp_timeout)
+        # 发送中的任务占用时长，单位为秒。
         self.send_lease_seconds = int(send_lease_seconds)
 
     def _message_id(self) -> str:
+        """为本次出站邮件生成独立的 Message-ID，优先使用发信邮箱域名。"""
         domain = str(getattr(self.sender, "account", "") or "local").partition("@")[2]
         return f"<ea-{uuid.uuid4().hex}@{domain or 'local'}>"
 
     def _check_origin(self, job_id, message_id, recipient):
+        """校验收件地址、原邮件及任务归属，拒绝跨邮箱或非允许文件夹的投递。"""
         validate_recipient(recipient)
         if job_id:
             job = self.store.get_job(job_id)
@@ -43,6 +53,7 @@ class DeliveryService:
             raise ValueError("发信邮箱与运行目录不匹配")
 
     def _check_delivery(self, delivery):
+        """复核待发记录的来源，在启用原件暂存时核对邮件头中的地址。"""
         self._check_origin(
             delivery["job_id"], delivery["business_message_id"], delivery["recipient"]
         )
@@ -67,6 +78,7 @@ class DeliveryService:
         supersedes_id=None,
         review_version=None,
     ):
+        """检查重复投递并固化回复内容和摘要，返回待发送的投递编号。"""
         self._check_origin(job_id, business_message_id, recipient)
         # 以原邮件标识关联投递记录，自动回复和人工批准共用同一条防重复发送规则。
         active = self.store.get_active_delivery_for_message(business_message_id)
@@ -91,6 +103,7 @@ class DeliveryService:
         )
 
     def send_prepared(self, delivery_id: str, *, manual_approval: bool = False):
+        """提交已登记的回复，分别记录服务器接受、安全失败或结果待确认。"""
         delivery = self.store.require_delivery(delivery_id, DeliveryStatus.PREPARED)
         self._check_delivery(delivery)
         # 从投递记录还原已确定的收件人、正文和 Message-ID，避免发送时再读取可变草稿。
@@ -103,6 +116,7 @@ class DeliveryService:
         )
 
         def before_send():
+            """在发送前再次检查自动发送权限，若权限撤回则转入人工审核。"""
             # 用调用入口区分人工审批和自动发送，审核人也可能恰好名为 auto。
             allowed = self.store.mark_delivery_sending(
                 delivery_id, self.send_lease_seconds, automatic=not manual_approval
@@ -124,6 +138,7 @@ class DeliveryService:
         return result
 
     def confirm_sent(self, delivery_id: str, actor: str, reason: str):
+        """登记人工核实的已发送结果和理由，不再调用 SMTP。"""
         if not str(actor).strip() or not str(reason).strip():
             raise ValueError("确认发送必须填写操作者和原因")
         self.store.require_delivery(delivery_id, DeliveryStatus.UNCERTAIN)
@@ -131,6 +146,7 @@ class DeliveryService:
         return self.store.get_delivery(delivery_id)
 
     def authorize_resend(self, delivery_id: str, actor: str, reason: str):
+        """为结果待确认的投递创建替代记录并立即重发，保留授权人和原因。"""
         if not str(actor).strip() or not str(reason).strip():
             raise ValueError("授权重发必须填写操作者和原因")
         original = self.store.require_delivery(delivery_id, DeliveryStatus.UNCERTAIN)

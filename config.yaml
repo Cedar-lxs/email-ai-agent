@@ -36,7 +36,7 @@ ai:
   max_tokens: 2000
 
 rag:
-  # hybrid = BM25/型号精确召回 + DashScope 向量召回 + RRF 融合
+  # hybrid = BM25/型号精确召回 + 本地 BGE-M3 向量召回 + RRF 融合
   mode: "hybrid"
   top_k: 5
   chunk_size: 900
@@ -45,15 +45,16 @@ rag:
   vector_candidates: 25
   fusion_k: 60
   min_confidence: 0.65
-  index_path: "./data/vector_store/index.sqlite"
+  index_path: "./data/vector_store/bge-m3.sqlite"
   embedding:
-    provider: "openai_compatible"
-    api_base: "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    model: "qwen3.7-text-embedding"
+    # 本地模式固定使用本段地址与模型，避免继承旧的云端环境变量。
+    provider: "ollama"
+    api_base: "http://127.0.0.1:11434/v1"
+    model: "bge-m3"
     dimensions: 1024
-    batch_size: 10
-    timeout: 60
-    retries: 3
+    batch_size: 1
+    timeout: 120
+    retries: 1
   reranker:
     # Cross-Encoder 模型当前无法下载；保持关闭，避免退回词项重排后改变置信度
     enabled: false

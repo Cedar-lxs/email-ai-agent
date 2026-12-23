@@ -21,6 +21,16 @@
           <span>人工工单</span>
         </el-menu-item>
 
+        <el-menu-item index="/cases">
+          <el-icon><Files /></el-icon>
+          <span>历史案例</span>
+        </el-menu-item>
+
+        <el-menu-item index="/analytics">
+          <el-icon><PieChart /></el-icon>
+          <span>售后分析</span>
+        </el-menu-item>
+
         <el-menu-item index="/operations">
           <el-icon><Warning /></el-icon>
           <span>异常处理</span>
@@ -95,6 +105,8 @@ import {
   User,
   SwitchButton,
   Tickets,
+  Files,
+  PieChart,
   Warning,
   Monitor
 } from '@element-plus/icons-vue'
@@ -105,14 +117,18 @@ const router = useRouter()
 const route = useRoute()
 const authStore = useAuthStore()
 
+// 保留各状态的邮件数，侧栏角标使用其中的待审核数量。
 const counts = ref({
   draft_ready: 0,
   escalated: 0,
   replied: 0
 })
 
+// 当前发送模式，页面尚未加载到设置时按半自动显示。
 const mode = ref('semi_auto')
+// total_attention 为需人工关注的异常任务数量。
 const operations = ref({ total_attention: 0 })
+// open 为待确认告警，active 包含已确认但未恢复的告警，另按级别统计。
 const monitoring = ref({ open: 0, active: 0, critical: 0, warning: 0 })
 
 // 详情页和编辑页没有独立菜单项，按所属模块高亮侧栏入口。
@@ -124,6 +140,7 @@ const activeMenu = computed(() => {
   return route.path
 })
 
+// 用同一份统计响应同步邮件、发送模式、异常任务和告警角标。
 const loadStats = async () => {
   try {
     const data = await mailApi.getStats()
@@ -136,6 +153,7 @@ const loadStats = async () => {
   }
 }
 
+// 确认后注销当前会话并转到登录页。
 const handleLogout = async () => {
   try {
     await ElMessageBox.confirm('确认退出登录？', '提示', {
@@ -151,18 +169,21 @@ const handleLogout = async () => {
   }
 }
 
+// 读取设置页广播的最新发送模式，立即更新界面。
 const handleModeChange = (event) => {
   mode.value = event.detail || 'semi_auto'
 }
+// 异常任务操作完成后重新读取侧栏计数。
 const handleOperationsUpdate = () => {
   loadStats()
 }
+// 统计刷新定时器，离开工作台时释放。
 let statsTimer
 
 // 设置和异常处理页面通过事件即时同步状态，定时刷新补充其他窗口及后台任务的变化。
 onMounted(() => {
   loadStats()
-  // 每30秒刷新一次统计
+  // 注册实时通知，并每 30 秒同步一次后台统计。
   window.addEventListener('workflow-mode-changed', handleModeChange)
   window.addEventListener('operations-updated', handleOperationsUpdate)
   statsTimer = setInterval(loadStats, 30000)

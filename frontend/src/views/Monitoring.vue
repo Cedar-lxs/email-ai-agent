@@ -280,19 +280,27 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Bell, Refresh, VideoPlay } from '@element-plus/icons-vue'
 import { monitoringApi } from '@/api/monitoring'
 
+// 汇总告警状态、定时任务心跳和钉钉通道信息。
 const summary = ref({ alerts: {}, heartbeats: {}, dingtalk: null })
+// 当前页告警列表，total 为所选视图下全部匹配的告警数。
 const alerts = ref([])
 const total = ref(0)
+// 页码从 1 开始，每次读取 pageSize 条告警。
 const page = ref(1)
 const pageSize = 20
+// current 包含未确认和已确认的告警，历史视图只显示已恢复记录。
 const view = ref('current')
+// 分别标记读取数据、手动执行检查和发送测试通知的进度。
 const loading = ref(false)
 const running = ref(false)
 const testing = ref(false)
+// 汇总或列表读取失败时保留错误提示，并停用测试入口。
 const loadError = ref('')
+// 详情抽屉的打开状态、加载进度和当前告警的完整信息。
 const drawerVisible = ref(false)
 const detailLoading = ref(false)
 const detail = ref(null)
+// 确认弹窗独立保留所选告警和确认原因，提交期间显示处理中。
 const ackVisible = ref(false)
 const ackReason = ref('')
 const selectedAlert = ref(null)
@@ -302,9 +310,11 @@ const acknowledging = ref(false)
 const currentCount = computed(
   () => (summary.value.alerts?.open || 0) + (summary.value.alerts?.acknowledged || 0)
 )
+// 监控未停用且钉钉配置齐全时，通道才可用于测试。
 const channelConfigured = computed(
   () => summary.value.enabled !== false && summary.value.dingtalk?.configured === true
 )
+// 刷新或运行检查期间禁止测试，避免使用过期的通道状态。
 const canTest = computed(
   () => channelConfigured.value && !loading.value && !running.value && !loadError.value
 )
@@ -321,18 +331,24 @@ const channelState = computed(() => {
   }
   return { label: '已配置，待验证', color: 'warning' }
 })
+// 按最近一次心跳结果展示任务状态。
 const heartbeatLabel = (item) =>
   ({ success: '正常', failure: '失败', running: '运行中' })[item?.last_status] || '暂无记录'
+// 为任务状态选取样式，缺少心跳时使用中性色。
 const heartbeatClass = (item) =>
   ({ success: 'success', failure: 'danger', running: 'running' })[item?.last_status] || 'neutral'
+// 区分尚未确认、人工已确认和故障已恢复三个阶段。
 const statusLabel = (status) =>
   ({ open: '未确认', acknowledged: '已确认', resolved: '已恢复' })[status] || status
+// 根据告警处理阶段选择列表标签颜色。
 const statusType = (status) =>
   ({ open: 'danger', acknowledged: 'warning', resolved: 'success' })[status] || 'info'
+// 按通知用途区分首次触发、提醒、恢复和测试记录。
 const kindLabel = (kind) =>
   ({ triggered: '首次通知', reminder: '重复提醒', recovered: '恢复通知', test: '测试通知' })[
     kind
   ] || kind
+// 显示单次通知的投递进度，保留未识别的状态码。
 const notificationLabel = (status) =>
   ({
     pending: '待发送',
@@ -342,8 +358,11 @@ const notificationLabel = (status) =>
     failed: '发送失败',
     suppressed: '已停止补发'
   })[status] || status
+// 将规则阈值和实测值压缩为单行 JSON，供详情页对照。
 const compact = (value) => JSON.stringify(value || {})
+// 兼容数据库用空格分隔的本地日期时间。
 const parseTime = (value) => new Date(String(value || '').replace(' ', 'T'))
+// 用本地时间显示到分钟，解析失败时保留原始值。
 const formatTime = (value) => {
   if (!value) return '—'
   const parsed = parseTime(value)
@@ -356,6 +375,7 @@ const formatTime = (value) => {
         minute: '2-digit'
       })
 }
+// 计算告警持续时间，尚未恢复时计至当前，最小单位为分钟。
 const duration = (start, end) => {
   const from = parseTime(start)
   const to = end ? parseTime(end) : new Date()
@@ -366,9 +386,11 @@ const duration = (start, end) => {
   return `${Math.floor(minutes / 1440)} 天`
 }
 
+// 读取最新监控概况和通知通道状态。
 const loadSummary = async () => {
   summary.value = await monitoringApi.summary()
 }
+// 按当前或已恢复视图请求对应的告警分页。
 const loadAlerts = async () => {
   const data = await monitoringApi.alerts({
     status: view.value === 'current' ? 'open,acknowledged' : 'resolved',
@@ -378,6 +400,7 @@ const loadAlerts = async () => {
   alerts.value = data.alerts || []
   total.value = data.total || 0
 }
+// 并行刷新概况和告警列表，只读取现有结果。
 const refreshAll = async () => {
   loading.value = true
   loadError.value = ''
@@ -389,11 +412,13 @@ const refreshAll = async () => {
     loading.value = false
   }
 }
+// 切换告警视图并从第一页重新查询。
 const changeView = (value) => {
   view.value = value
   page.value = 1
   loadAlerts()
 }
+// 打开详情抽屉并按选中告警的编号读取记录。
 const openDetail = async (row) => {
   drawerVisible.value = true
   detailLoading.value = true
@@ -405,11 +430,13 @@ const openDetail = async (row) => {
     detailLoading.value = false
   }
 }
+// 保存待确认的告警，清空上一次输入的确认原因。
 const requestAcknowledge = (row) => {
   selectedAlert.value = row
   ackReason.value = ''
   ackVisible.value = true
 }
+// 提交人工跟进说明，成功后同步列表、概况和侧栏计数。
 const acknowledge = async () => {
   if (ackReason.value.trim().length < 3) return
   acknowledging.value = true
@@ -425,6 +452,7 @@ const acknowledge = async () => {
     acknowledging.value = false
   }
 }
+// 立即执行一次监控检查，完成后重新读取检查结果。
 const runNow = async () => {
   running.value = true
   try {
@@ -435,6 +463,7 @@ const runNow = async () => {
     running.value = false
   }
 }
+// 用户确认后向实际钉钉群发送测试通知，随后刷新通道状态。
 const sendTest = async () => {
   if (!canTest.value || testing.value) return
   testing.value = true

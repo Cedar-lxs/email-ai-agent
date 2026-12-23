@@ -7,6 +7,7 @@ from typing import Any
 
 
 def _value(value: Any) -> str:
+    """规范术语和产品表中的单个值，将布尔值显示为中文的“是”或“否”。"""
     if value is None or value == "":
         return ""
     if isinstance(value, bool):
@@ -15,6 +16,7 @@ def _value(value: Any) -> str:
 
 
 def _fields(record: dict[str, Any], ignored: set[str]) -> list[str]:
+    """跳过指定键和空值，将剩余字段整理为可检索的说明行。"""
     return [
         f"{key}: {_value(value)}"
         for key, value in record.items()
@@ -23,6 +25,7 @@ def _fields(record: dict[str, Any], ignored: set[str]) -> list[str]:
 
 
 def glossary_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """按分类提取带英文词条的术语记录，转换成知识库问答格式。"""
     entries = []
     for category, records in data.items():
         if category.startswith("_") or not isinstance(records, list):
@@ -67,6 +70,7 @@ def glossary_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
 def _product_entry(
     record: dict[str, Any], category: str, family: str, product_type: str
 ) -> dict[str, Any] | None:
+    """整理单个产品的型号、别名和参数，缺少型号时跳过。"""
     model = _value(record.get("model"))
     if not model:
         return None
@@ -110,6 +114,7 @@ def _product_entry(
 
 
 def product_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """兼容旧版型号列表和按分类、系列分组的产品表。"""
     entries = []
     for product_type, groups in data.items():
         if product_type.startswith("_"):
@@ -135,6 +140,7 @@ def product_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def convert(source: Path, destination: Path, transformer) -> int:
+    """读取结构化 JSON，写入带版本号的知识条目文件并返回条目数。"""
     data = json.loads(source.read_text(encoding="utf-8-sig"))
     entries = transformer(data)
     destination.write_text(
@@ -145,6 +151,7 @@ def convert(source: Path, destination: Path, transformer) -> int:
 
 
 def main() -> None:
+    """在指定知识目录生成术语和产品的检索文件并报告数量。"""
     parser = argparse.ArgumentParser(description="生成可向量化的产品和术语知识 JSON")
     parser.add_argument("knowledge_dir", type=Path, nargs="?", default=Path("knowledge"))
     args = parser.parse_args()

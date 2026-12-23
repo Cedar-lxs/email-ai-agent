@@ -144,26 +144,35 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Document, EditPen, FolderOpened, Refresh, Upload } from '@element-plus/icons-vue'
 import { knowledgeApi } from '@/api/knowledge'
 
+// 知识文件全量清单和检索索引概况，按同一次请求的结果同步。
 const files = ref([])
 const index = ref({})
+// 表格中勾选的文件与当前目录筛选条件，目录为空时显示全部。
 const selected = ref([])
 const selectedDirectory = ref('')
+// 分别跟踪读取、重建、删除和上传进度，供对应控件显示忙碌状态。
 const loading = ref(false)
 const rebuilding = ref(false)
 const deleting = ref(false)
 const uploading = ref(false)
+// 原生文件选择框，供上传按钮触发。
 const fileInput = ref()
+// 优先显示服务端返回的检索模式，旧版本按是否存在向量索引推断。
 const indexMode = computed(() => index.value.mode || (index.value.vector ? 'Hybrid' : 'Lexical'))
+// 从清单提取不重复的目录，缺少目录信息时归入根目录。
 const directories = computed(() =>
   [...new Set(files.value.map((file) => file.directory || 'root'))].sort()
 )
+// 目录筛选仅改变表格可见行，保留完整清单。
 const visibleFiles = computed(() =>
   selectedDirectory.value
     ? files.value.filter((file) => (file.directory || 'root') === selectedDirectory.value)
     : files.value
 )
+// 将根目录标识转换为中文名称，其他目录保留相对路径。
 const directoryLabel = (directory) => (directory === 'root' ? '根目录' : directory)
 
+// 同步文件清单与索引信息，更新后清空旧的批量选择。
 const loadOverview = async () => {
   loading.value = true
   try {
@@ -177,6 +186,7 @@ const loadOverview = async () => {
   }
 }
 
+// 一次提交所选文件，成功后重新读取清单和索引状态。
 const uploadFiles = async (event) => {
   const selectedFiles = Array.from(event.target.files || [])
   if (uploading.value || !selectedFiles.length) return
@@ -192,6 +202,7 @@ const uploadFiles = async (event) => {
   }
 }
 
+// 用户确认后按相对路径批量删除知识文件，并刷新清单。
 const deleteSelected = async () => {
   try {
     await ElMessageBox.confirm(
@@ -213,6 +224,7 @@ const deleteSelected = async () => {
   }
 }
 
+// 手动重建检索索引，使用本次响应更新索引概况。
 const rebuildIndex = async () => {
   rebuilding.value = true
   try {
@@ -224,6 +236,7 @@ const rebuildIndex = async () => {
   }
 }
 
+// 按每 1024 字节进位显示文件大小，无有效字节数时显示破折号。
 const formatBytes = (bytes) => {
   if (!Number.isFinite(bytes)) return '—'
   if (bytes < 1024) return `${bytes} B`

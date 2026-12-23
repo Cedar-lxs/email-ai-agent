@@ -58,13 +58,18 @@ def quality_report(
             category = intent if isinstance(intent, str) and intent in intents else "未分类"
             gaps[category] += 1
     return {
+        # 首次处理日期的统计区间，包含起止两天。
         "from_date": start.isoformat(),
         "to_date": today.isoformat(),
+        # 区间内有效动作和无法分类的样本之和，不含处理时间未知的记录。
         "sample_size": sum(actions.values()) + unclassified,
         "unclassified": unclassified,
+        # 无法确定首次处理日期的邮件跨时间范围单独计数。
         "unknown_time": unknown_time,
         "actions": dict(actions.most_common()),
         "reasons": dict(reasons.most_common()),
+        # 仅将明确标记为知识不足的邮件按意图归类。
         "knowledge_gaps": dict(gaps.most_common()),
+        # 已分类样本中实际使用过外部搜索的邮件数。
         "web_search": web_search,
     }

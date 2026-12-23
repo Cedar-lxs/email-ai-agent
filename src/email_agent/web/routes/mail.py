@@ -152,6 +152,7 @@ def get_mail_attachment(message_id, attachment_id):
 
 
 def _pending_confirmation():
+    """对投递结果不明的操作返回 409，提示人工核实以防重复投递。"""
     return jsonify(
         {
             "status": "awaiting_confirmation",

@@ -10,13 +10,17 @@ from email.message import Message
 
 @dataclass(frozen=True)
 class ReplyAddress:
-    address: str
-    display_name: str
-    reply_to: str
-    error: str
+    """解析原始邮件头后保留的回复候选地址及人工核对原因。"""
+
+    address: str  # From 中可识别的单一邮箱
+    display_name: str  # 发件人的显示名，仅供界面展示
+    reply_to: str  # Reply-To 中单独声明的地址
+    error: str  # 需要人工核实的原因，非空时禁止直接投递
 
 
+# 域名的单个标签长度至多 63 个字符，首尾不能为连字符。
 _DOMAIN_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+# 将邮件头解析器报告的格式异常统一交给人工核对。
 _PARSE_ERRORS = (ValueError, MessageError, IndexError, TypeError, AttributeError, RecursionError)
 
 
@@ -41,6 +45,7 @@ def validate_recipient(value: str) -> str:
 
 
 def _single_mailbox(msg: Message, name: str) -> tuple[Address | None, str]:
+    """读取指定邮件头的唯一邮箱，缺少可选的 Reply-To 时允许返回空值。"""
     # raw_items 保留重复的头字段。只读取第一个字段会漏掉其他候选收件人。
     values = [v for key, v in msg.raw_items() if key.lower() == name.lower()]
     if not values:

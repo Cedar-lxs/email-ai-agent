@@ -9,7 +9,9 @@ from email_agent.domain.models import KnowledgeChunk
 
 
 class KnowledgeBase:
-    SUPPORTED_SUFFIXES = {".json", ".txt", ".md", ".docx", ".xlsx"}
+    """将不同来源的知识文件加载为去重的问答条目和可索引片段。"""
+
+    SUPPORTED_SUFFIXES = {".json", ".txt", ".md", ".docx", ".xlsx"}  # 目录扫描和版本检查共同认可的知识文档扩展名。
 
     def __init__(
         self,
@@ -18,16 +20,19 @@ class KnowledgeBase:
         chunk_overlap: int = 120,
         min_chunk_chars: int = 20,
     ):
+        """约束分片参数，记录源文件版本并加载目录下可识别的资料。"""
+        # 递归扫描的知识根目录，也是来源相对路径的基准
         self.knowledge_dir = Path(knowledge_dir or Path(__file__).parent / "knowledge")
         self.knowledge_dir.mkdir(parents=True, exist_ok=True)
-        self.chunk_size = max(200, int(chunk_size))
+        self.chunk_size = max(200, int(chunk_size))  # 单片字符数上限，配置值至少为 200
+        # 相邻片段重叠字符数，最多为片长的一半
         self.chunk_overlap = min(max(0, int(chunk_overlap)), self.chunk_size // 2)
-        self.min_chunk_chars = max(1, int(min_chunk_chars))
-        self.entries: list[dict] = []
-        self.chunks: list[KnowledgeChunk] = []
-        self.load_errors: list[str] = []
-        self._seen_hashes: set[str] = set()
-        self.revision = self._source_revision()
+        self.min_chunk_chars = max(1, int(min_chunk_chars))  # 正文进入索引所需的最少字符数
+        self.entries: list[dict] = []  # 供关键词检索和知识管理使用的问答记录
+        self.chunks: list[KnowledgeChunk] = []  # 与问答条目对应的向量索引输入
+        self.load_errors: list[str] = []  # 单个文件加载失败时保留的诊断信息
+        self._seen_hashes: set[str] = set()  # 已接收正文的摘要集合，用于跨文件去重
+        self.revision = self._source_revision()  # 本次加载时的文件元数据快照，用于发现后续改动
         self._load()
 
     def _source_revision(self):
@@ -40,9 +45,11 @@ class KnowledgeBase:
         return tuple(files)
 
     def is_current(self) -> bool:
+        """比较源文件元数据，判断当前内存快照是否仍可复用。"""
         return self.revision == self._source_revision()
 
     def refreshed(self):
+        """文件未变化时复用当前实例，有变化则按原分片配置重新加载。"""
         if self.is_current():
             return self
         return KnowledgeBase(
@@ -50,6 +57,7 @@ class KnowledgeBase:
         )
 
     def _load(self):
+        """按路径顺序扫描支持的文件，保留单个文件的错误并继续加载其他资料。"""
         self.entries, self.chunks, self.load_errors, self._seen_hashes = [], [], [], set()
         for path in sorted(self.knowledge_dir.rglob("*")):
             if not path.is_file() or path.suffix.lower() not in self.SUPPORTED_SUFFIXES:
@@ -68,6 +76,7 @@ class KnowledgeBase:
                 print(f"[KB Warning] {message}")
 
     def _load_json(self, path: Path):
+        """读取问答数组或包含 entries 的对象，跳过没有有效答案的记录。"""
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         if isinstance(data, dict):
             data = data.get("entries")
@@ -92,15 +101,18 @@ class KnowledgeBase:
             )
 
     def _load_txt(self, path: Path):
+        """以文件名作为标题和章节，将纯文本切分为可检索内容。"""
         self._add_chunks(path.stem, path.read_text(encoding="utf-8-sig"), path, path.stem)
 
     def _load_md(self, path: Path):
+        """按 Markdown 标题层级划分章节，再对每节正文分片。"""
         text = path.read_text(encoding="utf-8-sig").strip()
         text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL).strip()
         for title, content in self._markdown_sections(text, path.stem):
             self._add_chunks(title, content, path, title, metadata={"kind": "markdown"})
 
     def _load_docx(self, path: Path):
+        """按 Word 标题样式组织正文，表格内容另外提取以保留出处。"""
         try:
             from docx import Document
         except ImportError as exc:
@@ -137,6 +149,7 @@ class KnowledgeBase:
                 )
 
     def _load_xlsx(self, path: Path):
+        """只读遍历工作表，跳过空行，将表格内容转为可检索的知识片段。"""
         try:
             from openpyxl import load_workbook
         except ImportError as exc:
@@ -174,12 +187,14 @@ class KnowledgeBase:
     def _add_chunks(
         self, title: str, text: str, path: Path, section: str, keywords=None, metadata=None
     ):
+        """对章节正文切块，多片时在章节名中标明片段序号。"""
         pieces = self._chunks(text)
         for number, piece in enumerate(pieces, 1):
             chunk_section = section if len(pieces) == 1 else f"{section}（片段 {number}）"
             self._add(title, piece, path, chunk_section, keywords, metadata)
 
     def _add(self, question, answer, path: Path, section, keywords=None, metadata=None):
+        """排除过短或重复的正文，为问答条目和知识片段分配共同的标识。"""
         answer = re.sub(r"\n{3,}", "\n\n", str(answer)).strip()
         if len(answer) < self.min_chunk_chars:
             return
@@ -220,11 +235,13 @@ class KnowledgeBase:
         )
 
     def add_entry(self, question: str, answer: str, keywords: list = None):
+        """为手工问答创建或更新 manual.txt 占位文件，仅将问答正文加入内存。"""
         synthetic = self.knowledge_dir / "manual.txt"
         synthetic.touch(exist_ok=True)
         self._add(question, answer, synthetic, question, keywords)
 
     def get_stats(self) -> dict:
+        """汇总有效条目、来源分布、正文长度和文件加载错误。"""
         by_type = {}
         for entry in self.entries:
             suffix = Path(entry["source"]).suffix.lower() or "manual"
@@ -240,6 +257,7 @@ class KnowledgeBase:
 
     @staticmethod
     def _markdown_sections(text: str, default: str) -> list[tuple[str, str]]:
+        """返回章节标题路径与正文，缺少标题时沿用默认章节名。"""
         sections, headings, lines, title = [], [], [], default
         for line in text.splitlines():
             match = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
@@ -258,6 +276,7 @@ class KnowledgeBase:
         return sections or [(default, text)]
 
     def _chunks(self, text: str) -> list[str]:
+        """优先按段落组合正文，超长段落按字符切分，空间允许时保留前文。"""
         text = str(text).strip()
         if not text:
             return []
@@ -282,6 +301,7 @@ class KnowledgeBase:
 
     @staticmethod
     def _identifiers(text: str) -> list[str]:
+        """提取并去重产品标识，过滤容易混入的版本号和题号。"""
         candidates = re.findall(
             r"(?i)(?<![a-z0-9])[a-z][a-z0-9]*(?:[-_/\.]?[a-z0-9]+)*(?![a-z0-9])",
             text,
@@ -300,6 +320,7 @@ class KnowledgeBase:
 
     @staticmethod
     def _chinese_terms(text: str) -> list[str]:
+        """提取中文匹配词并剔除停用词，按首次出现顺序去重。"""
         stop = {"请问", "您好", "一下", "多少", "什么", "怎么", "是否", "产品", "问题"}
         terms = []
         for sequence in re.findall(r"[\u4e00-\u9fff]{2,}", text):
@@ -309,4 +330,5 @@ class KnowledgeBase:
 
     @staticmethod
     def _cell(value) -> str:
+        """将表格单元格转为单行文本，空值按空字符串处理。"""
         return "" if value is None else re.sub(r"\s+", " ", str(value)).strip()

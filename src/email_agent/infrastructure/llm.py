@@ -16,10 +16,8 @@ from email_agent.logger import get_logger
 logger = get_logger("email_agent.llm")
 
 
-# ============================================================
-# Prompt 模板 —— 售后场景的灵魂，可以按你的业务修改
-# ============================================================
 
+# 约定来信分类和人工分流所需的 JSON 字段。
 INTENT_PROMPT = """你是技术售后邮件分类助手。系统只处理产品技术问题，业务问题必须转人工。请分析邮件并返回纯 JSON，不要使用 markdown。
 
 邮件主题: {subject}
@@ -43,6 +41,7 @@ INTENT_PROMPT = """你是技术售后邮件分类助手。系统只处理产品�
 }}
 """
 
+# 为中文知识库构造检索用译文，保留技术标识。
 RETRIEVAL_TRANSLATION_PROMPT = """你是技术邮件检索翻译器。把客户邮件准确翻译为简体中文，用于检索中文知识库。
 
 规则：
@@ -64,6 +63,7 @@ RETRIEVAL_TRANSLATION_PROMPT = """你是技术邮件检索翻译器。把客户�
 }}
 """
 
+# 将草稿改写为面向客户的英文技术回复。
 ENGLISH_REWRITE_PROMPT = """Rewrite the following technical support email in concise, natural English.
 Preserve every technical parameter, model number, warning, and troubleshooting step exactly.
 Do not add unsupported information. Output only the email body and end with Technical Support.
@@ -72,6 +72,7 @@ Email:
 {text}
 """
 
+# 汇集知识证据、附件线索、历史会话及回复限制，供模型生成待审草稿。
 REPLY_PROMPT = """你是专业的产品技术支持助手，代表【{company}】生成待人工审核的邮件草稿。
 
 ## 公司信息
@@ -130,27 +131,29 @@ Please generate the plain-text English technical reply draft. Do not use markdow
 
 
 class AIProcessor:
-    """AI 处理器：调用 LLM 做意图识别和回复生成"""
+    """识别来信意图、准备检索译文并生成待审核的技术回复。"""
 
     def __init__(self, config: dict):
-        self.provider = config.get("provider", "deepseek")
-        self.api_key = config.get("api_key", "")
+        """读取模型连接信息、输出长度限制和回复所需的公司资料。"""
+        self.provider = config.get("provider", "deepseek")  # 选择兼容接口或 Claude 等服务的调用路径
+        self.api_key = config.get("api_key", "")  # 向模型服务提交请求时使用的认证凭据
+        # 模型 API 根地址，调用时追加相应接口路径
         self.api_base = config.get("api_base", "https://api.deepseek.com")
-        self.model = config.get("model", "deepseek-chat")
-        self.temperature = config.get("temperature", 0.7)
-        self.max_tokens = config.get("max_tokens", 2000)
+        self.model = config.get("model", "deepseek-chat")  # 传给当前服务的模型标识
+        self.temperature = config.get("temperature", 0.7)  # 控制生成时的采样随机性
+        self.max_tokens = config.get("max_tokens", 2000)  # 调用方未另行指定时的输出 token 预算
+        # 生成邮件正文使用的输出 token 上限
         self.reply_max_tokens = int(config.get("reply_max_tokens", 2400))
+        # 长度截断后重试时的最低 token 预算
         self.reasoning_retry_tokens = int(config.get("reasoning_retry_tokens", 2400))
 
-        # 公司信息（可以在 config 里加更多字段）
-        self.company = config.get("company", "本公司")
+        self.company = config.get("company", "本公司")  # 回复模板中代表的公司名称
+        # 提供给回复模型的公司及服务背景
         self.company_info = config.get("company_info", "专业的XX产品服务商，提供7x12小时售后服务")
 
         logger.info(f"AI处理器初始化完成: provider={self.provider}, model={self.model}")
 
-    # ============================================================
     # 意图识别
-    # ============================================================
 
     @staticmethod
     def _validated_intent(data: dict) -> IntentResult:
@@ -195,7 +198,7 @@ class AIProcessor:
         )
 
     def analyze_intent(self, subject: str, body: str) -> IntentResult:
-        """分析邮件意图和情绪"""
+        """识别意图、情绪和紧急程度，分类结果解析失败时建议转人工。"""
         logger.info(f"开始意图识别: subject='{subject[:50]}...'")
         prompt = INTENT_PROMPT.format(subject=subject, body=body[:2000])
         try:
@@ -220,7 +223,7 @@ class AIProcessor:
             )
 
     async def analyze_intent_async(self, subject: str, body: str) -> IntentResult:
-        """异步分析邮件意图和情绪"""
+        """异步识别来信意图，无法解析分类结果时保留人工处理标记。"""
         logger.info(f"开始异步意图识别: subject='{subject[:50]}...'")
         prompt = INTENT_PROMPT.format(subject=subject, body=body[:2000])
         try:
@@ -302,11 +305,10 @@ class AIProcessor:
         logger.info(f"异步翻译完成，提取到 {len(keywords)} 个关键词")
         return {"subject": subject_zh, "body": body_zh, "keywords": keywords}
 
-    # ============================================================
     # 回复生成
-    # ============================================================
 
     def _validated_reply(self, reply: str) -> str:
+        """规范术语和落款，拦截混有汉字、缺少正文或疑似截断的最终回复。"""
         # 重试或英文改写也可能被截断。最终校验要忽略模板自动补上的落款。
         normalized = self._normalize_signature(normalize_customer_terms(reply))
         if self._contains_chinese(normalized):
@@ -327,7 +329,7 @@ class AIProcessor:
         multimodal_context: str = "",
         attachment_context: str = "",
     ) -> str:
-        """生成售后回复邮件"""
+        """根据来信和参考资料生成英文草稿，通过完整性检查后返回正文。"""
         logger.info(f"开始生成回复: subject='{subject[:50]}...', intent={intent.intent}")
         prompt = REPLY_PROMPT.format(
             company=self.company,
@@ -368,7 +370,7 @@ class AIProcessor:
         multimodal_context: str = "",
         attachment_context: str = "",
     ) -> str:
-        """异步生成售后回复邮件"""
+        """异步生成英文草稿，回复不完整时重新生成并校验最终正文。"""
         logger.info(f"开始异步生成回复: subject='{subject[:50]}...', intent={intent.intent}")
         prompt = REPLY_PROMPT.format(
             company=self.company,
@@ -404,12 +406,10 @@ class AIProcessor:
         logger.info(f"异步回复生成完成，长度: {len(normalized)} 字符")
         return normalized
 
-    # ============================================================
     # API 调用
-    # ============================================================
 
     def _call_llm(self, prompt: str, max_tokens: int = None) -> str:
-        """统一的 LLM 调用接口"""
+        """根据服务配置分派模型请求，并应用本次输出长度限制。"""
         if max_tokens is None:
             max_tokens = self.max_tokens
 
@@ -429,7 +429,7 @@ class AIProcessor:
             raise ValueError(f"不支持的 AI provider: {self.provider}")
 
     async def _call_llm_async(self, prompt: str, max_tokens: int = None) -> str:
-        """统一的异步 LLM 调用接口"""
+        """异步分派模型请求，沿用同步调用的服务选择和输出预算。"""
         if max_tokens is None:
             max_tokens = self.max_tokens
 
@@ -449,7 +449,7 @@ class AIProcessor:
             raise ValueError(f"不支持的 AI provider: {self.provider}")
 
     def _call_openai(self, messages: list, max_tokens: int) -> str:
-        """OpenAI / 兼容接口（DeepSeek也用这个）"""
+        """调用兼容 OpenAI 的对话接口并校验候选文本。"""
         resp = httpx.post(
             f"{self.api_base}/v1/chat/completions",
             headers={
@@ -468,7 +468,7 @@ class AIProcessor:
         return self._completion_content(resp, messages, max_tokens)
 
     async def _call_openai_async(self, messages: list, max_tokens: int) -> str:
-        """异步 OpenAI / 兼容接口"""
+        """异步调用兼容 OpenAI 的对话接口并校验候选文本。"""
         async with httpx.AsyncClient() as client:
             resp = await client.post(
                 f"{self.api_base}/v1/chat/completions",
@@ -489,6 +489,7 @@ class AIProcessor:
 
     @staticmethod
     def _completion_choice(response) -> dict:
+        """读取兼容接口返回的首个候选对象，缺少有效候选时抛出异常。"""
         payload = response.json()
         choices = payload.get("choices") if isinstance(payload, dict) else None
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -497,6 +498,7 @@ class AIProcessor:
 
     @staticmethod
     def _completion_text(choice: dict) -> str:
+        """仅接收正常结束且未被拒绝的文本，防止截断结果进入草稿。"""
         # 即使已返回非空内容，截断、过滤和工具调用也不等于生成了完整回复。
         if choice.get("finish_reason") != "stop":
             raise ValueError("模型未正常结束生成")
@@ -510,6 +512,7 @@ class AIProcessor:
         return message["content"]
 
     def _completion_content(self, response, messages: list, max_tokens: int) -> str:
+        """提取完整回复，若因长度上限截断则增加输出预算并重新请求一次。"""
         choice = self._completion_choice(response)
         if choice.get("finish_reason") != "length":
             return self._completion_text(choice)
@@ -532,6 +535,7 @@ class AIProcessor:
     async def _completion_content_async(
         self, response, messages: list, max_tokens: int, client
     ) -> str:
+        """复用异步客户端处理长度截断，第二次返回仍须通过完整性检查。"""
         choice = self._completion_choice(response)
         if choice.get("finish_reason") != "length":
             return self._completion_text(choice)
@@ -552,15 +556,16 @@ class AIProcessor:
         return self._completion_text(self._completion_choice(retry))
 
     def _call_deepseek(self, messages: list, max_tokens: int) -> str:
-        """DeepSeek 专用（其实就是 OpenAI 兼容接口）"""
+        """通过兼容 OpenAI 的协议提交 DeepSeek 对话请求。"""
         return self._call_openai(messages, max_tokens)
 
     async def _call_deepseek_async(self, messages: list, max_tokens: int) -> str:
-        """异步 DeepSeek 调用"""
+        """通过兼容 OpenAI 的协议异步请求 DeepSeek。"""
         return await self._call_openai_async(messages, max_tokens)
 
     @staticmethod
     def _claude_text(response) -> str:
+        """核验 Claude 的结束标识和文本块，拒绝未完成或包含非文本块的结果。"""
         payload = response.json()
         if not isinstance(payload, dict) or payload.get("stop_reason") != "end_turn":
             raise ValueError("Claude 未正常结束生成")
@@ -579,7 +584,7 @@ class AIProcessor:
         return "\n".join(block["text"] for block in blocks)
 
     def _call_claude(self, messages: list, max_tokens: int) -> str:
-        """Anthropic Claude API"""
+        """向 Claude 消息接口提交对话并提取已完成的文本。"""
         resp = httpx.post(
             "https://api.anthropic.com/v1/messages",
             headers={
@@ -599,7 +604,7 @@ class AIProcessor:
         return self._claude_text(resp)
 
     async def _call_claude_async(self, messages: list, max_tokens: int) -> str:
-        """异步 Anthropic Claude API"""
+        """异步提交 Claude 对话，返回通过结束状态检查的文本。"""
         async with httpx.AsyncClient() as client:
             resp = await client.post(
                 "https://api.anthropic.com/v1/messages",
@@ -621,7 +626,7 @@ class AIProcessor:
 
     @staticmethod
     def _is_primarily_chinese(text: str) -> bool:
-        """检测文本是否主要是中文"""
+        """以非空白字符中汉字占比超过 30% 作为直接使用中文检索的条件。"""
         if not text:
             return False
 
@@ -637,7 +642,7 @@ class AIProcessor:
 
     @staticmethod
     def _extract_keywords_from_chinese(subject: str, body: str) -> list[str]:
-        """从中文文本中提取关键词"""
+        """从中文主题和正文提取故障词、产品型号与规范化检索词。"""
         text = f"{subject}\n{body}"
         keywords = []
 
@@ -680,6 +685,7 @@ class AIProcessor:
 
     @staticmethod
     def _looks_incomplete(text: str) -> bool:
+        """忽略末尾的标准落款，根据剩余正文是否为空或以未完短语结束判断截断风险。"""
         value = text.strip().lower().removesuffix("\ntechnical support").rstrip()
         if not value:
             return True
@@ -688,6 +694,7 @@ class AIProcessor:
 
     @staticmethod
     def _canonical_retrieval_terms(text: str) -> list[str]:
+        """将客户对同一故障的不同表述映射为知识库常用检索词。"""
         groups = (
             (("添加设备", "绑定设备", "设备绑定"), ("添加设备", "绑定设备", "设备绑定")),
             (("离线", "不在线", "未上线"), ("设备离线", "设备不在线", "APP绑定设备未在线")),
@@ -706,10 +713,12 @@ class AIProcessor:
 
     @staticmethod
     def _contains_chinese(text: str) -> bool:
+        """判断文本是否包含基本汉字区的字符，用于触发英文改写或最终校验。"""
         return any("\u4e00" <= char <= "\u9fff" for char in text)
 
     @staticmethod
     def has_reply_body(text: str) -> bool:
+        """排除单独的技术支持落款和首尾标点，检查是否仍有实质文字。"""
         body = text.strip()
         if not body:
             return False
@@ -723,6 +732,7 @@ class AIProcessor:
 
     @staticmethod
     def _normalize_signature(text: str) -> str:
+        """将历史团队称谓和重复落款统一为英文技术支持署名。"""
         replacements = {
             "火翼产品技术支持团队": "Technical Support",
             "火翼技术支持团队": "Technical Support",
@@ -743,6 +753,7 @@ class AIProcessor:
         return f"{body}\n\nTechnical Support" if body else "Technical Support"
 
     def _load_json_with_retry(self, response: str, label: str, max_tokens: int) -> dict:
+        """先在本地解析 JSON，失败时请求模型修复一次，仍无效则报告格式错误。"""
         try:
             return self._parse_json_object(response)
         except (ValueError, TypeError) as first_error:
@@ -756,6 +767,7 @@ class AIProcessor:
                 raise ValueError(f"{label} JSON格式无效") from second_error
 
     async def _load_json_with_retry_async(self, response: str, label: str, max_tokens: int) -> dict:
+        """本地格式修复失败时异步请求模型修复一次，并对结果再次校验。"""
         try:
             return self._parse_json_object(response)
         except (ValueError, TypeError) as first_error:
@@ -771,6 +783,7 @@ class AIProcessor:
 
     @staticmethod
     def _json_repair_prompt(response: str) -> str:
+        """限取原始输出的前 6000 个字符，要求模型只修复 JSON 格式。"""
         return """Convert the following model output into one valid JSON object.
 Return JSON only, with double-quoted keys and strings. Preserve the original values.
 Do not add or remove information. Do not use markdown fences.
@@ -780,6 +793,7 @@ Model output:
 
     @staticmethod
     def _parse_json_object(response: str) -> dict:
+        """提取并尝试修复常见格式错误，拒绝空响应和非对象类型的结果。"""
         text = AIProcessor._extract_json(response).strip()
         if not text:
             raise ValueError("empty JSON response")

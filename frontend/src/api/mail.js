@@ -4,16 +4,17 @@ import request from '@/utils/request'
 const messagePath = (messageId) => encodeURIComponent(String(messageId || ''))
 
 export const mailApi = {
-  // 获取邮件列表
+  // 按状态和关键词分页查询邮件，返回当前页及匹配总数。
   getList(params) {
     return request.get('/mails', { params })
   },
 
-  // 获取邮件详情
+  // 读取来信、草稿版本和 AI 处理依据，供审核页核对。
   getDetail(messageId) {
     return request.get(`/mails/${messagePath(messageId)}`)
   },
 
+  // 生成邮件原件的下载地址，由浏览器直接请求文件。
   originalUrl(messageId) {
     return `/api/mails/${messagePath(messageId)}/original`
   },
@@ -23,16 +24,17 @@ export const mailApi = {
     return `/api/mails/${messagePath(messageId)}/media/${encodeURIComponent(String(mediaId || ''))}`
   },
 
+  // 用邮件标识和附件标识共同定位下载文件，避免同名附件混淆。
   attachmentUrl(messageId, attachmentId) {
     return `/api/mails/${messagePath(messageId)}/attachments/${encodeURIComponent(String(attachmentId || ''))}`
   },
 
-  // 保存草稿
+  // 仅保存编辑后的正文。draft_version 是打开草稿时读取的版本，用于检查并发修改。
   saveDraft(messageId, body, version) {
     return request.post(`/mails/${messagePath(messageId)}/save`, { body, draft_version: version })
   },
 
-  // 批准并发送
+  // 批准当前版本并请求投递，省略正文时使用服务端保存的草稿。
   approve(messageId, body, version) {
     return request.post(`/mails/${messagePath(messageId)}/approve`, {
       body,
@@ -40,7 +42,7 @@ export const mailApi = {
     })
   },
 
-  // 拒绝草稿
+  // 提交拒绝原因和草稿版本，供后续核对审核记录。
   reject(messageId, reason, version) {
     return request.post(`/mails/${messagePath(messageId)}/reject`, {
       reason,
@@ -48,12 +50,12 @@ export const mailApi = {
     })
   },
 
-  // 删除邮件
+  // 按邮件标识提交删除请求，以响应中的实际删除清单为准。
   delete(messageIds, version) {
     return request.post('/mails/delete', { message_ids: messageIds, draft_version: version })
   },
 
-  // 获取统计信息
+  // 读取邮件状态分布、当前发送模式、异常任务和运行告警数量。
   getStats() {
     return request.get('/mails/stats')
   }

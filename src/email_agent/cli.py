@@ -6,12 +6,15 @@ import sys
 from contextlib import closing
 
 from email_agent.application.email_service import EmailAgent, usage
+from email_agent.application.embedding_health import embedding_status
 from email_agent.application.evaluation_service import RetrievalEvaluator
 from email_agent.application.knowledge_service import KnowledgeService
 from email_agent.application.quality_report import quality_report
+from email_agent.application.support_evaluation import evaluate_support_cases
 from email_agent.config import load_config
 from email_agent.domain.models import RetrievalQuery
 from email_agent.infrastructure.database_backup import backup_database
+from email_agent.infrastructure.knowledge.factory import create_retriever
 from email_agent.paths import get_project_paths, resolve_from_root
 
 
@@ -56,11 +59,37 @@ def _database_command(args: list[str]) -> int:
     return 0
 
 
+def _retrieval_command(command: str, *, holdout: bool = False) -> int:
+    """独立检查检索服务，不初始化收发件、告警或邮件数据库。"""
+    config = load_config()
+    paths = get_project_paths()
+    retriever = create_retriever(config, paths.knowledge)
+    index = getattr(retriever, "vector_index", None)
+    try:
+        if command == "rag-health":
+            report = embedding_status(retriever, probe=True)
+            ok = report["ok"]
+        else:
+            name = "support_holdout.jsonl" if holdout else "support_cases.jsonl"
+            report = evaluate_support_cases(retriever, paths.root / "evaluation" / name)
+            ok = report["evaluated"] and not report["degraded"] and not report["stale_ids"]
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if ok else 1
+    finally:
+        if index is not None:
+            index.close()
+
+
 def main(args=None) -> int:
+    """分派命令并返回进程退出码，未指定命令时执行一轮邮件处理。"""
     args = list(sys.argv[1:] if args is None else args)
     # 无参数启动会实际处理一轮邮件。只检查邮箱连接时应显式传入 test。
     command = args[0] if args else "once"
     try:
+        if command in {"rag-health", "rag-eval-support"}:
+            if args == ["rag-eval-support", "--holdout"]:
+                return _retrieval_command(command, holdout=True)
+            return _retrieval_command(command) if len(args) == 1 else 2
         if command in {"backup-db", "repair-ticket-times", "quality-report"}:
             return _database_command(args)
         agent = EmailAgent()

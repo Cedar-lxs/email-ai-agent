@@ -30,20 +30,27 @@
 <script setup>
 import { Delete, Plus } from '@element-plus/icons-vue'
 const props = defineProps({
+  // 父表单按顺序维护的文本行，索引与界面中的行一一对应。
   modelValue: { type: Array, required: true },
+  // label 是字段标题，placeholder 是每行的输入提示。
   label: String,
   placeholder: String,
+  // ordered 控制是否编号，required 控制必填标记并禁止删除最后一行。
   ordered: Boolean,
   required: Boolean
 })
+// 通过父组件的双向绑定回传整个列表。
 const emit = defineEmits(['update:modelValue'])
 // 增删和编辑都提交新数组，父表单收到更新后可统一校验并保存本地草稿。
+// 在已有条目末尾追加一行空输入框。
 const add = () => emit('update:modelValue', [...props.modelValue, ''])
+// 按索引移除行，相同内容的其他行仍会保留。
 const remove = (index) =>
   emit(
     'update:modelValue',
     props.modelValue.filter((_, i) => i !== index)
   )
+// 替换指定行并提交新数组，保留其余行的顺序。
 const update = (index, value) => {
   const next = [...props.modelValue]
   next[index] = value

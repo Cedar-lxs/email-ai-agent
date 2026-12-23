@@ -1,4 +1,4 @@
-"""任务执行"""
+"""邮件队列的并发领取、失效检查与任务续租。"""
 
 import asyncio
 import hashlib
@@ -17,12 +17,19 @@ from email_agent.domain.mail_jobs import (
 
 @dataclass(frozen=True)
 class JobRunResult:
+    """单个队列任务本轮结束时的处理结果。"""
+
+    # 任务表主键，同一邮件在重试时沿用此编号。
     job_id: str
+    # 本轮退出时的任务状态，可能仍待重试或投递确认。
     status: JobStatus
+    # 处理异常或租约丢失的诊断信息，正常完成时为空。
     error: str = ""
 
 
 class MailJobWorker:
+    """并发领取邮件任务，校验原件并在有效租约内提交处理结果。"""
+
     def __init__(
         self,
         store,
@@ -38,19 +45,32 @@ class MailJobWorker:
         lookback_days: int = 30,
         clock=None,
     ):
+        """配置单轮处理容量、失败重试和任务租期。"""
+        # 负责领取、续租、状态流转和失败重试登记。
         self.store = store
+        # 按任务中保存的路径读取收件时暂存的原文。
         self.spool = spool
+        # 将已校验的原始字节解析为业务邮件的回调。
         self.parse_raw_email = parse_raw_email
+        # 单轮可领取的任务总数上限。
         self.batch_size = max(1, int(batch_size))
+        # 可同时处理的邮件数，上限也受批次大小约束。
         self.max_concurrent = max(1, int(max_concurrent))
+        # 包含首次处理在内的尝试次数上限，耗尽后转入死信。
         self.max_attempts = max(1, int(max_attempts))
+        # 各轮重试前等待的秒数，按失败次数选择。
         self.retry_delays = tuple(retry_delays or (60, 300, 1800))
+        # 处理租期，单位为秒，任务运行期间按租期的三分之一尝试续租。
         self.lease_seconds = max(1, int(lease_seconds))
+        # 执行者标识，每次领取另行生成唯一租约凭证。
         self.worker_id = worker_id or f"worker-{uuid.uuid4().hex[:12]}"
+        # 允许处理的来信回溯天数，超过期限的邮件直接跳过。
         self.lookback_days = max(1, int(lookback_days))
+        # 按当前时间计算来信是否过期。
         self.clock = clock or datetime.now
 
     def _is_stale(self, message) -> bool:
+        """判断收件时间是否早于回溯期限，缺失或无法解析的日期不算过期。"""
         value = str(getattr(message, "received_at", "") or "").strip()
         received_at = None
         for pattern in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
@@ -65,11 +85,13 @@ class MailJobWorker:
         return received_at < self.clock() - timedelta(days=self.lookback_days)
 
     async def run_available(self, handler, *, account=None, folder="INBOX") -> list[JobRunResult]:
+        """按并发上限处理可领取任务，并按领取顺序返回结果。"""
         # 每个并发槽一次只领取一封邮件。尚未开始的邮件保留在数据库中，不消耗租期。
         claimed = set()
         results = {}
 
         async def consume():
+            """在一个并发槽内逐封领取任务，直至队列为空或批次满额。"""
             while len(claimed) < self.batch_size:
                 # 同名进程或同一进程的下一次领取都不能复用旧凭证。
                 owner = f"{self.worker_id}/{uuid.uuid4().hex}"
@@ -99,6 +121,7 @@ class MailJobWorker:
         return [results[position] for position in sorted(results)]
 
     async def _execute(self, job, handler) -> JobRunResult:
+        """为当前协程绑定任务租约，失去处理权时返回数据库中的最新状态。"""
         lease = self.store.processing_lease(job)
         token = current_job_lease.set(lease)
         try:
@@ -111,6 +134,7 @@ class MailJobWorker:
             current_job_lease.reset(token)
 
     async def _process(self, job, handler, lease: JobLease) -> JobRunResult:
+        """校验并解析原件，跳过过期邮件，按处理结果完成任务或登记失败。"""
         job_id = lease.job_id
         try:
             raw = self.spool.read(job["raw_path"])
@@ -143,6 +167,7 @@ class MailJobWorker:
             return JobRunResult(job_id, status, str(exc))
 
     async def _handle_with_renewal(self, handler, message, lease: JobLease) -> JobStatus:
+        """等待业务处理期间周期性续租，失去租约时取消未完成的处理。"""
         work = asyncio.create_task(handler(message, lease.job_id))
         try:
             while not work.done():

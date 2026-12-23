@@ -1,5 +1,6 @@
 """建立简洁、安全的邮件处理决策记录。"""
 
+# 已转人工的意图中命中这些词时，补记业务或高风险原因。
 _BUSINESS_INTENT_TERMS = (
     "business",
     "order",
@@ -17,6 +18,7 @@ _BUSINESS_INTENT_TERMS = (
     "保修",
     "投诉",
 )
+# 决策记录允许保存的处理结果，包括未能确定的状态。
 DECISION_ACTIONS = {
     "awaiting_confirmation",
     "auto_sent",
@@ -26,9 +28,11 @@ DECISION_ACTIONS = {
     "skipped_self",
     "unknown",
 }
+# 处理模式、情绪和紧急程度仅记录下列枚举值。
 _MODES = {"semi_auto", "full_auto", "unknown"}
 _SENTIMENTS = {"neutral", "positive", "angry", "negative", "unknown"}
 _URGENCIES = {"low", "medium", "high", "unknown"}
+# 阻止自动回复的原因代码，同一封邮件可同时命中多项。
 BLOCKING_REASONS = {
     "recipient_unverified",
     "self_message",
@@ -47,6 +51,7 @@ BLOCKING_REASONS = {
     "product_conflict",
     "unknown",
 }
+# 记录处理过程中出现的证据和风险特征，供人工复盘。
 _SIGNALS = (
     "visual_risk",
     "web_search_fallback",
@@ -60,11 +65,13 @@ _SIGNALS = (
 
 
 def _enum(value: str, allowed: set[str], fallback: str = "unknown") -> str:
+    """保留允许的分类值，遇到未知文本时返回指定占位值。"""
     text = str(value or "").strip()
     return text if text in allowed else fallback
 
 
 def _signal(value: str) -> str:
+    """将未约定的信号统一归入 unknown，避免记录自由文本。"""
     text = str(value or "").strip()
     return text if text in _SIGNALS else "unknown"
 
@@ -85,7 +92,7 @@ def build_decision_trace(
     blocking_reasons: list[str] | None = None,
     signals: list[str] | None = None,
 ) -> dict:
-    """Return a compact decision trace from explicit, non-sensitive inputs."""
+    """按允许的分类值和计数生成决策摘要，补齐并去重阻断原因。"""
     # 只记录约定的分类值，未知内容统一归为 unknown，避免把模型自由文本写入决策记录。
     action = _enum(action, DECISION_ACTIONS)
     mode = _enum(mode, _MODES)

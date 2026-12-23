@@ -10,12 +10,14 @@ from .pagination import parse_pagination
 
 
 def _tickets():
+    """获取当前工作台绑定的人工工单存储。"""
     return current_app.extensions["services"].tickets
 
 
 @bp.get("/tickets")
 @token_required
 def list_tickets():
+    """按状态、关键词和负责人分页查询工单，默认显示未结工单。"""
     status = request.args.get("status", "open").strip()
     query = request.args.get("query", "").strip()
     assignee = request.args.get("assignee", "").strip()
@@ -35,6 +37,7 @@ def list_tickets():
 
 
 def _message_id():
+    """仅在请求中恰好有一个非空邮件编号时返回原值。"""
     values = request.args.getlist("message_id")
     return values[0] if len(values) == 1 and values[0].strip() else None
 
@@ -42,6 +45,7 @@ def _message_id():
 @bp.get("/tickets/detail")
 @token_required
 def get_ticket():
+    """按来信编号查询工单，已退出人工流程的记录返回 404。"""
     message_id = _message_id()
     if not message_id:
         return jsonify({"error": "请指定唯一的工单编号"}), 400
@@ -54,6 +58,7 @@ def get_ticket():
 @bp.post("/tickets/actions")
 @token_required
 def update_ticket():
+    """使用当前登录身份提交工单操作，版本冲突时返回 409 提示刷新。"""
     message_id = _message_id()
     if not message_id:
         return jsonify({"error": "请指定唯一的工单编号"}), 400

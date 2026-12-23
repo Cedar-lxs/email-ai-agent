@@ -80,11 +80,15 @@ import { useAuthStore } from '@/store/auth'
 const router = useRouter()
 const authStore = useAuthStore()
 
+// 登录和首次创建管理员共用表单实例，提交前统一触发校验。
 const loginFormRef = ref(null)
+// checking 表示查询会话状态，loading 表示正在提交账号信息。
 const checking = ref(true)
 const loading = ref(false)
+// 服务端尚未初始化管理员时，切换到创建账号流程。
 const setupRequired = ref(false)
 
+// 用户名和密码用于两种流程，确认密码仅在初始化时提交。
 const loginForm = reactive({
   username: '',
   password: '',
@@ -103,6 +107,7 @@ const validatePassword = (_, value, callback) => {
   callback()
 }
 
+// 仅首次创建管理员时要求重复输入并核对密码。
 const validateConfirmation = (_, value, callback) => {
   if (!setupRequired.value) return callback()
   if (!value) return callback(new Error('请再次输入密码'))
@@ -110,6 +115,7 @@ const validateConfirmation = (_, value, callback) => {
   callback()
 }
 
+// 用户名长度和密码校验触发时机，密码规则随初始化状态切换。
 const rules = computed(() => ({
   username: [
     { required: true, message: '请输入用户名', trigger: 'blur' },
@@ -119,6 +125,7 @@ const rules = computed(() => ({
   confirmPassword: [{ validator: validateConfirmation, trigger: ['blur', 'change'] }]
 }))
 
+// 先查询会话，已登录时直接进入工作台，否则判断是否需要创建管理员。
 const loadStatus = async () => {
   checking.value = true
   try {
@@ -135,6 +142,7 @@ const loadStatus = async () => {
   }
 }
 
+// 校验后按初始化状态提交，若后端要求首次设置则切换表单。
 const handleSubmit = async () => {
   if (!loginFormRef.value) return
   const valid = await loginFormRef.value.validate().catch(() => false)

@@ -15,6 +15,7 @@ from .blueprint import bp
 
 
 def _string_fields(*names):
+    """按参数顺序提取 JSON 字符串，结构或字段类型不符时返回 None。"""
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return None
@@ -24,6 +25,7 @@ def _string_fields(*names):
 
 
 def _login_throttled(retry_after: int):
+    """返回 HTTP 429 并通过 Retry-After 告知最短等待秒数。"""
     response = jsonify({"error": "登录尝试过多，请稍后再试"})
     response.status_code = 429
     # 用剩余秒数通知客户端何时可以再次尝试，和服务端的锁定时限保持一致。
@@ -33,6 +35,7 @@ def _login_throttled(retry_after: int):
 
 @bp.get("/auth/status")
 def auth_status():
+    """返回管理员初始化状态与当前请求的登录状态。"""
     manager = get_auth_manager()
     identity = current_identity()
     # 浏览器会话需要配套的 CSRF Cookie，缺失或不匹配时撤销旧会话。
@@ -52,6 +55,7 @@ def auth_status():
 
 @bp.post("/auth/setup")
 def setup_admin():
+    """首次设置管理员并创建浏览器会话，已完成设置时拒绝重复创建。"""
     manager = get_auth_manager()
     if not manager.setup_required():
         return jsonify({"error": "管理员已经初始化", "setup_required": False}), 409
@@ -135,6 +139,7 @@ def logout():
 @bp.post("/auth/password")
 @token_required
 def change_password():
+    """校验新旧密码并清除登录信息，禁止用固定 API 令牌改密。"""
     identity = request.current_auth
     # 集成程序的固定令牌与本地管理员账号分开管理，不能用它修改管理员密码。
     if identity.source == "api_token":

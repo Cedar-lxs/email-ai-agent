@@ -42,6 +42,7 @@ def repair_first_processed_at(
 
 
 def _legacy_processing_times(conn: sqlite3.Connection, status: str | None):
+    """查找能由客户会话时间和单次领取记录共同证实的旧版首次处理时间。"""
     # 只部署过旧收件模块的库可能尚无任务表、事件表或独立的收件日期列。
     if not conn.execute("""
         SELECT 1 FROM pragma_table_info('mail_jobs') WHERE name='received_at'

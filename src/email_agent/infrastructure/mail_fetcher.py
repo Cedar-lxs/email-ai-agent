@@ -20,8 +20,11 @@ from email_agent.domain.models import EmailAttachment, EmailMedia, ParsedEmail
 class MailFetcher:
     """阿里企业邮箱 IMAP 客户端"""
 
+    # 可从 MIME 部件或正文内嵌数据中提取的图片类型。
     SUPPORTED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
+    # 可作为媒体交给后续处理的视频类型。
     SUPPORTED_VIDEO_TYPES = {"video/mp4", "video/quicktime", "video/webm", "video/x-msvideo"}
+    # 源文件名缺失时，由 MIME 类型推导备用扩展名。
     MEDIA_EXTENSIONS = {
         "image/jpeg": ".jpg",
         "image/png": ".png",
@@ -34,11 +37,18 @@ class MailFetcher:
     }
 
     def __init__(self, server: str, port: int, account: str, password: str, timeout: float = 30):
+        """保存 IMAP 连接参数，登录在显式连接或进入上下文时进行。"""
+        # 接收邮件的 IMAP 主机名。
         self.server = server
+        # IMAP 服务器的 SSL 连接端口。
         self.port = port
+        # 登录收件服务器的邮箱账号。
         self.account = account
+        # 邮箱登录凭据，禁止写入收件日志。
         self.password = password
+        # IMAP 连接超时时间，单位为秒，最少 5 秒。
         self.timeout = max(5.0, float(timeout))
+        # 当前 IMAP 会话，未连接或退出后为 None。
         self._conn = None
 
     def connect(self):
@@ -51,6 +61,7 @@ class MailFetcher:
         await asyncio.to_thread(self.connect)
 
     def disconnect(self):
+        """尝试登出服务器，无论登出是否成功都释放本地会话引用。"""
         if self._conn:
             try:
                 self._conn.logout()
@@ -60,10 +71,11 @@ class MailFetcher:
                 self._conn = None
 
     async def disconnect_async(self):
+        """在线程中完成登出，避免服务器响应拖慢事件循环。"""
         await asyncio.to_thread(self.disconnect)
 
     def select_folder(self, folder: str = "INBOX") -> str:
-        """Select a folder and return its stable UIDVALIDITY value."""
+        """选中邮箱文件夹并读取 UIDVALIDITY，缺少有效值时停止按 UID 扫描。"""
         status, _ = self._conn.select(folder)
         if status != "OK":
             raise RuntimeError(f"无法选择邮箱文件夹: {folder}")
@@ -74,6 +86,7 @@ class MailFetcher:
         return value
 
     def search_uids(self, after_uid: int, since_date: date | None = None) -> list[int]:
+        """从游标的下一个 UID 开始搜索，可指定最早日期，结果按编号升序排列。"""
         criteria = f"UID {max(1, int(after_uid) + 1)}:*"
         if since_date is not None:
             criteria = f"({criteria} SINCE {self._format_imap_date(since_date)})"
@@ -90,6 +103,7 @@ class MailFetcher:
         return self.fetch_uid_with_date(uid)[0]
 
     def fetch_uid_with_date(self, uid: int) -> tuple[bytes, str]:
+        """按 UID 下载原始报文和服务器收件时间，未能取得时间时返回空串。"""
         # 使用 PEEK 拉取原文，避免下载时就被标为已读。后续由任务流程单独同步已读状态。
         try:
             status, data = self._conn.uid("FETCH", str(int(uid)), "(INTERNALDATE BODY.PEEK[])")
@@ -121,6 +135,7 @@ class MailFetcher:
 
     @classmethod
     def _internal_date(cls, data) -> str:
+        """提取 FETCH 响应中的 INTERNALDATE 并转为本地时间。"""
         # 服务端可在正文前或后返回属性。只解析协议元数据，不从客户正文中读取日期。
         fields = [data[0][0]]
         if len(data) > 1 and isinstance(data[1], bytes):
@@ -132,6 +147,7 @@ class MailFetcher:
         return cls._local_time(match.group(1).decode("ascii", errors="replace"))
 
     def mark_uid_seen(self, uid: int):
+        """按 UID 追加已读标记，保留原有的其他邮件标记。"""
         try:
             status, _ = self._conn.uid("STORE", str(int(uid)), "+FLAGS", "\\Seen")
         except imaplib.IMAP4.error as exc:
@@ -143,14 +159,16 @@ class MailFetcher:
             raise RuntimeError(f"IMAP UID {uid} 标记已读失败")
 
     def __enter__(self):
+        """进入上下文时登录并返回可用的收件客户端。"""
         self.connect()
         return self
 
     def __exit__(self, *args):
+        """离开上下文时登出，即使收件过程发生异常也执行清理。"""
         self.disconnect()
 
     def fetch_unread(self) -> list[ParsedEmail]:
-        """拉取所有未读邮件"""
+        """按当前会话的邮件序号拉取收件箱未读邮件，优先采用服务器收件时间。"""
         self._conn.select("INBOX")
         # IMAP 搜索：UNSEEN = 未读
         status, data = self._conn.search(None, "UNSEEN")
@@ -180,15 +198,16 @@ class MailFetcher:
         return await asyncio.to_thread(self.fetch_unread)
 
     def mark_seen(self, imap_uid: str):
-        """仅在邮件成功落库、生成草稿或完成转人工后标记已读。"""
+        """兼容旧收件流程，使用 fetch_unread 保存的会话内邮件序号追加已读标记。"""
         if self._conn and imap_uid:
             self._conn.store(imap_uid.encode("ascii"), "+FLAGS", "\\Seen")
 
     async def mark_seen_async(self, imap_uid: str):
+        """在线程中按旧收件流程的邮件序号同步已读状态。"""
         await asyncio.to_thread(self.mark_seen, imap_uid)
 
     def _parse_raw_email(self, raw_bytes: bytes) -> ParsedEmail:
-        """解析原始邮件字节流"""
+        """解析邮件头和 MIME 结构，分别保留正文、媒体、附件及地址核验结果。"""
         msg = email.message_from_bytes(raw_bytes)
 
         # --- 主题 ---
@@ -284,11 +303,12 @@ class MailFetcher:
         )
 
     def parse_raw_email(self, raw_bytes: bytes) -> ParsedEmail:
-        """Public MIME parser used by the durable local job worker."""
+        """供本地任务直接解析暂存的原始报文，无需重新连接邮箱。"""
         return self._parse_raw_email(raw_bytes)
 
     @staticmethod
     def extract_message_id(raw_bytes: bytes, raw_sha256: str = "") -> str:
+        """从邮件头提取 Message-ID，缺失时使用原始报文摘要构造稳定标识。"""
         # 入队阶段只取头部。正文或嵌套附件损坏时由独立的处理任务负责重试。
         msg = BytesHeaderParser().parsebytes(raw_bytes)
         message_id = str(msg.get("Message-ID", "")).strip().strip("<>")
@@ -299,6 +319,7 @@ class MailFetcher:
 
     @staticmethod
     def _format_imap_date(value: date) -> str:
+        """为 SINCE 查询生成形如 05-Jan-2026 的日期。"""
         # IMAP 日期使用英文月份缩写，显式映射可避免依赖操作系统语言。
         months = (
             "Jan",
@@ -332,6 +353,7 @@ class MailFetcher:
         return "".join(result)
 
     def _media_from_part(self, part, payload: bytes, index: int) -> EmailMedia | None:
+        """按 MIME 类型和内容标识区分内嵌媒体与附件，不支持的类型返回 None。"""
         content_type = part.get_content_type().lower()
         if content_type not in self.SUPPORTED_IMAGE_TYPES | self.SUPPORTED_VIDEO_TYPES:
             return None
@@ -354,6 +376,7 @@ class MailFetcher:
         return self._build_media(filename, content_type, source, content_id, payload)
 
     def _attachment_from_part(self, part, payload: bytes) -> EmailAttachment | None:
+        """提取附件的来源、名称和内容，生成可在同一邮件内复用的附件编号。"""
         disposition = str(part.get("Content-Disposition", "")).lower()
         filename = self._decode_filename(part.get_filename())
         if "attachment" not in disposition and not filename:
@@ -382,6 +405,7 @@ class MailFetcher:
         )
 
     def _media_from_html_data_urls(self, html: str, start_index: int) -> list[EmailMedia]:
+        """从 HTML 中提取可解码的 Base64 图片，跳过格式错误的内容。"""
         if not html:
             return []
         # 只解码正文中自带的图片数据，不请求远程图片地址。
@@ -413,6 +437,7 @@ class MailFetcher:
     def _build_media(
         self, filename: str, content_type: str, source: str, content_id: str, payload: bytes
     ) -> EmailMedia:
+        """根据来源、文件名、内容标识和原始字节生成媒体编号并封装文件信息。"""
         fingerprint = b"\x1f".join(
             [
                 source.encode("utf-8"),
@@ -433,6 +458,7 @@ class MailFetcher:
         )
 
     def _decode_filename(self, raw: str | None) -> str:
+        """解码 MIME 文件名并去除两端空白，缺失时返回空串。"""
         if not raw:
             return ""
         return self._decode_mime_str(raw).strip()

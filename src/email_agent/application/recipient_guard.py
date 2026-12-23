@@ -30,10 +30,15 @@ def verified_original(store, message_id: str) -> bytes:
 
 
 def recipient_details(store, message_id: str, sender: str) -> dict:
+    """核对存档地址与原件，返回收件人、回复地址及审核时应展示的警告。"""
     info = {
+        # 核验得到的收件地址，仅在没有地址警告时方可用于投递。
         "resolved_recipient": "",
+        # 原始邮件头声明的回复地址，供审核人对照。
         "reply_to": "",
+        # 核验未通过的具体原因，非空时必须阻止发信。
         "address_warning": "",
+        # 经完整性校验的原件能否下载，与地址是否有效分开记录。
         "original_available": False,
     }
     try:
@@ -63,6 +68,7 @@ def recipient_details(store, message_id: str, sender: str) -> dict:
 
 
 def validate_review_recipient(db, store, message_id: str) -> str:
+    """返回审核通过的收件地址，缺少原邮件记录或核验失败时抛出异常。"""
     row = db.get_email(message_id)
     if not row:
         raise ValueError("找不到邮件")

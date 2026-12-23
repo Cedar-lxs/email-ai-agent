@@ -128,6 +128,13 @@
         </el-col>
       </el-row>
 
+      <SimilarCases
+        v-if="mail.message_id"
+        :key="mail.message_id"
+        :message-id="mail.message_id"
+        compact
+      />
+
       <el-card class="decision-card">
         <template #header>
           <div class="card-header">
@@ -402,6 +409,7 @@ import {
   VideoCamera
 } from '@element-plus/icons-vue'
 import { mailApi } from '@/api/mail'
+import SimilarCases from '@/components/SimilarCases.vue'
 import {
   getDecisionSummary,
   getStatusLabel,
@@ -412,17 +420,24 @@ import {
 const router = useRouter()
 const route = useRoute()
 
+// 分别标记加载、保存、审批、拒绝和删除进度，避免审核操作重叠。
 const loading = ref(false)
 const saving = ref(false)
 const approving = ref(false)
 const rejecting = ref(false)
 const deleting = ref(false)
+// 发生版本冲突或写入结果未知时阻止再次提交，重新加载详情后解除。
 const stale = ref(false)
+// 后端返回的草稿版本，所有写操作都携带该版本供并发校验。
 const draftVersion = ref(null)
+// recipient 为实际投递目标，replyTo 保留原件声明的回复地址供核对。
 const recipient = ref('')
 const replyTo = ref('')
+// 地址解析或一致性检查未通过时的提示，非空会阻止批准。
 const addressWarning = ref('')
+// 原件可用时才展示下载入口。
 const originalAvailable = ref(false)
+// 任一操作进行中或草稿已过期时，禁用进一步写入。
 const busy = computed(
   () =>
     loading.value ||
@@ -432,38 +447,52 @@ const busy = computed(
     deleting.value ||
     stale.value
 )
+// 只有地址明确且持有草稿版本时才能继续审批。
 const canApprove = computed(
   () => !busy.value && !addressWarning.value && !!recipient.value && !!draftVersion.value
 )
 
+// 当前来信与可编辑的回复正文分开保存。
 const mail = ref(null)
 const draftBody = ref('')
+// 拒绝当前草稿时必须提交的审核意见。
 const rejectReason = ref('')
+// 生成回复时采用的检索记录，供审核人核对引用依据。
 const retrieval = ref({})
+// 媒体文件清单和模型从中识别的设备信息、故障与风险。
 const media = ref([])
 const multimodal = ref({})
+// AI 初始决策及其阻断原因，与后续实际投递状态分别记录。
 const decision = ref({})
 const deliveryStatus = ref('')
+// 优先展示投递状态，尚无投递时使用来信处理状态。
 const mailStatus = computed(() => deliveryStatus.value || mail.value?.status)
+// 准备发送和正在发送都属于投递中，结果待确认时需单独核查。
 const sending = computed(() => ['prepared', 'sending'].includes(mailStatus.value))
+// 根据实际投递进度区分草稿、投递正文和已发送内容。
 const replyHeading = computed(() => {
   if (mailStatus.value === 'replied') return '已发送正文'
   if (sending.value || mailStatus.value === 'awaiting_confirmation') return '投递正文'
   return '回复草稿'
 })
+// 结合初始决策和最新状态生成供审核人查看的处理摘要。
 const summary = computed(() => getDecisionSummary(decision.value, mailStatus.value))
+// 可供下载的附件及其内容提取状态。
 const attachments = ref([])
 
+// 保留已有的 Re: 前缀，避免回复标题重复添加前缀。
 const replySubject = computed(() => {
   if (!mail.value) return ''
   const subject = mail.value.subject || ''
   return subject.startsWith('Re:') ? subject : `Re: ${subject}`
 })
 
+// 有媒体文件或已有识别结果时即可展示多模态信息。
 const hasMultimodalData = computed(() => {
   return media.value.length > 0 || Object.keys(multimodal.value || {}).length > 0
 })
 
+// 将设备属性、连接状态和风险按标签分组，供审核人逐项核对。
 const visualGroups = computed(() => {
   const data = multimodal.value || {}
   return [
@@ -489,18 +518,21 @@ const visualGroups = computed(() => {
   ]
 })
 
+// 只展示能够识别的交换机管理类型，未知类型留空。
 const switchTypeLabel = (type) => {
   if (type === 'managed') return '管理型交换机'
   if (type === 'unmanaged') return '非管理型交换机'
   return ''
 }
 
+// 为管理型和非管理型交换机选择不同的标签颜色。
 const switchTypeTag = (type) => {
   if (type === 'managed') return 'primary'
   if (type === 'unmanaged') return 'success'
   return ''
 }
 
+// 按路由邮件标识同步原文、草稿、地址核对结果和生成依据。
 const loadDetail = async () => {
   loading.value = true
   try {
@@ -534,6 +566,7 @@ const loadDetail = async () => {
   }
 }
 
+// 投递待确认时重新读取详情，版本冲突或请求结果不明时禁止重复提交。
 const handleConflict = async (error) => {
   if (error?.response?.data?.status === 'awaiting_confirmation') {
     deliveryStatus.value = 'awaiting_confirmation'
@@ -544,6 +577,7 @@ const handleConflict = async (error) => {
   }
 }
 
+// 保存当前编辑内容，成功后同步服务端返回的正文和新版本。
 const handleSave = async () => {
   if (busy.value) return
   saving.value = true
@@ -563,6 +597,7 @@ const handleSave = async () => {
   }
 }
 
+// 检查正文并请审核人确认实际收件地址，再提交审批和投递请求。
 const handleApprove = async () => {
   if (!canApprove.value) return
   if (!draftBody.value.trim()) {
@@ -589,6 +624,7 @@ const handleApprove = async () => {
   }
 }
 
+// 检查拒绝原因，按当前草稿版本登记拒绝结果。
 const handleReject = async () => {
   if (busy.value) return
   if (!rejectReason.value.trim()) {
@@ -608,6 +644,7 @@ const handleReject = async () => {
   }
 }
 
+// 按当前邮件标识和草稿版本提交删除，成功后回到列表。
 const handleDelete = async () => {
   if (busy.value) return
   deleting.value = true
@@ -622,18 +659,22 @@ const handleDelete = async () => {
   }
 }
 
+// 返回浏览器上一页，保留用户原来的访问路径。
 const goBack = () => {
   router.back()
 }
 
+// 按 MIME 类型判断文件能否进入图片预览。
 const isPreviewImage = (item) => {
   return String(item.content_type || '').startsWith('image/')
 }
 
+// 使用当前邮件和媒体标识构造受会话保护的预览地址。
 const mediaPreviewUrl = (item) => {
   return mailApi.mediaUrl(mail.value?.message_id, item.media_id)
 }
 
+// 根据附件清单中的标识构造下载链接。
 const attachmentDownloadUrl = (item) => {
   return mailApi.attachmentUrl(mail.value?.message_id, item.attachment_id)
 }
@@ -647,6 +688,7 @@ const mediaLabel = (item) => {
   return '图片附件'
 }
 
+// 将文件字节数换算为 B、KB 或 MB，较大单位保留一位小数。
 const formatSize = (size) => {
   const value = Number(size || 0)
   if (value >= 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`
@@ -654,6 +696,7 @@ const formatSize = (size) => {
   return `${value} B`
 }
 
+// 将附件提取状态转换为中文说明，区分只读到元数据和提取失败。
 const attachmentStatusLabel = (status) =>
   ({
     extracted: '已提取',
@@ -662,6 +705,7 @@ const attachmentStatusLabel = (status) =>
     not_extracted: '未提取'
   })[status] || '未提取'
 
+// 按提取结果设置提示颜色，便于识别尚需人工查看的附件。
 const attachmentStatusType = (status) =>
   ({
     extracted: 'success',

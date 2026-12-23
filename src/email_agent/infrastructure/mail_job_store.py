@@ -1,4 +1,4 @@
-"""Transactional SQLite repository for durable mail processing."""
+"""在 SQLite 事务中保存收件任务、处理事件和投递记录。"""
 
 import hashlib
 import json
@@ -23,11 +23,19 @@ from email_agent.infrastructure.mail_sender import MailSender
 
 
 class MailJobStore:
+    """管理收件游标、任务领取和投递流水，在同一写事务里记录状态变更及其依据。"""
+
     def __init__(self, db, clock=None, *, prepared_lease_seconds: int = 600):
+        """初始化任务队列和投递记录，允许单独配置 SMTP 连接及登录阶段的租期。"""
+        # 与业务邮件共用同一数据库，任务操作按事务单独开连接。
         self.db = db
+        # 用于计算重试时间、领取期限和清理截止时间的本地时钟。
         self.clock = clock or datetime.now
+        # 绑定后限定收件账号，防止不同邮箱共用相同的 Message-ID。
         self.account = None
+        # 绑定邮箱时设置的原件暂存区，用于校验和迁移文件路径。
         self.spool = None
+        # 从登记待发送到允许提交 SMTP 的最长准备时间，至少一秒。
         self.prepared_lease = timedelta(seconds=max(1, int(prepared_lease_seconds)))
         self._init_schema()
 
@@ -76,13 +84,16 @@ class MailJobStore:
 
     @staticmethod
     def timestamp(value: datetime) -> str:
+        """将时间序列化到微秒，统一数据库中按文本比较的时间格式。"""
         return value.strftime("%Y-%m-%d %H:%M:%S.%f")
 
     def _now(self) -> str:
+        """按任务表的时间格式读取当前本地时间。"""
         return self.timestamp(self.clock())
 
     @contextmanager
     def _connect(self):
+        """在独立连接上启用外键检查，正常退出时提交，异常时回滚。"""
         conn = sqlite3.connect(self.db.db_path, timeout=15)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=15000")
@@ -98,7 +109,11 @@ class MailJobStore:
             conn.close()
 
     def _init_schema(self):
+        """初始化收件任务、IMAP 补偿操作、投递记录及其审计事件。"""
         with self._connect() as conn:
+            # 同一账号和文件夹内，uid_validity 标识本批 UID 的有效范围，last_scanned_uid 记录扫描进度。
+            # lease_owner 与 lease_expires_at 一起标识当前领取人及其操作期限。
+            # business_message_id 关联原件，email_message_id 标识外发回复，supersedes_id 指向被替代的投递。
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS mailbox_cursors (
                     account TEXT NOT NULL,
@@ -217,6 +232,7 @@ class MailJobStore:
         delivery_id=None,
         metadata=None,
     ):
+        """在调用方事务中追加事件，关联任务、投递、操作人及状态变更原因。"""
         conn.execute(
             """
             INSERT INTO mail_job_events
@@ -238,6 +254,7 @@ class MailJobStore:
         )
 
     def get_cursor(self, account: str, folder: str):
+        """读取指定邮箱文件夹的扫描进度，首次扫描前返回 None。"""
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM mailbox_cursors WHERE account=? AND folder=?",
@@ -250,6 +267,7 @@ class MailJobStore:
         )
 
     def reset_cursor(self, account: str, folder: str, uid_validity: str):
+        """将文件夹切换到指定 UIDVALIDITY，并将已扫描 UID 归零。"""
         now = self._now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -267,6 +285,7 @@ class MailJobStore:
             )
 
     def advance_cursor(self, account: str, folder: str, uid_validity: str, uid: int):
+        """在独立写事务中登记本轮已扫描的 UID。"""
         now = self._now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -274,6 +293,7 @@ class MailJobStore:
 
     @staticmethod
     def _advance_cursor(conn, account, folder, uid_validity, uid, now):
+        """在调用方事务中更新游标，便于与任务或补拉记录一同提交。"""
         # 同一 UIDVALIDITY 下游标只能前进。邮箱重建后 UID 可能复用，旧游标随之失效。
         conn.execute(
             """
@@ -315,6 +335,7 @@ class MailJobStore:
                 self._advance_cursor(conn, *key, self._now())
 
     def due_fetch_uids(self, account, folder, uid_validity, limit):
+        """按重试时间取出当前 UIDVALIDITY 下到期的补拉编号。"""
         with self._connect() as conn:
             rows = conn.execute(
                 """SELECT imap_uid FROM imap_retries
@@ -338,6 +359,7 @@ class MailJobStore:
         raw_sha256,
         received_at="",
     ):
+        """按邮箱、文件夹、UIDVALIDITY 和 UID 去重，返回任务记录和是否首次入队。"""
         now = self._now()
         if self.account is not None and (account != self.account or folder != "INBOX"):
             raise ValueError("收件任务不属于当前邮箱或文件夹")
@@ -396,16 +418,19 @@ class MailJobStore:
         return row, created
 
     def get_job(self, job_id: str):
+        """按队列任务编号查询处理记录，未找到时返回 None。"""
         with self._connect() as conn:
             return conn.execute("SELECT * FROM mail_jobs WHERE id=?", (job_id,)).fetchone()
 
     def get_delivery(self, delivery_id: str):
+        """按投递编号读取冻结的回复内容和发送状态。"""
         with self._connect() as conn:
             return conn.execute(
                 "SELECT * FROM outbound_deliveries WHERE id=?", (delivery_id,)
             ).fetchone()
 
     def require_delivery(self, delivery_id: str, expected=None):
+        """获取投递并可选地核对预期状态，撤销或结果未知时阻止继续操作。"""
         row = self.get_delivery(delivery_id)
         if not row:
             raise KeyError(delivery_id)
@@ -422,16 +447,19 @@ class MailJobStore:
         return row
 
     def get_events(self, job_id: str):
+        """按写入顺序列出指定任务的全部审计事件。"""
         with self._connect() as conn:
             return conn.execute(
                 "SELECT * FROM mail_job_events WHERE job_id=? ORDER BY id", (job_id,)
             ).fetchall()
 
     def count_jobs(self):
+        """统计队列中所有任务，包含已经办结的记录。"""
         with self._connect() as conn:
             return conn.execute("SELECT COUNT(*) FROM mail_jobs").fetchone()[0]
 
     def list_jobs(self, statuses, page: int = 1, page_size: int = 20):
+        """按状态分页查询任务，最久未更新的优先，每页最多 100 条。"""
         values = tuple(
             status.value if isinstance(status, JobStatus) else str(status) for status in statuses
         )
@@ -467,6 +495,7 @@ class MailJobStore:
         }
 
     def get_job_detail(self, job_id: str):
+        """汇总任务、邮件摘要、历次投递及事件，任务不存在时返回 None。"""
         with self._connect() as conn:
             job = conn.execute(
                 """
@@ -500,6 +529,7 @@ class MailJobStore:
         }
 
     def get_operation_counts(self):
+        """统计待重试、死信及待确认任务，并返回其中最早的更新时间。"""
         attention = (
             JobStatus.RETRY_WAIT.value,
             JobStatus.DEAD_LETTER.value,
@@ -522,6 +552,7 @@ class MailJobStore:
         return result
 
     def get_monitoring_counts(self, now=None):
+        """为监控提供死信数、待确认数及最早待确认任务的等待分钟数。"""
         now_value = now or self.clock()
         with self._connect() as conn:
             rows = conn.execute("""
@@ -546,12 +577,14 @@ class MailJobStore:
 
     @staticmethod
     def _require_operator(actor: str, reason: str):
+        """校验人工操作的署名和原因，原因去除首尾空白后须为 3 至 500 字符。"""
         if not str(actor).strip():
             raise ValueError("操作人不能为空")
         if not 3 <= len(str(reason).strip()) <= 500:
             raise ValueError("操作原因长度必须为 3-500 个字符")
 
     def requeue_dead_letter(self, job_id: str, actor: str, reason: str):
+        """将死信重新放入待处理队列，清零尝试次数并保留人工操作记录。"""
         self._require_operator(actor, reason)
         now = self._now()
         with self._connect() as conn:
@@ -582,6 +615,7 @@ class MailJobStore:
             return conn.execute("SELECT * FROM mail_jobs WHERE id=?", (job_id,)).fetchone()
 
     def escalate_job(self, job_id: str, actor: str, reason: str):
+        """将异常任务转人工，投递结果尚未确认的只记录转交事件。"""
         self._require_operator(actor, reason)
         allowed = {
             JobStatus.RETRY_WAIT.value,
@@ -648,6 +682,7 @@ class MailJobStore:
             return conn.execute("SELECT * FROM mail_jobs WHERE id=?", (job_id,)).fetchone()
 
     def find_jobs_by_message_id(self, message_id: str):
+        """按时间列出同一原件关联的所有任务，包括重复收取的副本。"""
         with self._connect() as conn:
             return conn.execute(
                 """
@@ -666,6 +701,7 @@ class MailJobStore:
 
     @classmethod
     def _require_review(cls, conn, message_id, version):
+        """仅放行仍待审核、没有阻塞投递且符合所传版本的草稿。"""
         # 必须在写事务内复查投递状态和版本，页面加载时的判断不能阻止另一窗口抢先提交。
         row = conn.execute(
             "SELECT * FROM processed_emails WHERE message_id=?", (message_id,)
@@ -685,6 +721,7 @@ class MailJobStore:
         return row
 
     def save_review_edit(self, message_id: str, version: str, body: str, path: str) -> str:
+        """将人工修改的正文和文件路径写入业务库，返回本次保存后的版本。"""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = self._require_review(conn, message_id, version)
@@ -699,6 +736,7 @@ class MailJobStore:
             return self.review_version(dict(row, draft_text=body, draft_path=path), body)
 
     def reject_review(self, message_id: str, reason: str, version: str | None):
+        """校验审核资格后将草稿标记为拒绝，并保留审核意见。"""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             self._require_review(conn, message_id, version)
@@ -731,7 +769,7 @@ class MailJobStore:
         return rows
 
     def ensure_review_job(self, message_id: str, account: str, actor: str):
-        """Return the current job, or create an audited job for a legacy draft."""
+        """优先复用待确认投递关联的任务，缺少任务时为旧版草稿补建审核记录。"""
         now = self._now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -798,6 +836,7 @@ class MailJobStore:
             return conn.execute("SELECT * FROM mail_jobs WHERE id=?", (job_id,)).fetchone()
 
     def restore_draft_after_safe_failure(self, job_id: str, actor: str, reason: str):
+        """在确认邮件未提交给 SMTP 后释放任务租约，交回人工审核。"""
         now = self._now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -823,6 +862,7 @@ class MailJobStore:
             )
 
     def jobs_ready_to_mark_seen(self, *, account=None, folder="INBOX", limit=20):
+        """筛选处理已结束且允许同步已读的任务，跳过尚未到重试时间的记录。"""
         # 未解决的死信仍在人工处置队列，不能从收件箱的未读列表中隐去。
         with self._connect() as conn:
             return conn.execute(
@@ -840,6 +880,7 @@ class MailJobStore:
             ).fetchall()
 
     def record_seen(self, job_id: str, result: str):
+        """保存已读同步结果，清除对应的 IMAP 重试记录并追加事件。"""
         now = self._now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -867,11 +908,13 @@ class MailJobStore:
             )
 
     def referenced_raw_paths(self) -> set[str]:
+        """汇总仍被任务引用的非空原件路径，供清理孤立文件时排除。"""
         with self._connect() as conn:
             rows = conn.execute("SELECT raw_path FROM mail_jobs WHERE raw_path != ''").fetchall()
         return {row["raw_path"] for row in rows}
 
     def spool_cleanup_candidates(self, retention_days: int):
+        """根据保留天数筛选已办结且允许清理原件的任务。"""
         cutoff = self.timestamp(self.clock() - timedelta(days=max(0, int(retention_days))))
         # 草稿和转人工记录可能尚未办结，原件还是复核历史收件地址的唯一依据。
         with self._connect() as conn:
@@ -891,6 +934,7 @@ class MailJobStore:
             ).fetchall()
 
     def record_raw_pruned(self, job_id: str):
+        """原件清理后解除任务与文件路径的关联，保留操作记录。"""
         now = self._now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -910,6 +954,7 @@ class MailJobStore:
             )
 
     def get_active_delivery_for_message(self, business_message_id: str):
+        """查找会阻止同一原件再次投递的最新记录，包含已接受的投递。"""
         with self._connect() as conn:
             return conn.execute(
                 """
@@ -931,6 +976,7 @@ class MailJobStore:
         account=None,
         folder="INBOX",
     ):
+        """领取最早可处理的任务，登记租约并增加尝试次数，无可领任务时返回 None。"""
         # 即使前面的处理耗时超过重试间隔，同一批也只尝试每封邮件一次。
         excluded = tuple(exclude_ids)
         placeholders = ",".join("?" for _ in excluded)
@@ -988,9 +1034,11 @@ class MailJobStore:
             return conn.execute("SELECT * FROM mail_jobs WHERE id=?", (row["id"],)).fetchone()
 
     def processing_lease(self, job) -> JobLease:
+        """从领取结果构造凭证，供后续业务写入校验处理权。"""
         return JobLease(job["id"], job["lease_owner"], self._assert_processing_owner)
 
     def _assert_processing_owner(self, conn, job_id: str, owner: str) -> None:
+        """在指定连接上检查处理权，任务转交或租约过期时拒绝写入。"""
         # 使用业务写入持有的同一连接，避免通过检查后又被其他进程抢先回收。
         valid = conn.execute(
             """
@@ -1003,6 +1051,7 @@ class MailJobStore:
             raise JobLeaseLostError("任务已过期或已转交，停止处理本轮结果")
 
     def assert_processing_lease(self, job_id: str) -> None:
+        """若上下文携带领取凭证，则核对任务编号和租约是否仍然有效。"""
         lease = current_job_lease.get()
         if lease is None:
             return
@@ -1012,6 +1061,7 @@ class MailJobStore:
             lease.assert_processing(conn)
 
     def renew_processing_lease(self, job_id: str, owner: str, lease_seconds: int) -> bool:
+        """按秒延长当前领取人的处理期限，返回数据库是否成功续租。"""
         # 草稿审批和 SMTP 投递有各自的生命周期。处理线程只续租尚未过期的 processing。
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1052,6 +1102,7 @@ class MailJobStore:
             raise JobLeaseLostError("任务租约已到期")
 
     def complete_job(self, job_id: str, target, actor: str = ""):
+        """校验领取权和目标状态后结束本轮处理，已回复的重复件按重复任务记账。"""
         target_value = target.value if isinstance(target, JobStatus) else str(target)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1102,6 +1153,7 @@ class MailJobStore:
             return conn.execute("SELECT * FROM mail_jobs WHERE id=?", (job_id,)).fetchone()
 
     def fail_job(self, job_id: str, error: str, max_attempts: int, retry_delays, actor: str = ""):
+        """按尝试次数和秒级间隔安排重试或转死信，未决投递留给恢复流程。"""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             now_value = self.clock()
@@ -1164,6 +1216,7 @@ class MailJobStore:
         return target
 
     def _preparation_window(self) -> tuple[str, str]:
+        """返回本次投递准备的登记时间和到期时间。"""
         # 准备阶段单独计时，避免收件任务即将到期时误回收正在登录 SMTP 的投递。
         started = self.clock()
         return self.timestamp(started), self.timestamp(started + self.prepared_lease)
@@ -1183,6 +1236,7 @@ class MailJobStore:
         supersedes_id=None,
         review_version=None,
     ):
+        """校验重复投递及可选的审核版本，冻结收件人和正文，登记待发送记录。"""
         delivery_id = uuid.uuid4().hex
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1319,6 +1373,7 @@ class MailJobStore:
 
     @staticmethod
     def _auto_send_disabled(conn):
+        """判断工作台是否已明确切换到非全自动模式。"""
         # 与工作台写入设置共用同一把写锁。尚无设置时沿用应用已校验的配置文件默认值。
         setting = conn.execute(
             "SELECT value FROM app_settings WHERE key='workflow_mode'"
@@ -1359,6 +1414,7 @@ class MailJobStore:
     def accept_delivery(
         self, delivery_id: str, smtp_response: str = "", actor: str = "", reason: str = ""
     ):
+        """确认服务器已接受回复，同时更新任务、邮件和客户会话记录。"""
         now = self._now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1440,6 +1496,7 @@ class MailJobStore:
             )
 
     def fail_delivery_safely(self, delivery_id: str, detail: str = ""):
+        """记录明确未提交的投递及失败原因，若已撤销则拒绝覆盖。"""
         now = self._now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1477,6 +1534,7 @@ class MailJobStore:
             )
 
     def mark_delivery_uncertain(self, delivery_id: str, detail: str = ""):
+        """保留无法确认的投递及其原因，并将关联任务交由人工核实。"""
         now = self._now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1525,6 +1583,7 @@ class MailJobStore:
             )
 
     def cancel_uncertain_delivery(self, delivery_id: str, actor: str, reason: str):
+        """记录人工授权重发，撤销待确认记录并返回原投递快照。"""
         now = self._now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1557,7 +1616,7 @@ class MailJobStore:
     def replace_uncertain_delivery(
         self, delivery_id: str, *, email_message_id: str, actor: str, reason: str
     ):
-        """Cancel an uncertain delivery and prepare its replacement atomically."""
+        """在同一事务中撤销待确认投递并准备替代回复，避免中途留下可重复发送的空档。"""
         replacement_id = uuid.uuid4().hex
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1653,6 +1712,7 @@ class MailJobStore:
         return replacement_id
 
     def dead_letter_authorized_resend(self, job_id: str, actor: str, reason: str):
+        """将授权重发时明确未提交的任务转为死信，保留原因供人工处置。"""
         now = self._now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1710,6 +1770,7 @@ class MailJobStore:
 
     @staticmethod
     def _restore_prepared_for_review(conn, delivery, now, reason):
+        """将可恢复的邮件退回待审，若业务记录已删除或办结则将关联任务转死信。"""
         # 原始邮件可能已按保留期清理。人工草稿保留现有路径和最新编辑内容，
         # 自动生成的回复则直接从投递快照恢复，重新审批前不再尝试发送。
         restored = conn.execute(
@@ -1738,6 +1799,7 @@ class MailJobStore:
         return target, error
 
     def _cancel_expired_preparation(self, conn, delivery, now):
+        """撤销准备超时且尚未提交的投递，记录重新审核原因。"""
         self._cancel_prepared_as_draft(
             conn,
             delivery,
@@ -1747,6 +1809,7 @@ class MailJobStore:
         )
 
     def _recover_interrupted_safe_failures(self, conn, now, cutoff):
+        """处理提交前已失败但仍停留在发送准备阶段的任务，返回已处理的任务编号。"""
         # 登录失败已入账，但进程可能来不及登记重试或恢复草稿。给调用方留出
         # 从失败时刻起的完整处理窗口，避免旧任务租约恰好过期时抢先恢复。
         failures = conn.execute(
@@ -1782,6 +1845,7 @@ class MailJobStore:
         return [delivery["job_id"] for delivery in failures]
 
     def recover_expired(self):
+        """回收超时任务，按中断阶段分别安排重试、恢复审核或等待人工核实。"""
         now_value = self.clock()
         now = self.timestamp(now_value)
         retry_at = self.timestamp(now_value + timedelta(seconds=60))

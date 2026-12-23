@@ -4,6 +4,7 @@ from pathlib import Path
 
 from flask import current_app, jsonify, request
 
+from email_agent.application.embedding_health import embedding_status
 from email_agent.web.auth import token_required
 
 from .blueprint import bp
@@ -14,6 +15,7 @@ def _public_settings(agent):
     config = agent.config
     mail, ai = config.get("mail", {}), config.get("ai", {})
     rag, workflow = config.get("rag", {}), config.get("workflow", {})
+    health = embedding_status(getattr(agent, "retriever", None))
     return {
         # 工作台保存的模式优先于配置文件。尚未保存过设置时才使用部署时的默认值。
         "mode": agent.db.get_setting("workflow_mode", workflow.get("mode", "semi_auto")),
@@ -33,7 +35,8 @@ def _public_settings(agent):
             "mode": rag.get("mode", "lexical"),
             "top_k": rag.get("top_k"),
             "min_confidence": rag.get("min_confidence"),
-            "embedding_model": rag.get("embedding", {}).get("model", ""),
+            "embedding_model": health["model"],
+            "embedding_health": health,
         },
         "auto_reply_types": workflow.get("auto_reply_types", []),
         "web_search": {
@@ -82,6 +85,14 @@ def test_mail_connection():
         return jsonify({"error": f"IMAP 邮箱连接失败：{exc}"}), 502
     finally:
         fetcher.disconnect()
+
+
+@bp.post("/settings/test-embedding")
+@token_required
+def test_embedding_connection():
+    """使用固定测试文本，连通性与本地索引覆盖率分别检查。"""
+    agent = current_app.extensions["services"].agent
+    return jsonify(embedding_status(getattr(agent, "retriever", None), probe=True))
 
 
 @bp.post("/settings/test-ai")

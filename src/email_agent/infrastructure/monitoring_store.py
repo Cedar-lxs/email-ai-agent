@@ -18,7 +18,11 @@ from email_agent.infrastructure.ticket_store import TicketStore
 
 
 class MonitoringStore:
+    """保存运行健康记录、告警状态和待发通知，支持多个进程轮流领取通知。"""
+
+    # 允许写入健康事件的诊断指标，duration_ms 的单位为毫秒。
     SAFE_METADATA_KEYS = {"attempts", "duration_ms", "item_count", "error_class"}
+    # 命中任一敏感键即拒绝整条元数据，避免正文或密钥进入监控表。
     SENSITIVE_METADATA_KEYS = {
         "attachment",
         "body",
@@ -29,26 +33,35 @@ class MonitoringStore:
         "token",
         "webhook",
     }
+    # 告警列表可用的筛选值，区别于通知自身的发送状态。
     ALERT_STATUSES = {status.value for status in AlertStatus}
 
     def __init__(self, db, clock=None):
+        """初始化监控记录及通知队列，沿用业务库已有的订阅进度。"""
+        # 提供邮件库路径，以便在同一事务中读取邮件并登记通知。
         self.db = db
+        # 用于计算告警冷却期、通知租约和数据保留期限的时钟。
         self.clock = clock or datetime.now
+        # 兼容未显式传递领取凭证的旧调用，每个线程分别暂存凭证。
         self._legacy_claims = threading.local()
         self._init_schema()
 
     @staticmethod
     def timestamp(value: datetime) -> str:
+        """将监控时间统一保存到微秒，便于按时间范围筛选事件。"""
         return value.strftime("%Y-%m-%d %H:%M:%S.%f")
 
     def _now_value(self) -> datetime:
+        """读取本轮检查的基准时间，供计算到期和恢复时限。"""
         return self.clock()
 
     def _now(self) -> str:
+        """返回可直接写入监控表的本地时间字符串。"""
         return self.timestamp(self._now_value())
 
     @contextmanager
     def _connect(self):
+        """为一次监控操作提供独立事务，成功提交，异常回滚并关闭连接。"""
         conn = sqlite3.connect(self.db.db_path, timeout=15)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=15000")
@@ -64,7 +77,11 @@ class MonitoringStore:
             conn.close()
 
     def _init_schema(self):
+        """创建监控表及索引，并兼容旧版的邮件通知计数方式。"""
         with self._connect() as conn:
+            # healthy_checks 记录连续健康次数，last_notified_at 是计算提醒冷却期的起点。
+            # attempt_count 兼作当前通知的领取令牌，与 lease_owner 一起校验回执归属。
+            # job_floor 和 alert_floor 保存启用订阅时的记录边界，避免补发历史动态。
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS health_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -186,6 +203,7 @@ class MonitoringStore:
 
     @classmethod
     def _clean_metadata(cls, metadata: dict | None) -> dict:
+        """筛选可落库的标量字段，单个文本限 200 字符，编码后总量限 2048 字节。"""
         metadata = metadata or {}
         # 敏感字段直接拒绝，其他未列入白名单的字段仅忽略，避免任意业务数据进入监控表。
         lowered = {str(key).lower() for key in metadata}
@@ -213,6 +231,7 @@ class MonitoringStore:
         http_status: int | None = None,
         metadata: dict | None = None,
     ) -> int:
+        """记录一次组件调用的成功或失败及诊断信息，返回事件编号。"""
         if outcome not in {"success", "failure"}:
             raise ValueError("健康事件结果无效")
         clean = self._clean_metadata(metadata)
@@ -244,6 +263,7 @@ class MonitoringStore:
         since: datetime | None = None,
         provider: str | None = None,
     ):
+        """按组件、操作和服务商过滤健康事件，起始时间包含在查询范围内。"""
         sql = "SELECT * FROM health_events WHERE 1=1"
         params = []
         for clause, value in (
@@ -262,6 +282,7 @@ class MonitoringStore:
             return [dict(row) for row in conn.execute(sql, params).fetchall()]
 
     def start_heartbeat(self, task_key: str):
+        """标记任务开始运行，保留首次启动时间以便判断是否从未成功。"""
         now = self._now()
         with self._connect() as conn:
             conn.execute(
@@ -278,6 +299,7 @@ class MonitoringStore:
             )
 
     def finish_heartbeat(self, task_key: str, success: bool, error_code: str = ""):
+        """写入本轮执行结果和错误码，成功后清空上次错误码。"""
         now = self._now()
         status = "success" if success else "failure"
         # 成功和失败分别保留最近一次时间，便于区分最近运行结果和持续失败时长。
@@ -311,6 +333,7 @@ class MonitoringStore:
             )
 
     def get_heartbeat(self, task_key: str):
+        """查询指定任务的最近运行状态和时间，尚无记录时返回 None。"""
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM monitor_heartbeats WHERE task_key=?", (task_key,)
@@ -319,6 +342,7 @@ class MonitoringStore:
 
     @staticmethod
     def _payload(evaluation: RuleEvaluation) -> dict:
+        """提取告警标题、严重程度、当前指标及阈值，作为通知内容。"""
         return {
             "rule_key": evaluation.rule_key,
             "severity": evaluation.severity,
@@ -331,6 +355,7 @@ class MonitoringStore:
     def _queue_notification(
         self, conn, alert_id: str | None, kind: str, payload: dict, now: str
     ) -> str:
+        """在调用方事务中将通知登记为待发送，并返回通知编号。"""
         # 将触发时的指标和阈值随通知保存，稍后补发时仍可还原当时的告警内容。
         notification_id = str(uuid.uuid4())
         conn.execute(
@@ -356,6 +381,7 @@ class MonitoringStore:
     def apply_evaluation(
         self, evaluation: RuleEvaluation, recovery_checks: int, reminder_cooldown_minutes: int
     ) -> list[str]:
+        """按规则结果、连续恢复次数和提醒冷却期更新告警，返回新建通知编号。"""
         now_value = self._now_value()
         now = self.timestamp(now_value)
         created = []
@@ -500,6 +526,7 @@ class MonitoringStore:
         return created
 
     def acknowledge_alert(self, alert_id: str, actor: str, reason: str):
+        """登记未恢复告警的确认人和原因，并停发已失效的提醒。"""
         actor = str(actor or "").strip()
         reason = str(reason or "").strip()
         if not actor:
@@ -529,6 +556,7 @@ class MonitoringStore:
 
     @staticmethod
     def _alert_dict(row) -> dict:
+        """还原告警的指标和阈值对象，无法解码时使用空字典。"""
         item = dict(row)
         for key in ("current_value_json", "threshold_json"):
             target = key.removesuffix("_json")
@@ -539,6 +567,7 @@ class MonitoringStore:
         return item
 
     def list_alerts(self, statuses, page: int = 1, page_size: int = 20):
+        """按指定状态查询告警，最近更新的排在前面，每页最多 100 条。"""
         values = tuple(str(status) for status in statuses)
         if not values or not set(values) <= self.ALERT_STATUSES:
             raise ValueError("告警状态无效")
@@ -565,6 +594,7 @@ class MonitoringStore:
         }
 
     def alert_counts(self) -> dict:
+        """汇总各状态的告警数量，严重程度仅统计未恢复的告警。"""
         counts = {
             "open": 0,
             "acknowledged": 0,
@@ -592,6 +622,7 @@ class MonitoringStore:
         return counts
 
     def get_alert_detail(self, alert_id: str):
+        """返回告警详情及通知发送记录，不包括通知正文。"""
         with self._connect() as conn:
             alert = conn.execute("SELECT * FROM monitor_alerts WHERE id=?", (alert_id,)).fetchone()
             if not alert:
@@ -610,12 +641,14 @@ class MonitoringStore:
         }
 
     def queue_test_notification(self, payload: dict) -> str:
+        """创建一条与告警无关的测试通知，返回编号供单独领取。"""
         now = self._now()
         with self._connect() as conn:
             return self._queue_notification(conn, None, NotificationKind.TEST.value, payload, now)
 
     @staticmethod
     def _has_mail_sources(conn) -> bool:
+        """检查任务、邮件和投递三张表是否齐备，以判断能否订阅邮件动态。"""
         # 监控工具也可独立运行，不应在缺少收件库时默认从第一封开始推送。
         count = conn.execute("""
             SELECT COUNT(*) FROM sqlite_master WHERE type='table'
@@ -624,6 +657,7 @@ class MonitoringStore:
         return count == 3
 
     def mail_notifications_enabled(self) -> bool:
+        """读取邮件动态订阅开关，尚未登记订阅时返回 False。"""
         with self._connect() as conn:
             return (
                 conn.execute(
@@ -815,6 +849,7 @@ class MonitoringStore:
         include_tests: bool = True,
         recovery_window_minutes: int = 60,
     ) -> list[PendingNotification]:
+        """批量领取到期通知并分配秒级租期，跳过失效项和本轮排除的编号。"""
         if not worker_id:
             raise ValueError("通知领取人不能为空")
         excluded = tuple(exclude_ids)
@@ -907,6 +942,7 @@ class MonitoringStore:
     def claim_notification(
         self, notification_id: str, worker_id: str, lease_seconds: int = 60
     ) -> PendingNotification | None:
+        """尝试单独领取指定通知，当前不可领取时返回 None。"""
         items = self.claim_notifications(
             worker_id, limit=1, lease_seconds=lease_seconds, notification_id=notification_id
         )
@@ -914,6 +950,7 @@ class MonitoringStore:
 
     @staticmethod
     def _owns_notification(conn, notification_id, owner, token, now):
+        """以领取人、尝试次数和到期时间核对当前发送权。"""
         return (
             conn.execute(
                 """
@@ -962,6 +999,7 @@ class MonitoringStore:
         lease_owner: str | None = None,
         lease_token: int | None = None,
     ) -> bool:
+        """仅为有效租约回写发送结果，按剩余间隔安排重试，失效回执返回 False。"""
         if lease_owner is None and lease_token is None:
             lease_owner, lease_token = getattr(self._legacy_claims, "items", {}).pop(
                 notification_id, (None, None)
@@ -1003,6 +1041,7 @@ class MonitoringStore:
             return True
 
     def notification_channel_status(self) -> dict:
+        """取最近更新且未被抑制的通知结果，供工作台展示通道状态。"""
         with self._connect() as conn:
             row = conn.execute("""
                 SELECT status, error_code, error_summary, updated_at
@@ -1012,6 +1051,7 @@ class MonitoringStore:
         return dict(row) if row else {}
 
     def cleanup(self, event_retention_days: int, notification_retention_days: int):
+        """分别按保留天数删除过期健康事件和已发送或失败的通知，返回删除数量。"""
         now = self._now_value()
         event_cutoff = self.timestamp(now - timedelta(days=max(1, int(event_retention_days))))
         notification_cutoff = self.timestamp(

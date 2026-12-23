@@ -11,6 +11,7 @@ import httpx
 from email_agent.domain.models import MultimodalObservation, StoredMedia
 from email_agent.infrastructure.llm import AIProcessor
 
+# 约定视觉模型可提取的设备属性、风险线索及 JSON 返回结构。
 MULTIMODAL_PROMPT = """You are a technical after-sales vision analyst.
 Analyze the customer email and attached/inline images. The images may show
 network switches, PoE equipment, ports, LEDs, labels, wiring, screenshots, or
@@ -41,6 +42,7 @@ Email body:
 
 
 def format_multimodal_context(observation: MultimodalObservation | None) -> str:
+    """将画面线索、待确认项和错误整理为文本，供回复模型引用。"""
     if not observation:
         return ""
     parts = [
@@ -67,31 +69,42 @@ def format_multimodal_context(observation: MultimodalObservation | None) -> str:
 
 
 class MultimodalAnalyzer:
+    """识别客户图片和视频抽帧中的设备信息、故障现象及风险提示。"""
+
+
+    # 允许传给视觉模型的图片类型，视频需先抽帧。
     IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
 
     def __init__(self, config: dict):
+        """读取视觉模型配置和单次请求允许提交的图片数量。"""
         multimodal = config.get("multimodal", {})
         ai = config.get("ai", {})
-        self.enabled = bool(multimodal.get("enabled", False))
+        self.enabled = bool(multimodal.get("enabled", False))  # 是否允许调用视觉分析服务
+        # 用于视觉请求的认证凭据。
         self.api_key = (
             os.getenv("MULTIMODAL_API_KEY", "").strip()
             or str(multimodal.get("api_key", "")).strip()
             or str(ai.get("api_key", "")).strip()
         )
+        # 视觉接口服务根地址。
         self.api_base = str(
             multimodal.get("api_base") or ai.get("api_base") or "https://api.deepseek.com"
         ).rstrip("/")
+        # 用于图片及视频帧识别的模型标识
         self.model = str(multimodal.get("model", "deepseek-v4-flash-vision-exp"))
-        self.timeout = float(multimodal.get("analysis_timeout", 90))
+        self.timeout = float(multimodal.get("analysis_timeout", 90))  # 单次视觉请求的超时配置，单位为秒
+        # 一次分析最多提交的图片数，包含视频抽样帧。
         self.max_images = int(
             multimodal.get("max_images_per_request", multimodal.get("max_media_per_email", 8))
         )
 
     @property
     def available(self) -> bool:
+        """判断功能是否开启且已配置凭据，不代表远端请求一定成功。"""
         return self.enabled and bool(self.api_key)
 
     def analyze(self, subject: str, body: str, media: list[StoredMedia]) -> MultimodalObservation:
+        """选择本地可读图片进行识别，将服务不可用或分析失败记录到观察结果中。"""
         images = self._image_media(media)
         if not images:
             return MultimodalObservation(diagnostics=self._diagnostics(images))
@@ -121,6 +134,7 @@ class MultimodalAnalyzer:
     async def analyze_async(
         self, subject: str, body: str, media: list[StoredMedia]
     ) -> MultimodalObservation:
+        """异步识别图片并保留错误信息，供后续人工审核和风险判断。"""
         images = self._image_media(media)
         if not images:
             return MultimodalObservation(diagnostics=self._diagnostics(images))
@@ -150,6 +164,7 @@ class MultimodalAnalyzer:
             )
 
     def _payload(self, subject: str, body: str, images: list[StoredMedia]) -> dict:
+        """将来信主题、正文片段和选定图片组合为视觉模型的请求体。"""
         content = [
             {
                 "type": "text",
@@ -179,6 +194,7 @@ class MultimodalAnalyzer:
     def _observation_from_response(
         self, payload: dict, images: list[StoredMedia]
     ) -> MultimodalObservation:
+        """优先解析正式答复，必要时使用备用字段，并记录本次提取途径。"""
         message = payload["choices"][0]["message"]
         content = message.get("content") or ""
         reasoning = message.get("reasoning_content") or ""
@@ -218,6 +234,7 @@ class MultimodalAnalyzer:
         )
 
     def _data_from_reasoning(self, reasoning: str) -> tuple[dict, bool]:
+        """先尝试解析结构化内容，失败时提取铭牌线索并标记为非 JSON 结果。"""
         try:
             return AIProcessor._parse_json_object(reasoning), True
         except ValueError:
@@ -226,6 +243,7 @@ class MultimodalAnalyzer:
     def _observation_from_data(
         self, data: dict, images: list[StoredMedia], diagnostics: dict | None = None
     ) -> MultimodalObservation:
+        """规范模型返回的字段、管理类型和置信度，汇总已识别内容与诊断记录。"""
         confidence = self._confidence(data.get("confidence", 0))
         # 有铭牌字段但置信度为零时，采用业务默认值 0.85，便于下游区分空结果。
         if not confidence and self._has_label_fields(data):
@@ -282,6 +300,7 @@ class MultimodalAnalyzer:
         )
 
     def _diagnostics(self, images: list[StoredMedia], **updates) -> dict:
+        """记录服务、输入图片及结果来源，限制诊断预览的长度和凭据暴露。"""
         diagnostics = {
             "provider": urlparse(self.api_base).hostname or self.api_base,
             "model": self.model,
@@ -304,6 +323,7 @@ class MultimodalAnalyzer:
 
     @staticmethod
     def _redact_preview(value: str) -> str:
+        """掩盖常见授权头和密钥格式，最多保留 500 个字符。"""
         preview = str(value or "")
         preview = re.sub(r"Bearer\s+\S+", "Bearer [REDACTED]", preview, flags=re.I)
         preview = re.sub(
@@ -312,6 +332,7 @@ class MultimodalAnalyzer:
         return preview[:500]
 
     def _image_media(self, media: list[StoredMedia]) -> list[StoredMedia]:
+        """从已保存的媒体中筛选类型受支持且本地文件存在的图片。"""
         return [
             item
             for item in media
@@ -320,11 +341,13 @@ class MultimodalAnalyzer:
 
     @staticmethod
     def _data_url(item: StoredMedia) -> str:
+        """将图片编码为包含 MIME 类型的 Base64 数据地址。"""
         data = base64.b64encode(Path(item.path).read_bytes()).decode("ascii")
         return f"data:{item.content_type};base64,{data}"
 
     @staticmethod
     def _list(value) -> list[str]:
+        """将模型输出统一为剔除空白项的字符串列表。"""
         if value is None:
             return []
         if isinstance(value, list):
@@ -335,6 +358,7 @@ class MultimodalAnalyzer:
 
     @staticmethod
     def _confidence(value) -> float:
+        """将置信度限制在 0 到 1 之间，无法解析的值按零处理。"""
         try:
             number = float(value)
         except (TypeError, ValueError):
@@ -343,6 +367,7 @@ class MultimodalAnalyzer:
 
     @staticmethod
     def _switch_management_type(value) -> str:
+        """规范中英文管理能力描述，缺少明确信息时返回 unknown。"""
         normalized = str(value or "").strip().lower()
         if not normalized:
             return "unknown"
@@ -356,6 +381,7 @@ class MultimodalAnalyzer:
 
     @classmethod
     def _label_fields_from_text(cls, text: str) -> dict:
+        """从非结构化描述中提取型号、版本等铭牌线索。"""
         return {
             "model_numbers": cls._unique(
                 cls._matches(text, r"\bModel\s*:\s*([A-Z0-9][A-Z0-9._-]{2,})")
@@ -385,6 +411,7 @@ class MultimodalAnalyzer:
 
     @staticmethod
     def _matches(text: str, pattern: str) -> list[str]:
+        """提取模式命中的字段值，移除可能连带捕获的引号和说明文字。"""
         values = []
         for match in re.findall(pattern, str(text or ""), flags=re.I):
             value = str(match or "").strip().strip('".,;')
@@ -398,10 +425,12 @@ class MultimodalAnalyzer:
 
     @staticmethod
     def _unique(values: list[str]) -> list[str]:
+        """去除空值与重复项，保持线索首次出现的顺序。"""
         return list(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
 
     @classmethod
     def _management_type_from_text(cls, text: str) -> str:
+        """从整段描述推断网管能力，优先识别否定表述。"""
         lowered = str(text or "").lower()
         # 先检查否定词，因为 unmanaged 和“非管理型”本身也包含管理型关键词。
         if any(term in lowered for term in ("unmanaged", "non-managed", "非管理", "傻瓜")):
@@ -422,6 +451,7 @@ class MultimodalAnalyzer:
 
     @classmethod
     def _visible_label_lines(cls, text: str) -> list[str]:
+        """从识别文本中保留可能属于设备铭牌的行并去重。"""
         lines = []
         for line in str(text or "").splitlines():
             stripped = line.strip(" -")
@@ -441,6 +471,7 @@ class MultimodalAnalyzer:
 
     @classmethod
     def _summary_from_label_data(cls, data: dict) -> str:
+        """将已提取的产品线索组合为简短的识别摘要。"""
         model = ", ".join(cls._list(data.get("model_numbers")))
         management_type = cls._switch_management_type(data.get("switch_management_type"))
         parts = []
@@ -452,6 +483,7 @@ class MultimodalAnalyzer:
 
     @classmethod
     def _confidence_from_text(cls, text: str) -> float:
+        """优先采用末次匹配的数值，缺少数值时根据明确的置信表述估计。"""
         matches = re.findall(r"\b0\.\d+|1\.0\b", str(text or ""))
         if matches:
             return cls._confidence(matches[-1])
@@ -461,6 +493,7 @@ class MultimodalAnalyzer:
 
     @classmethod
     def _has_label_fields(cls, data: dict) -> bool:
+        """判断是否有可利用的铭牌线索，供缺失置信度时选择默认值。"""
         return (
             any(
                 cls._list(data.get(field))

@@ -2,18 +2,21 @@ import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import router from '@/router'
 
+// 工作台统一使用同源 API 和会话 Cookie。默认超时按毫秒设置，可由单个请求覆盖。
 const request = axios.create({
   baseURL: '/api',
   timeout: 30000,
   withCredentials: true
 })
 
+// 读取浏览器允许脚本访问的指定 Cookie，缺失时返回空串。
 const readCookie = (name) => {
   const prefix = `${name}=`
   const item = document.cookie.split('; ').find((value) => value.startsWith(prefix))
   return item ? decodeURIComponent(item.slice(prefix.length)) : ''
 }
 
+// 对每次请求读取最新的令牌，避免会话切换后复用旧值。
 request.interceptors.request.use(
   (config) => {
     const method = (config.method || 'get').toLowerCase()
@@ -29,6 +32,7 @@ request.interceptors.request.use(
   }
 )
 
+// 页面直接使用 JSON 响应体。统一提示错误后仍将失败传给调用方。
 request.interceptors.response.use(
   (response) => {
     // 代理配置错误时，接口可能返回状态码为 200 的 HTML 首页。先校验类型再交给页面。

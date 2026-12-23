@@ -12,22 +12,32 @@ class PendingDeliveryError(ValueError):
 
 
 class ReviewService:
+    """按草稿状态和版本控制人工编辑、批准发送、拒绝与删除。"""
+
     def __init__(self, db, delivery, draft_dir):
+        """绑定审核所用的邮件库、投递流程和草稿目录。"""
+        # 保存原邮件、当前草稿及审核相关错误记录。
         self.db = db
+        # 管理投递账本、草稿版本及批准后的 SMTP 提交。
         self.delivery = delivery
+        # 使用投递服务的发件身份生成草稿文件。
         self.sender = delivery.sender
+        # 草稿文件存放目录，旧文件清理仅限该目录下的文件。
         self.draft_dir = str(draft_dir)
 
     def uncertain_delivery(self, message_id: str):
+        """查找仍需人工核实发送结果的活动投递，无此记录时返回 None。"""
         active = self.delivery.store.get_active_delivery_for_message(message_id)
         return active if active and active["status"] == DeliveryStatus.UNCERTAIN.value else None
 
     def validate_address(self, message_id: str) -> str:
+        """将待回复地址与原邮件信息核对，地址有歧义时中止审批。"""
         from email_agent.application.recipient_guard import validate_review_recipient
 
         return validate_review_recipient(self.db, self.delivery.store, message_id)
 
     def require_draft(self, message_id: str):
+        """仅允许操作仍待审核且没有活动投递的草稿。"""
         row = self.db.get_email(message_id)
         if not row:
             raise ValueError(f"找不到邮件: {message_id}")
@@ -43,6 +53,7 @@ class ReviewService:
 
     @staticmethod
     def draft_body(row) -> str:
+        """优先读取草稿文件，文件不存在时使用数据库保存的正文。"""
         return MailSender.draft_body(row)
 
     def review_snapshot(self, row):
@@ -61,6 +72,7 @@ class ReviewService:
 
     @staticmethod
     def _validated_body(body: str) -> str:
+        """统一换行及客户用语，拒绝空正文和超过 50000 字符的内容。"""
         if not isinstance(body, str):
             raise ValueError("回复正文必须是文本")
         body = normalize_customer_terms(body.strip().replace("\r\n", "\n").replace("\r", "\n"))
@@ -69,6 +81,7 @@ class ReviewService:
         return body
 
     def _discard_file(self, path):
+        """尝试删除指定的本地草稿副本，文件系统异常不影响已提交的审核。"""
         if not path:
             return
         try:
@@ -80,6 +93,7 @@ class ReviewService:
             pass
 
     def _save(self, row, body, version):
+        """先写新文件，再按旧版本更新数据库引用，返回新路径和版本。"""
         # 新文件成功写入后再以版本校验切换引用。竞争失败不能覆盖已批准的文件。
         message_id = row["message_id"]
         path = self.sender.save_draft(
@@ -98,6 +112,7 @@ class ReviewService:
         return path, new_version
 
     def save_edit(self, message_id: str, body: str, *, version: str | None = None):
+        """校验并保存修改，向工作台返回规范化正文和新版本。"""
         row = self.require_draft(message_id)
         body = self._validated_body(body)
         if version is None:
@@ -106,6 +121,7 @@ class ReviewService:
         return body, new_version
 
     def edit(self, message_id: str, body: str):
+        """以当前数据库版本保存编辑后的草稿，返回文件路径。"""
         row = self.require_draft(message_id)
         version = self.delivery.store.review_version(row)
         path, _ = self._save(row, self._validated_body(body), version)
@@ -119,6 +135,7 @@ class ReviewService:
         *,
         version: str | None = None,
     ):
+        """复核收件人和草稿版本，登记审核人确认的正文后提交发送。"""
         recipient = self.validate_address(message_id)
         row = self.require_draft(message_id)
         if recipient != row["sender"]:
@@ -159,6 +176,7 @@ class ReviewService:
             raise DeliveryUncertainError("SMTP 发送结果未知，等待人工确认")
 
     def reject(self, message_id: str, reason: str = "人工拒绝", *, version: str | None = None):
+        """按版本拒绝当前草稿并登记审核原因。"""
         row = self.require_draft(message_id)
         if version is None:
             version = self.delivery.store.review_version(row)
@@ -167,6 +185,7 @@ class ReviewService:
     def delete(
         self, message_ids: list[str], *, version: str | None = None, draft_only: bool = False
     ) -> list[str]:
+        """按审核条件删除记录并清理关联草稿文件，返回实际删除的邮件标识。"""
         rows = self.delivery.store.delete_reviews(message_ids, version, draft_only=draft_only)
         for row in rows:
             self._discard_file(row["draft_path"])

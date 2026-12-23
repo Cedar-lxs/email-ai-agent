@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
+// 登录页公开访问，工作台页面按路由延迟加载。requiresAuth 控制前端跳转。
 const routes = [
   {
     path: '/login',
@@ -28,6 +29,16 @@ const routes = [
         path: '/tickets',
         name: 'Tickets',
         component: () => import('@/views/Tickets.vue')
+      },
+      {
+        path: '/cases',
+        name: 'Cases',
+        component: () => import('@/views/Cases.vue')
+      },
+      {
+        path: '/analytics',
+        name: 'Analytics',
+        component: () => import('@/views/Analytics.vue')
       },
       {
         path: '/operations',
@@ -63,6 +74,7 @@ const routes = [
   }
 ]
 
+// 使用浏览器历史记录维护页面地址，直接访问子页面时由工作台返回前端入口。
 const router = createRouter({
   history: createWebHistory(),
   routes

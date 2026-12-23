@@ -5,6 +5,8 @@ from pathlib import Path
 
 from flask import Flask, jsonify, redirect, send_from_directory
 
+from email_agent.application.case_search import CaseSearch
+from email_agent.application.support_analytics import SupportAnalytics
 from email_agent.bootstrap import create_services
 from email_agent.infrastructure.ticket_store import TicketStore
 from email_agent.web.auth import AuthManager
@@ -13,14 +15,19 @@ from email_agent.web.routes import api
 
 @dataclass
 class WebServices:
-    agent: object
-    review: object
-    knowledge: object
-    monitoring: object = None
-    tickets: TicketStore | None = None
+    """当前 Flask 应用为各路由提供的业务服务。"""
+
+    agent: object  # 提供邮件处理能力及其运行配置
+    review: object  # 处理草稿修改、审批和拒绝
+    knowledge: object  # 维护知识文件及检索索引
+    monitoring: object = None  # 运行健康检查、管理告警和通知
+    tickets: TicketStore | None = None  # 记录人工工单状态及跟进历史
+    case_search: CaseSearch | None = None  # 检索可供人工参考的历史售后案例
+    support_analytics: SupportAnalytics | None = None  # 按问题类型等维度汇总售后数据
 
 
 def create_app(agent=None, review=None, knowledge_service=None, testing=False):
+    """组装工作台服务并注册 API 和前端页面路由，测试时可注入依赖。"""
     app = Flask(__name__)
     app.config.update(TESTING=testing, MAX_CONTENT_LENGTH=100 * 1024 * 1024)
 
@@ -28,7 +35,13 @@ def create_app(agent=None, review=None, knowledge_service=None, testing=False):
     if agent is None:
         agent, review, knowledge_service = create_services()
     app.extensions["services"] = WebServices(
-        agent, review, knowledge_service, getattr(agent, "monitoring", None), TicketStore(agent.db)
+        agent=agent,
+        review=review,
+        knowledge=knowledge_service,
+        monitoring=getattr(agent, "monitoring", None),
+        tickets=TicketStore(agent.db),
+        case_search=CaseSearch(agent.db),
+        support_analytics=SupportAnalytics(agent.db),
     )
     app.extensions["auth"] = AuthManager(agent.db)
     app.register_blueprint(api.bp)
@@ -39,6 +52,7 @@ def create_app(agent=None, review=None, knowledge_service=None, testing=False):
     @app.get("/mail")
     @app.get("/mail/<path:message_id>")
     def redirect_legacy_mail(message_id=None):
+        """将旧邮件入口永久重定向到列表页或对应的详情页。"""
         target = "/mails" if message_id is None else f"/mails/{message_id}"
         return redirect(target, code=308)
 
@@ -46,6 +60,7 @@ def create_app(agent=None, review=None, knowledge_service=None, testing=False):
     @app.route("/api", defaults={"path": ""})
     @app.route("/api/<path:path>")
     def missing_api(path):
+        """为未注册的 API 路径返回 JSON 格式的 404 响应。"""
         return jsonify({"error": "API 接口不存在，请重启后端并刷新页面"}), 404
 
     @app.get("/")

@@ -1,4 +1,4 @@
-"""Persistent authentication, session, and request-protection helpers."""
+"""工作台管理员认证、会话管理与请求校验。"""
 
 import base64
 import functools
@@ -17,49 +17,58 @@ from flask import current_app, jsonify, request
 
 @dataclass(frozen=True)
 class AuthIdentity:
-    username: str
-    source: str
-    token: str = ""
-    csrf_hash: str = ""
+    """本次请求通过验证的身份，供路由判断权限和记录操作人。"""
+
+    username: str  # 写入业务操作记录的账号标识
+    source: str  # 凭据来源，决定是否需要校验 CSRF
+    token: str = ""  # 会话注销所需的令牌，固定 API 身份留空
+    csrf_hash: str = ""  # 该会话对应的 CSRF 令牌摘要
 
 
 class AuthManager:
-    """Manage the single local administrator and persisted sessions."""
+    """管理本地唯一的管理员账号、登录限制和持久化会话。"""
 
-    COOKIE_NAME = "email_agent_session"
-    CSRF_COOKIE_NAME = "email_agent_csrf"
-    SESSION_HOURS = 12
-    MAX_FAILED_LOGINS = 5
-    FAILURE_WINDOW_MINUTES = 15
-    LOCK_MINUTES = 15
-    _USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,64}$")
+    COOKIE_NAME = "email_agent_session"  # 保存会话令牌的 Cookie 名
+    CSRF_COOKIE_NAME = "email_agent_csrf"  # 前端读取 CSRF 令牌的 Cookie 名
+    SESSION_HOURS = 12  # 会话从创建起的有效时长，单位为小时
+    MAX_FAILED_LOGINS = 5  # 同一统计窗口内触发锁定的失败次数
+    FAILURE_WINDOW_MINUTES = 15  # 从首次失败开始计数的窗口长度，单位为分钟
+    LOCK_MINUTES = 15  # 触发限制后禁止登录的分钟数
+    _USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,64}$")  # 允许的用户名字符及长度范围
+    # 账号不存在时仍执行密码校验所用的占位摘要。
     _DUMMY_HASH = (
         "scrypt$16384$8$1$MDAwMDAwMDAwMDAwMDAwMA==$S-kZ5BqLNYLnw2lyoX8sKNGI2aw8kkPhCB6zyo7RqGc="
     )
 
     def __init__(self, db):
-        self.db = db
-        self.conn = db.conn
-        self._lock = threading.RLock()
+        """复用工作台数据库连接并初始化管理员、会话和登录限制表。"""
+        self.db = db  # 管理员和邮件业务共用的数据库对象
+        self.conn = db.conn  # 保存会话与登录记录的 SQLite 连接
+        self._lock = threading.RLock()  # 串行化当前管理器中的认证写操作
         self._init_tables()
 
     @staticmethod
     def _now() -> datetime:
+        """以带时区的 UTC 时间统一计算会话有效期和登录锁定窗口。"""
         return datetime.now(timezone.utc)
 
     @staticmethod
     def _encode(value: bytes) -> str:
+        """将盐值或密码摘要转成适合保存为文本的 URL 安全 Base64。"""
         return base64.urlsafe_b64encode(value).decode("ascii")
 
     @staticmethod
     def _decode(value: str) -> bytes:
+        """将存储的 Base64 文本还原为校验所需的字节。"""
         return base64.urlsafe_b64decode(value.encode("ascii"))
 
     @staticmethod
     def _token_hash(token: str) -> str:
+        """生成令牌摘要，用于查找会话或核对 CSRF 令牌。"""
         return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
     def _init_tables(self):
+        """创建认证表和索引，数据库约束保证最多只有一名管理员。"""
         with self._lock:
             # 管理员表对常量 1 建唯一索引。即使两个进程同时初始化，数据库也只允许一条管理员记录。
             self.conn.executescript("""
@@ -92,17 +101,20 @@ class AuthManager:
             self.conn.commit()
 
     def setup_required(self) -> bool:
+        """仅在尚未创建管理员时允许首次设置。"""
         row = self.conn.execute("SELECT 1 FROM auth_users LIMIT 1").fetchone()
         return row is None
 
     @classmethod
     def validate_username(cls, username: str) -> str | None:
+        """检查用户名格式，通过时返回 None，否则返回可展示的错误提示。"""
         if not cls._USERNAME_RE.fullmatch(username or ""):
             return "用户名需为 3-64 位字母、数字、点、横线或下划线"
         return None
 
     @staticmethod
     def validate_password(password: str) -> str | None:
+        """检查密码长度和字符类别，返回首个未满足的条件。"""
         if len(password or "") < 12:
             return "密码长度不能少于 12 位"
         if len(password) > 256:
@@ -121,6 +133,7 @@ class AuthManager:
 
     @classmethod
     def hash_password(cls, password: str) -> str:
+        """生成包含算法、参数、随机盐和密码摘要的存储字符串。"""
         # 每个密码使用独立的随机盐。将参数一起保存，校验旧记录时可复用当时的计算方式。
         salt = secrets.token_bytes(16)
         digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
@@ -128,6 +141,7 @@ class AuthManager:
 
     @classmethod
     def _verify_hash(cls, password: str, encoded: str) -> bool:
+        """按记录中的参数核对密码，遇到不支持的算法或无效格式时拒绝登录。"""
         try:
             algorithm, n, r, p, salt, expected = encoded.split("$", 5)
             if algorithm != "scrypt":
@@ -146,6 +160,7 @@ class AuthManager:
             return False
 
     def setup_admin(self, username: str, password: str) -> tuple[bool, str]:
+        """校验并首次创建管理员，返回创建结果及失败原因。"""
         username_error = self.validate_username(username)
         if username_error:
             return False, username_error
@@ -169,6 +184,7 @@ class AuthManager:
         return True, ""
 
     def verify_password(self, username: str, password: str) -> bool:
+        """核对本地管理员凭据，账号不存在时也执行密码验证计算。"""
         row = self.conn.execute(
             "SELECT password_hash FROM auth_users WHERE username=?", (username,)
         ).fetchone()
@@ -178,6 +194,7 @@ class AuthManager:
         return bool(row) and verified
 
     def create_session(self, username: str) -> tuple[str, str]:
+        """保存新会话并依次返回会话令牌与配对的 CSRF 令牌。"""
         # 会话令牌和 CSRF 令牌分别生成。数据库只保存两者的哈希值，原值返回给客户端。
         token = secrets.token_urlsafe(32)
         csrf_token = secrets.token_urlsafe(32)
@@ -200,6 +217,7 @@ class AuthManager:
         return token, csrf_token
 
     def authenticate(self, token: str, source: str = "bearer") -> AuthIdentity | None:
+        """验证请求凭据并撤销过期会话，认证失败返回 None。"""
         if not token:
             return None
         api_token = os.getenv("EMAIL_AGENT_API_TOKEN", "")
@@ -223,6 +241,7 @@ class AuthManager:
         return AuthIdentity(row["username"], source, token, row["csrf_hash"])
 
     def verify_csrf(self, identity: AuthIdentity, csrf_token: str) -> bool:
+        """对使用 Cookie 认证的请求核对会话绑定的 CSRF 令牌。"""
         # 浏览器会自动携带会话 Cookie，使用它认证的写请求还需提交配对的 CSRF 令牌。
         return bool(
             identity.source != "cookie"
@@ -231,6 +250,7 @@ class AuthManager:
         )
 
     def revoke_session(self, token: str):
+        """按令牌摘要注销指定会话，保留同一用户的其他会话。"""
         if not token:
             return
         with self._lock:
@@ -240,15 +260,18 @@ class AuthManager:
             self.conn.commit()
 
     def revoke_user_sessions(self, username: str):
+        """注销该账号在所有设备上保存的会话。"""
         with self._lock:
             self.conn.execute("DELETE FROM auth_sessions WHERE username=?", (username,))
             self.conn.commit()
 
     def _delete_expired_sessions(self, now: datetime | None = None):
+        """清理截至指定时刻已过期的会话，由调用方提交事务。"""
         now = now or self._now()
         self.conn.execute("DELETE FROM auth_sessions WHERE expires_at<=?", (now.isoformat(),))
 
     def lock_seconds(self, username: str, client_key: str) -> int:
+        """计算该用户名和客户端组合剩余的锁定秒数，未锁定时返回零。"""
         row = self.conn.execute(
             "SELECT locked_until FROM auth_login_attempts WHERE username=? AND client_key=?",
             (username, client_key),
@@ -262,6 +285,7 @@ class AuthManager:
         return max(0, math.ceil(remaining))
 
     def record_login_failure(self, username: str, client_key: str) -> int:
+        """记录本次失败，达到阈值时锁定登录并返回剩余等待秒数。"""
         now = self._now()
         with self._lock:
             row = self.conn.execute(
@@ -310,6 +334,7 @@ class AuthManager:
         return self.LOCK_MINUTES * 60 if locked_until else 0
 
     def clear_login_failures(self, username: str, client_key: str):
+        """登录成功后清除对应用户名和客户端的失败记录。"""
         with self._lock:
             self.conn.execute(
                 "DELETE FROM auth_login_attempts WHERE username=? AND client_key=?",
@@ -320,6 +345,7 @@ class AuthManager:
     def change_password(
         self, username: str, current_password: str, new_password: str
     ) -> tuple[bool, str]:
+        """校验原密码和新密码，更新成功后要求所有设备重新登录。"""
         if not self.verify_password(username, current_password):
             return False, "当前密码错误"
         password_error = self.validate_password(new_password)
@@ -338,10 +364,12 @@ class AuthManager:
 
 
 def get_auth_manager() -> AuthManager:
+    """获取当前 Flask 应用绑定的认证管理器。"""
     return current_app.extensions["auth"]
 
 
 def current_identity() -> AuthIdentity | None:
+    """从请求提取并验证凭据，显式 Bearer 令牌优先于会话 Cookie。"""
     auth_header = request.headers.get("Authorization", "")
     # 显式提供 Bearer 凭据时优先验证它，验证失败也不沿用浏览器中已有的会话。
     if auth_header.startswith("Bearer "):
@@ -351,10 +379,11 @@ def current_identity() -> AuthIdentity | None:
 
 
 def token_required(function):
-    """Require a persisted browser session or configured API bearer token."""
+    """要求受保护的接口通过会话或 API 令牌认证。"""
 
     @functools.wraps(function)
     def decorated(*args, **kwargs):
+        """拦截未认证请求，写操作还需通过相应的 CSRF 检查。"""
         identity = current_identity()
         if not identity:
             return jsonify({"error": "认证令牌无效或已过期"}), 401
@@ -371,10 +400,12 @@ def token_required(function):
 
 
 def get_current_user() -> str | None:
+    """读取已验证的操作人账号，尚未认证时返回 None。"""
     return getattr(request, "current_user", None)
 
 
 def set_auth_cookies(response, token: str, csrf_token: str):
+    """将会话及 CSRF 令牌分别写入响应 Cookie，并与会话有效期保持一致。"""
     secure = request.is_secure or os.getenv("EMAIL_AGENT_SECURE_COOKIES", "").lower() in {
         "1",
         "true",
@@ -405,6 +436,7 @@ def set_auth_cookies(response, token: str, csrf_token: str):
 
 
 def clear_auth_cookies(response):
+    """通知浏览器清除会话和 CSRF 两个 Cookie。"""
     response.delete_cookie(AuthManager.COOKIE_NAME, path="/", samesite="Strict")
     response.delete_cookie(AuthManager.CSRF_COOKIE_NAME, path="/", samesite="Strict")
     return response

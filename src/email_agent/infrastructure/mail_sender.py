@@ -17,14 +17,23 @@ from email_agent.domain.mail_jobs import DeliveryCancelledError
 
 
 class SmtpOutcome(str, Enum):
+    """区分 SMTP 是否接受了邮件，供调用方决定能否重试。"""
+
+    # 服务器已接受邮件，尚不能据此确认邮件抵达客户收件箱。
     ACCEPTED = "accepted"
+    # 连接或登录阶段失败，邮件尚未提交，可安排重试。
     SAFE_FAILURE = "safe_failure"
+    # 无法确认服务器是否已接受，重发前需人工核实。
     UNCERTAIN = "uncertain"
 
 
 @dataclass(frozen=True)
 class SmtpDeliveryResult:
+    """一次 SMTP 提交的结果和诊断信息。"""
+
+    # 决定后续记账、重试或人工核验的投递结果。
     outcome: SmtpOutcome
+    # 失败时的异常摘要，成功时默认为空。
     detail: str = ""
 
 
@@ -48,10 +57,16 @@ class MailSender:
     def __init__(
         self, server: str, port: int, account: str, password: str, sender_name: str = "AI售后助手"
     ):
+        """保存发件账号和显示名，仅在投递时建立 SMTP 连接。"""
+        # 提交外发回复的 SMTP 主机名。
         self.server = server
+        # SMTP 服务器的 SSL 连接端口。
         self.port = port
+        # 用于登录和填写 From 邮件头的发件地址。
         self.account = account
+        # SMTP 登录凭据，不应写入草稿和审计记录。
         self.password = password
+        # 客户在发件人栏看到的名称。
         self.sender_name = sender_name
 
     def send_reply(
@@ -87,6 +102,7 @@ class MailSender:
         email_message_id: str = "",
         format_type: str = "plain",
     ):
+        """构造带有会话关联信息的回复，HTML 邮件同时附带纯文本版本。"""
         reply_subject = self.build_reply_subject(subject)
         body = normalize_customer_terms(body)
         if format_type == "html":
@@ -108,6 +124,7 @@ class MailSender:
         return msg
 
     def deliver_message(self, message, timeout: float, before_send) -> SmtpDeliveryResult:
+        """登录后调用 before_send 再提交邮件，区分可重试失败和结果未知。"""
         # 连接或登录失败时尚未提交邮件，可以安全重试。
         try:
             smtp = smtplib.SMTP_SSL(self.server, self.port, timeout=timeout)
@@ -131,6 +148,7 @@ class MailSender:
 
     @staticmethod
     def _safe_error(exc: Exception) -> str:
+        """将异常类型及消息截取至 1000 字符，供记录投递失败原因。"""
         return f"{type(exc).__name__}: {exc}"[:1000]
 
     def save_draft(
@@ -206,6 +224,7 @@ class MailSender:
 
     @staticmethod
     def _strip_html(html: str) -> str:
+        """为 HTML 回复生成纯文本备选正文，保留段落换行并还原转义字符。"""
         import re
 
         html = re.sub(r"<br\s*/?>", "\n", html, flags=re.I)

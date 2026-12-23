@@ -12,24 +12,30 @@ from email_agent.domain.models import MultimodalObservation
 
 @dataclass
 class ProductRecord:
-    model: str
-    family: str = ""
-    management_type: str = "unknown"
-    ports: list[str] = field(default_factory=list)
-    poe: str = ""
-    versions: list[str] = field(default_factory=list)
-    source: str = ""
-    section: str = ""
+    """本地资料中的产品属性，用于核对客户提供的型号和图片线索。"""
+
+    model: str  # 资料中保留的原始产品型号
+    family: str = ""  # 所属产品系列或分类
+    management_type: str = "unknown"  # 网管能力，资料缺失时为 unknown
+    ports: list[str] = field(default_factory=list)  # 端口类型、数量及组合说明
+    poe: str = ""  # 资料注明的 PoE 能力、标准或端口信息
+    versions: list[str] = field(default_factory=list)  # 适用版本列表
+    source: str = ""  # 相对于知识库根目录的文件路径
+    section: str = ""  # 定位具体资料的章节或目录
 
 
 class ProductIndex:
+    """以规范化型号为键合并产品资料，供邮件处理时精确查找。"""
+
     def __init__(self, records: list[ProductRecord] | None = None):
-        self._records: dict[str, ProductRecord] = {}
+        """合并已有产品记录，同一规范型号只保留一份汇总结果。"""
+        self._records: dict[str, ProductRecord] = {}  # 按规范化型号保存的合并记录
         for record in records or []:
             self._merge(record)
 
     @classmethod
     def from_knowledge(cls, knowledge_dir: Path) -> "ProductIndex":
+        """先读取结构化产品文件，再用 Markdown 资料补充字段。"""
         index = cls()
         if not knowledge_dir.exists():
             return index
@@ -40,6 +46,7 @@ class ProductIndex:
         return index
 
     def find(self, identifiers: list[str]) -> list[ProductRecord]:
+        """按输入顺序返回精确匹配的产品，同一型号只返回一次。"""
         found: list[ProductRecord] = []
         seen: set[str] = set()
         for identifier in identifiers:
@@ -50,6 +57,7 @@ class ProductIndex:
         return found
 
     def _load_structured(self, path: Path, root: Path) -> None:
+        """从产品文档的元数据和问答字段提取参数，忽略无法确定型号的记录。"""
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -89,6 +97,7 @@ class ProductIndex:
             )
 
     def _load_markdown(self, path: Path, root: Path) -> None:
+        """从文档头、标题和正文提取型号及端口等规格。"""
         try:
             text = path.read_text(encoding="utf-8")
         except OSError:
@@ -128,6 +137,7 @@ class ProductIndex:
         )
 
     def _merge(self, incoming: ProductRecord) -> None:
+        """合并同型号属性，已有单值优先，端口和版本按出现顺序去重。"""
         key = _model_key(incoming.model)
         if not key:
             return
@@ -156,6 +166,7 @@ class ProductIndex:
 
 
 def format_product_context(records: list[ProductRecord]) -> str:
+    """将可核实的产品参数和来源整理为回复模型可读的资料。"""
     if not records:
         return ""
     lines = ["[Structured product facts]"]
@@ -180,6 +191,7 @@ def format_product_context(records: list[ProductRecord]) -> str:
 def detect_product_conflicts(
     records: list[ProductRecord], observation: MultimodalObservation | None
 ) -> list[str]:
+    """比较照片和本地资料中的管理类型，确认不一致时返回冲突标记。"""
     observed = _management_type(getattr(observation, "switch_management_type", "unknown"))
     if observed == "unknown":
         return []
@@ -202,6 +214,7 @@ def detect_product_conflicts(
 
 
 def _key_values(text: str) -> dict[str, str]:
+    """解析逐行的中英文冒号键值对，用小写字段名兼容不同文档。"""
     fields: dict[str, str] = {}
     for line in text.splitlines():
         match = re.match(
@@ -213,11 +226,13 @@ def _key_values(text: str) -> dict[str, str]:
 
 
 def _front_matter(text: str) -> str:
+    """读取 Markdown 文件开头由三条短横线界定的元数据区。"""
     match = re.match(r"^---\s*\n(.*?)\n---", text, flags=re.DOTALL)
     return match.group(1) if match else ""
 
 
 def _first_value(first: dict, second: dict, *names: str) -> str:
+    """按字段别名顺序取首个非空值，同名时优先使用第一组数据。"""
     for name in names:
         for fields in (first, second):
             value = fields.get(name.lower()) if isinstance(fields, dict) else None
@@ -227,6 +242,7 @@ def _first_value(first: dict, second: dict, *names: str) -> str:
 
 
 def _values(first: dict, second: dict, *names: str) -> list[str]:
+    """将选中的多值字段按逗号、分号或斜线拆分并剔除空项。"""
     value = _first_value(first, second, *names)
     if not value:
         return []
@@ -234,6 +250,7 @@ def _values(first: dict, second: dict, *names: str) -> list[str]:
 
 
 def _management_type(value: object) -> str:
+    """将管理能力归为网管型、非网管型或未知，先判断否定表述。"""
     normalized = str(value).strip().lower()
     if normalized in {"false", "unmanaged"} or "非管理" in normalized or "非网管" in normalized:
         return "unmanaged"
@@ -245,6 +262,7 @@ def _management_type(value: object) -> str:
 
 
 def _model_from_text(text: str) -> str:
+    """优先读取一级标题中的型号，否则查找产品参数或产品型号字段。"""
     match = re.search(r"(?m)^\s*#\s*([A-Za-z][A-Za-z0-9_-]{1,})", text)
     if match:
         return match.group(1)
@@ -253,16 +271,20 @@ def _model_from_text(text: str) -> str:
 
 
 def _model_key(value: object) -> str:
+    """统一大小写并移除分隔符，仅保留英文字母和数字以便跨来源匹配。"""
     return re.sub(r"[^a-z0-9]", "", str(value).lower())
 
 
 def _clean_markdown(value: str) -> str:
+    """去掉字段值中的星号和反引号，保留可读文本。"""
     return re.sub(r"[*`]+", "", value).strip()
 
 
 def _unique(values: list[str]) -> list[str]:
+    """去除首尾空白和空项，按首次出现顺序去重。"""
     return list(dict.fromkeys(value.strip() for value in values if value and value.strip()))
 
 
 def _join_values(first: str, second: str) -> str:
+    """合并两项非空说明，相同内容只展示一次。"""
     return "; ".join(_unique([first, second]))

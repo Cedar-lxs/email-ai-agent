@@ -9,12 +9,14 @@ from .pagination import parse_pagination
 
 
 def _monitoring():
+    """获取当前工作台实例的监控服务。"""
     return current_app.extensions["services"].monitoring
 
 
 @bp.get("/monitoring/summary")
 @token_required
 def monitoring_summary():
+    """读取监控概览，服务未启用时返回 503。"""
     service = _monitoring()
     if service is None:
         return jsonify({"error": "运行监控尚未启用"}), 503
@@ -24,6 +26,7 @@ def monitoring_summary():
 @bp.get("/monitoring/alerts")
 @token_required
 def monitoring_alerts():
+    """分页查询指定状态的告警，默认包含未确认和已确认的活跃告警。"""
     # 默认展示未恢复的告警，包括已经人工确认、仍待恢复的项目。
     statuses = [
         value.strip()
@@ -42,6 +45,7 @@ def monitoring_alerts():
 @bp.get("/monitoring/alerts/<alert_id>")
 @token_required
 def monitoring_alert_detail(alert_id):
+    """按告警 ID 读取详情，找不到记录时返回 404。"""
     detail = _monitoring().alert_detail(alert_id)
     if detail is None:
         return jsonify({"error": "告警不存在"}), 404
@@ -68,6 +72,7 @@ def monitoring_alert_acknowledge(alert_id):
 @bp.post("/monitoring/run")
 @token_required
 def monitoring_run():
+    """立即执行一轮监控，命中通知条件时可能向外部渠道发送提醒。"""
     try:
         return jsonify(_monitoring().run_once())
     except Exception:
@@ -77,6 +82,7 @@ def monitoring_run():
 @bp.post("/monitoring/test-notification")
 @token_required
 def monitoring_test_notification():
+    """通过当前配置的通知渠道实际发送测试消息并返回发送结果。"""
     result = _monitoring().send_test_notification()
     if result.get("ok"):
         return jsonify(result)

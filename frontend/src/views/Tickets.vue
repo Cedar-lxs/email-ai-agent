@@ -247,6 +247,7 @@ import { ticketActions, requiresNote, useTicketEditor, useTicketList } from '@/u
 
 const router = useRouter()
 const route = useRoute()
+// 队列筛选包含具体工单状态，以及未解决、已超时等跨状态范围。
 const statuses = {
   open: '未解决',
   unassigned: '待认领',
@@ -256,12 +257,14 @@ const statuses = {
   all: '全部',
   overdue: '已超时'
 }
+// 工单状态对应的标签颜色，仅用于显示。
 const tagType = {
   unassigned: 'warning',
   in_progress: 'primary',
   waiting_customer: 'info',
   resolved: 'success'
 }
+// 操作代码用于请求提交，中文名称用于按钮和历史记录。
 const actionLabels = {
   claim: '认领',
   assign: '分配负责人',
@@ -271,28 +274,38 @@ const actionLabels = {
   reopen: '重新打开',
   note: '添加备注'
 }
+// 根据当前动作提示需要记录的跟进信息。
 const noteHints = {
   resolve: '记录解决方案或结案依据',
   reopen: '说明需要重新跟进的原因',
   wait: '记录需要客户补充的信息'
 }
 
+// 队列负责筛选和分页，详情编辑器单独维护工单版本与未提交内容。
 const { queue, loadPage } = useTicketList(ticketsApi)
 const { editor, loadDetail, canSubmit, submit } = useTicketEditor(ticketsApi)
+// 当前已读入的工单，加载完成前可能为空。
 const ticket = computed(() => editor.ticket)
+// 路由使用来源邮件标识打开对应抽屉，缺少标识时关闭。
 const ticketId = computed(() => (typeof route.query.ticket === 'string' ? route.query.ticket : ''))
+// 排除空路径段和相对目录，避免跳到错误的邮件详情。
 const canLinkMail = (id) =>
   typeof id === 'string' && id.split('/').every((part) => part && part !== '.' && part !== '..')
 
+// 切换工单状态后从第一页加载。
 function filterBy(status) {
   queue.status = status
   loadPage(1)
 }
 
+// 将选中工单写入地址，便于重新打开同一条记录。
 const openTicket = (id) => router.replace({ name: 'Tickets', query: { ticket: id } })
+// 移除工单参数并保留在队列页面。
 const closeTicket = () => router.replace({ name: 'Tickets' })
+// 同时重新读取当前工单和队列，便于核对并发修改。
 const reloadTicket = () => Promise.all([loadDetail(ticketId.value), loadPage()])
 
+// 提交成功后同步列表中的工单状态和计数。
 async function saveAction() {
   if (await submit()) {
     ElMessage.success('工单已更新')

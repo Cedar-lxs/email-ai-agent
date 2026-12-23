@@ -6,50 +6,74 @@ from collections import Counter, defaultdict
 
 from email_agent.domain.models import IndexStats, KnowledgeHit, RetrievalQuery
 from email_agent.infrastructure.knowledge.loaders import KnowledgeBase
+from email_agent.infrastructure.knowledge.support_terms import expand_support_query, is_billing_request
 
 
 class HybridKnowledgeRetriever:
+    """结合 BM25、语义向量和产品标识筛选可引用的本地知识。"""
+
     def __init__(self, knowledge_dir, config: dict, embedding_client=None, vector_index=None):
-        self.knowledge_dir = knowledge_dir
-        self.config = config
-        self.embedding_client = embedding_client
-        self.vector_index = vector_index
-        self.chunk_size = int(config.get("chunk_size", 900))
-        self.chunk_overlap = int(config.get("chunk_overlap", 120))
-        self.lexical_candidates = int(config.get("lexical_candidates", 25))
-        self.vector_candidates = int(config.get("vector_candidates", 25))
-        self.fusion_k = int(config.get("fusion_k", 60))
-        self.min_confidence = float(config.get("min_confidence", 0.18))
+        """加载本地知识并建立关键词统计，向量客户端和索引由调用方提供。"""
+        self.knowledge_dir = knowledge_dir  # 本地知识文件所在目录
+        self.config = config  # 当前检索器使用的 RAG 配置
+        self.embedding_client = embedding_client  # 生成查询向量并报告服务可用性
+        self.vector_index = vector_index  # 存储和检索片段向量的索引
+        self.chunk_size = int(config.get("chunk_size", 900))  # 知识正文分片的目标字符数
+        self.chunk_overlap = int(config.get("chunk_overlap", 120))  # 相邻分片尽量保留的重叠字符数
+        self.lexical_candidates = int(config.get("lexical_candidates", 25))  # 参与融合的 BM25 候选数量上限
+        self.vector_candidates = int(config.get("vector_candidates", 25))  # 参与融合的向量候选数量上限
+        self.fusion_k = int(config.get("fusion_k", 60))  # 倒数排名融合的平滑常数，值越大，名次差异影响越小
+        self.min_confidence = float(config.get("min_confidence", 0.18))  # 允许作为回复证据的最低置信度
+        # 当前已加载的本地知识快照
         self.store = KnowledgeBase(str(knowledge_dir), self.chunk_size, self.chunk_overlap)
+        # 最近一次检索的命中、候选分数和降级原因
         self.last_trace = {"mode": "hybrid", "degraded_reason": "", "hits": []}
-        self.last_rebuild = {}
+        self.last_rebuild = {}  # 最近一次向量重建的统计或失败原因
+        # 配置中的本地重排开关，实际执行取决于重排器是否加载
         self.local_rerank_enabled = bool(config.get("reranker", {}).get("enabled", True))
-        self._reranker = self._load_reranker(config.get("reranker", {}))
+        self._reranker = self._load_reranker(config.get("reranker", {}))  # 已加载的重排器，未启用时为 None
         self._build_bm25()
 
     @property
     def entries(self):
+        """返回当前本地知识库中的问答条目。"""
         return self.store.entries
 
     @property
     def load_errors(self):
+        """返回最近加载本地知识时记录的文件错误。"""
         return self.store.load_errors
 
     def _build_bm25(self):
+        """按最新知识片段重建分词统计和向量检索使用的有效片段表。"""
+        # 按片段 ID 核实向量是否仍对应当前知识正文
         self._active_chunks = {chunk.chunk_id: chunk for chunk in self.store.chunks}
+        # documents 保存条目、词频和长度，doc_freq 统计包含每个词项的文档数。
         self.documents, self.doc_freq = [], Counter()
         for entry in self.entries:
             tokens = self._tokens(f"{entry['question']} {entry['answer']}")
             counts = Counter(tokens)
             self.documents.append((entry, counts, len(tokens)))
             self.doc_freq.update(set(tokens))
+        # 文档平均词项数，用于 BM25 长度归一化
         self.avg_length = sum(doc[2] for doc in self.documents) / max(1, len(self.documents))
 
     def search(self, query: str, intent: str = "", top_k: int = 3) -> list[KnowledgeHit]:
+        """将纯文本和意图封装成结构化查询，沿用统一的置信度门槛。"""
         return self.retrieve(RetrievalQuery(query, intent=intent), top_k)
 
     def retrieve(self, query: RetrievalQuery, top_k: int = 5) -> list[KnowledgeHit]:
+        """排除明确的计价需求后融合候选并记录筛选依据，向量不可用时保留关键词检索。"""
         original_text = query.combined_text
+        if is_billing_request(f"{query.subject}\n{query.text}"):
+            self.last_trace = {
+                "mode": "business",
+                "query": "",
+                "hits": [],
+                "candidates": [],
+                "degraded_reason": "",
+            }
+            return []
         text = self._expand_query(original_text)
         identifiers = set(query.identifiers or self.store._identifiers(text))
         # 先计算本地候选，向量服务不可用时仍按原置信度门槛筛选 BM25 结果。
@@ -64,10 +88,14 @@ class HybridKnowledgeRetriever:
                     self.vector_candidates,
                     active_chunks=self._active_chunks,
                 )
-            except Exception as exc:
-                degraded = f"向量召回不可用，已降级到 BM25: {exc}"
+                if not vector:
+                    degraded = "没有匹配当前知识片段的向量索引，已降级到 BM25"
+            except Exception:
+                reason = getattr(self.embedding_client, "disabled_reason", "")
+                degraded = f"{reason or '向量召回不可用'}，已降级到 BM25"
         else:
-            degraded = "Embedding 未配置，已降级到 BM25"
+            reason = getattr(self.embedding_client, "disabled_reason", "")
+            degraded = f"{reason or 'Embedding 未配置'}，已降级到 BM25"
         candidates = self._filter_identifiers(self._rrf(lexical, vector), identifiers)
         candidates, rerank_error = self._rerank(text, candidates)
         if rerank_error:
@@ -82,6 +110,7 @@ class HybridKnowledgeRetriever:
                 scores["identifier_matches"] = sorted(exact_identifiers)
             scored_candidates.append((confidence, item, scores))
         scored_candidates.sort(key=lambda row: row[0], reverse=True)
+        scored_candidates = self._prioritize_guidance(scored_candidates, top_k, self.min_confidence)
         hits = []
         for confidence, item, scores in scored_candidates:
             if confidence < self.min_confidence:
@@ -127,7 +156,47 @@ class HybridKnowledgeRetriever:
         }
         return hits
 
+    @staticmethod
+    def _prioritize_guidance(ranked, top_k, threshold):
+        """优先保留首条命中，在同一篇售后文章内给已达标的排查依据留出位置。"""
+        limit = min(top_k, 3)
+        if limit < 2 or len(ranked) <= limit:
+            return ranked
+        best = ranked[0][1]
+        parent, sep, _ = best["section"].rpartition(" > ")
+        if not sep:
+            return ranked
+        guidance = {"已确认的可能原因", "通用解决方案", "标准英文回复参考"}
+        duplicate = None
+        keywords = None
+        same_topic = 0
+        for pos, (score, item, _) in enumerate(ranked):
+            if score < threshold:
+                break
+            topic, _, label = item["section"].rpartition(" > ")
+            if 0 < pos < limit and label == "检索关键词":
+                keywords = pos
+            if topic != parent or item["source"] != best["source"]:
+                continue
+            if pos < limit:
+                same_topic += 1
+            if label in guidance:
+                if duplicate is None and same_topic >= 2:
+                    duplicate = keywords
+                if pos < limit or duplicate is None:
+                    break
+                # 只替换冗余的症状或关键词，不挤掉限制条件或其他型号的证据。
+                result = ranked.copy()
+                result[duplicate], result[pos] = result[pos], result[duplicate]
+                return result
+            if 0 < pos < limit and label in {
+                "检索关键词", "客户常见中文表达", "客户常见英文表达", "中文标准问题", "问题标题",
+            }:
+                duplicate = pos
+        return ranked
+
     def _bm25(self, text: str, identifiers: set[str], limit: int):
+        """根据词频、文档长度和型号匹配情况选取关键词候选。"""
         query_counts, total, scored = Counter(self._tokens(text)), len(self.documents), []
         for entry, counts, length in self.documents:
             score = 0.0
@@ -155,6 +224,7 @@ class HybridKnowledgeRetriever:
         return scored[:limit]
 
     def _rrf(self, lexical, vector):
+        """按片段 ID 合并两路倒数排名得分，保留各自的原始分数和名次。"""
         # BM25 与向量相似度的分值范围不同，按各自排名融合，同一知识片段累加贡献。
         records = defaultdict(lambda: {"score": 0.0, "item": None, "scores": {}})
         for name, results in (("lexical", lexical), ("vector", vector)):
@@ -171,6 +241,7 @@ class HybridKnowledgeRetriever:
 
     @staticmethod
     def _filter_identifiers(candidates, identifiers: set[str]):
+        """优先保留命中产品标识的候选，未命中时允许继续评估通用资料。"""
         if not identifiers:
             return candidates
         # 有精确匹配时只保留匹配项。全部未匹配时仍保留通用资料供后续评分。
@@ -178,6 +249,7 @@ class HybridKnowledgeRetriever:
         return matched or candidates
 
     def _rerank(self, query: str, candidates):
+        """对前十二条候选执行本地重排，失败时保留融合结果并返回原因。"""
         if not self._reranker or not candidates:
             return candidates, ""
         try:
@@ -196,6 +268,7 @@ class HybridKnowledgeRetriever:
 
     @staticmethod
     def _load_reranker(config):
+        """启用重排时优先加载交叉编码器，加载失败则改用本地词项覆盖率。"""
         if not config.get("enabled", False):
             return None
         try:
@@ -209,6 +282,7 @@ class HybridKnowledgeRetriever:
 
     @staticmethod
     def _confidence(_fusion_score, scores):
+        """按可用的关键词、向量和重排信号估算置信度，限制单路命中的最高分。"""
         lexical = 1.0 - math.exp(-scores.get("lexical_score", 0) / 18)
         vector = max(0.0, min(1.0, (scores.get("vector_score", 0) - 0.25) / 0.65))
         rerank = max(0.0, min(1.0, scores.get("rerank_score", 0)))
@@ -229,40 +303,11 @@ class HybridKnowledgeRetriever:
             return min(0.95, confidence)
         return min(0.70, lexical if "lexical_score" in scores else vector)
 
-    @staticmethod
-    def _expand_query(text: str) -> str:
-        value = text.lower()
-        groups = (
-            (
-                ("offline", "not online", "离线", "不在线"),
-                "设备离线 设备不在线 绑定离线 云管理离线",
-            ),
-            (
-                ("add device", "add the device", "adding device", "添加设备", "绑定设备"),
-                "添加设备 绑定设备 设备绑定",
-            ),
-            (
-                ("won't power on", "not power on", "no power", "无法开机", "不通电"),
-                "无法开机 不能开机 不通电 指示灯不亮 电源",
-            ),
-            (
-                ("no internet", "can't connect", "cannot connect", "无法上网", "无网络"),
-                "无法上网 无网络 连接失败 网络不通",
-            ),
-            (
-                ("port not working", "port failure", "端口无反应", "端口故障"),
-                "端口无反应 端口不通 端口故障 指示灯",
-            ),
-        )
-        expansions = [
-            addition
-            for triggers, addition in groups
-            if any(trigger in value for trigger in triggers)
-        ]
-        return f"{text}\n{' '.join(expansions)}" if expansions else text
+    _expand_query = staticmethod(expand_support_query)  # 按售后术语表补充中英文检索词，保留原始描述。
 
     @staticmethod
     def _tokens(text: str) -> list[str]:
+        """提取英文词、数字和中文二至三字片段，保留重复项用于计算词频。"""
         text = text.lower()
         tokens = re.findall(r"[a-z][a-z0-9]*(?:[-_/\.][a-z0-9]+)*|\d+(?:\.\d+)?", text)
         for sequence in re.findall(r"[\u4e00-\u9fff]+", text):
@@ -279,6 +324,7 @@ class HybridKnowledgeRetriever:
         return current
 
     def rebuild(self) -> IndexStats:
+        """重新加载知识并同步向量，文件加载失败保留原库，向量失败仍更新本地检索。"""
         new_store = KnowledgeBase(str(self.knowledge_dir), self.chunk_size, self.chunk_overlap)
         # 任一文件解析失败就保留现有知识库，避免用不完整的数据替换在线索引。
         if new_store.load_errors:
@@ -307,6 +353,7 @@ class HybridKnowledgeRetriever:
         return IndexStats(len(self.entries), len({e["source"] for e in self.entries}))
 
     def get_stats(self) -> dict:
+        """汇总本地知识规模、最近的重建结果和向量库状态。"""
         stats = self.store.get_stats()
         stats.update(
             {

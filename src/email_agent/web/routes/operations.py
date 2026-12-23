@@ -21,6 +21,7 @@ def _operation_reason():
 @bp.get("/operations/mail-jobs")
 @token_required
 def get_mail_jobs():
+    """按任务状态分页查询，默认列出等待重试、死信和待确认任务。"""
     # 异常处理页只展示需要跟进的任务，正常处理中的任务由后台继续执行。
     raw_statuses = request.args.get("status", "retry_wait,dead_letter,awaiting_confirmation")
     statuses = tuple(value.strip() for value in raw_statuses.split(",") if value.strip())
@@ -40,6 +41,7 @@ def get_mail_jobs():
 @bp.get("/operations/mail-jobs/<job_id>")
 @token_required
 def get_mail_job(job_id):
+    """查询单个任务的处理详情，任务不存在时返回 404。"""
     detail = current_app.extensions["services"].agent.mail_jobs.get_job_detail(job_id)
     if not detail:
         return jsonify({"error": "任务不存在"}), 404
@@ -49,6 +51,7 @@ def get_mail_job(job_id):
 @bp.post("/operations/mail-jobs/<job_id>/retry")
 @token_required
 def retry_mail_job(job_id):
+    """将符合重试条件的任务放回待处理队列，同时记录操作人和原因。"""
     try:
         # 重试将死信放回队列，由后台重新领取。投递结果不明的任务需要走确认或授权重发流程。
         row = current_app.extensions["services"].agent.mail_jobs.requeue_dead_letter(
@@ -65,6 +68,7 @@ def retry_mail_job(job_id):
 @bp.post("/operations/mail-jobs/<job_id>/escalate")
 @token_required
 def escalate_mail_job(job_id):
+    """按当前任务状态申请转人工处理，保留操作原因供复核。"""
     try:
         row = current_app.extensions["services"].agent.mail_jobs.escalate_job(
             job_id, request.current_auth.username, _operation_reason()
