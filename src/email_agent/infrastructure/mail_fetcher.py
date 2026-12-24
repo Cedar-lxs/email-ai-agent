@@ -186,7 +186,7 @@ class MailFetcher:
 
             raw_email = msg_data[0][1]
             parsed = self._parse_raw_email(raw_email)
-            if parsed:
+            if parsed and not parsed.excluded_from_support:
                 parsed.received_at = self._internal_date(msg_data) or parsed.received_at
                 parsed.imap_uid = eid.decode("ascii", errors="ignore")
                 emails.append(parsed)
@@ -294,6 +294,8 @@ class MailFetcher:
             sender_name=address.display_name,
             reply_to=address.reply_to,
             address_error=address.error,
+            bulk=bool(msg.get("List-Unsubscribe"))
+            or str(msg.get("Precedence", "")).strip().lower() in {"bulk", "list", "junk"},
             body_text=body_text.strip(),
             body_html=body_html,
             received_at=received_at,

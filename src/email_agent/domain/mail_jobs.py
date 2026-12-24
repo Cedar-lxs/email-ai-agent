@@ -20,6 +20,7 @@ class JobStatus(str, Enum):
     AWAITING_CONFIRMATION = "awaiting_confirmation"  # 无法确定投递结果，须先核实再决定是否重发
     DEAD_LETTER = "dead_letter"  # 停止自动重试，等待人工处置
     SKIPPED_STALE = "skipped_stale"  # 超出允许处理的来信时间范围
+    SKIPPED_PROMOTION = "skipped_promotion"  # 已排除的平台通知或推广邮件，保留邮箱原有已读状态
     DUPLICATE = "duplicate"  # 已存在相同邮件的处理记录
 
 
@@ -80,6 +81,7 @@ TERMINAL_JOB_STATUSES = {
     JobStatus.SENT,
     JobStatus.DEAD_LETTER,
     JobStatus.SKIPPED_STALE,
+    JobStatus.SKIPPED_PROMOTION,
     JobStatus.DUPLICATE,
 }
 
@@ -94,6 +96,7 @@ JOB_TRANSITIONS = {
         JobStatus.ESCALATED,
         JobStatus.DEAD_LETTER,
         JobStatus.SKIPPED_STALE,
+        JobStatus.SKIPPED_PROMOTION,
         JobStatus.DUPLICATE,
     },
     JobStatus.SEND_PREPARED: {
@@ -103,7 +106,11 @@ JOB_TRANSITIONS = {
         JobStatus.DEAD_LETTER,
         JobStatus.AWAITING_CONFIRMATION,
     },
-    JobStatus.DRAFT_READY: {JobStatus.SEND_PREPARED},
+    # 人工重新起草被驳回时回到原工单，普通草稿仍沿用原有拒绝流程。
+    JobStatus.DRAFT_READY: {JobStatus.SEND_PREPARED, JobStatus.ESCALATED},
+    # 过滤箱恢复只能进入人工队列。人工发起的重新起草只能生成待审核草稿。
+    JobStatus.SKIPPED_PROMOTION: {JobStatus.ESCALATED},
+    JobStatus.ESCALATED: {JobStatus.DRAFT_READY},
     # SMTP 已开始投递后，结果不明的邮件必须先确认，不能直接放回重试队列。
     JobStatus.SENDING: {JobStatus.SENT, JobStatus.AWAITING_CONFIRMATION},
     JobStatus.AWAITING_CONFIRMATION: {

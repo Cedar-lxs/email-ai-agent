@@ -4,6 +4,7 @@ from pathlib import Path
 
 from email_agent.application.delivery_service import DeliveryUncertainError
 from email_agent.domain.mail_jobs import DeliveryStatus
+from email_agent.domain.product_apps import identify_app
 from email_agent.infrastructure.mail_sender import MailSender, SmtpOutcome, normalize_customer_terms
 
 
@@ -71,11 +72,14 @@ class ReviewService:
         return row["status"], body, version
 
     @staticmethod
-    def _validated_body(body: str) -> str:
+    def _validated_body(body: str, row) -> str:
         """统一换行及客户用语，拒绝空正文和超过 50000 字符的内容。"""
         if not isinstance(body, str):
             raise ValueError("回复正文必须是文本")
-        body = normalize_customer_terms(body.strip().replace("\r\n", "\n").replace("\r", "\n"))
+        app = identify_app(f"{row['subject']}\n{row['original_body'] or ''}")
+        body = normalize_customer_terms(
+            body.strip().replace("\r\n", "\n").replace("\r", "\n"), app=app
+        )
         if not body or len(body) > 50000:
             raise ValueError("回复正文不能为空且不能超过 50000 字符")
         return body
@@ -111,10 +115,41 @@ class ReviewService:
         self._discard_file(row["draft_path"])
         return path, new_version
 
+    def save_operator_draft(
+        self, row, body: str, *, version: str, actor: str, intent, detected, evidence
+    ):
+        """将重新生成的正文交给现有审核流程，版本冲突时仅清理本次写出的文件。"""
+        from email_agent.application.recipient_guard import recipient_details
+
+        body = self._validated_body(body, row)
+        message_id = row["message_id"]
+        # 后台复查暂存原件，业务表中的发件人及版本在独立写事务内再核验。
+        details = recipient_details(self.delivery.store, message_id, row["sender"])
+        if details["address_warning"] or details["resolved_recipient"] != row["sender"]:
+            raise ValueError("收件地址已变化，请刷新核对")
+        path = self.sender.save_draft(
+            row["sender"], row["subject"], body, self.draft_dir, message_id=message_id
+        )
+        try:
+            self.delivery.store.save_operator_draft(
+                message_id,
+                version,
+                body=body,
+                path=path,
+                actor=actor,
+                category=intent.intent,
+                detected=detected,
+                trace=evidence.trace,
+                hit_count=evidence.hit_count,
+            )
+        except Exception:
+            self._discard_file(path)
+            raise
+
     def save_edit(self, message_id: str, body: str, *, version: str | None = None):
         """校验并保存修改，向工作台返回规范化正文和新版本。"""
         row = self.require_draft(message_id)
-        body = self._validated_body(body)
+        body = self._validated_body(body, row)
         if version is None:
             version = self.delivery.store.review_version(row)
         _, new_version = self._save(row, body, version)
@@ -124,7 +159,7 @@ class ReviewService:
         """以当前数据库版本保存编辑后的草稿，返回文件路径。"""
         row = self.require_draft(message_id)
         version = self.delivery.store.review_version(row)
-        path, _ = self._save(row, self._validated_body(body), version)
+        path, _ = self._save(row, self._validated_body(body, row), version)
         return path
 
     def approve(
@@ -145,7 +180,7 @@ class ReviewService:
         if version is not None and version != current:
             raise ValueError("草稿已被修改，请刷新后重新审核")
         # 直接使用审核人确认的正文，后续绝不从可变文件重新加载作为投递内容。
-        body = self._validated_body(previous if body is None else body)
+        body = self._validated_body(previous if body is None else body, row)
         # 为尚未关联队列任务的旧草稿补建任务，沿用统一的投递审计流程。
         job = self.delivery.store.ensure_review_job(
             message_id,
@@ -175,12 +210,22 @@ class ReviewService:
         if result.outcome == SmtpOutcome.UNCERTAIN:
             raise DeliveryUncertainError("SMTP 发送结果未知，等待人工确认")
 
-    def reject(self, message_id: str, reason: str = "人工拒绝", *, version: str | None = None):
-        """按版本拒绝当前草稿并登记审核原因。"""
+    def reject(
+        self,
+        message_id: str,
+        reason: str = "人工拒绝",
+        *,
+        version: str | None = None,
+        actor: str = "cli",
+    ):
+        """按版本拒绝当前草稿，已退回工单的旧草稿副本仅在事务成功后清理。"""
         row = self.require_draft(message_id)
         if version is None:
             version = self.delivery.store.review_version(row)
-        self.delivery.store.reject_review(message_id, reason, version)
+        status = self.delivery.store.reject_review(message_id, reason, version, actor)
+        if status == "escalated":
+            self._discard_file(row["draft_path"])
+        return status
 
     def delete(
         self, message_ids: list[str], *, version: str | None = None, draft_only: bool = False

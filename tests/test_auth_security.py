@@ -55,15 +55,18 @@ class AuthSecurityTests(unittest.TestCase):
             for method in rule.methods - {"HEAD", "OPTIONS"}:
                 if (method, rule.rule) in public:
                     continue
-                url = adapter.build(
-                    rule.endpoint, {name: "sample" for name in rule.arguments}, method=method
-                )
+                # 知识候选使用整数主键，其他邮件和资源仍使用字符串标识。
+                values = {
+                    name: 1 if f"<int:{name}>" in rule.rule else "sample" for name in rule.arguments
+                }
+                url = adapter.build(rule.endpoint, values, method=method)
                 with self.subTest(method=method, url=url):
                     response = self.client.open(url, method=method)
                     self.assertEqual(response.status_code, 401)
                 protected.add(rule.rule.split("/")[2])
         self.assertTrue(
-            {"auth", "mails", "knowledge", "settings", "operations", "monitoring"} <= protected
+            {"auth", "mails", "knowledge", "settings", "operations", "monitoring", "faq-candidates"}
+            <= protected
         )
 
     def test_first_run_requires_admin_setup_and_rejects_weak_password(self):

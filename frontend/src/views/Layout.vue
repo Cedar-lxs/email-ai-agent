@@ -16,6 +16,11 @@
           <el-badge v-if="counts.draft_ready" :value="counts.draft_ready" class="menu-badge" />
         </el-menu-item>
 
+        <el-menu-item index="/filters">
+          <el-icon><Filter /></el-icon>
+          <span>邮件过滤</span>
+        </el-menu-item>
+
         <el-menu-item index="/tickets">
           <el-icon><Tickets /></el-icon>
           <span>人工工单</span>
@@ -100,6 +105,7 @@ import { useRouter, useRoute } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
 import {
   Message,
+  Filter,
   Document,
   Setting,
   User,

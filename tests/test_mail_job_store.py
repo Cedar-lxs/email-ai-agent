@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from email_agent.domain.mail_jobs import DeliveryStatus, JobStatus
+from email_agent.domain.mail_jobs import DeliveryStatus, JobLeaseLostError, JobStatus
 from email_agent.infrastructure.database import EmailDB
 from email_agent.infrastructure.mail_job_store import MailJobStore
 
@@ -103,6 +103,39 @@ class MailJobStoreTests(unittest.TestCase):
         finally:
             other_db.conn.close()
         self.assertEqual([row["id"] for row in claims if row], ["job-1"])
+
+    def test_filtered_mail_preserves_cursor_and_expires_only_its_local_copy(self):
+        self._discover("promo", 42)
+        self.store.claim_next("worker-a", lease_seconds=60)
+        finished = self.store.complete_job("promo", "skipped_promotion", actor="worker-a")
+        self.assertEqual(finished["finished_at"], self.store.timestamp(self.clock()))
+        self.assertIsNone(finished["lease_owner"])
+        self.assertIsNone(finished["lease_expires_at"])
+        self.assertIsNone(finished["next_attempt_at"])
+        self.assertEqual(self.store.get_events("promo")[-1]["to_status"], "skipped_promotion")
+        self.assertEqual(self.store.spool_cleanup_candidates(7), [])
+
+        self.clock.advance(days=7)
+        expired = self.store.spool_cleanup_candidates(7)
+        self.assertEqual([job["id"] for job in expired], ["promo"])
+        self.store.record_raw_pruned("promo")
+        repeated = self._discover("redelivery", 42)
+        self.assertEqual(repeated["id"], "promo")
+        self.assertEqual(repeated["raw_path"], "")
+        self.assertEqual(repeated["status"], "skipped_promotion")
+        self.assertEqual(self.store.get_cursor("support@example.com", "INBOX").last_scanned_uid, 42)
+        self.assertIsNone(self.store.claim_next("worker-b", lease_seconds=60))
+        with self.assertRaises(ValueError):
+            self.store.requeue_dead_letter("promo", "operator", "retry")
+
+    def test_expired_lease_cannot_skip_a_job_as_promotion(self):
+        self._discover("promo", 3)
+        self.store.claim_next("worker-a", lease_seconds=1)
+        self.clock.advance(seconds=2)
+        with self.assertRaises(JobLeaseLostError):
+            self.store.complete_job("promo", "skipped_promotion", actor="worker-a")
+        self.store.recover_expired()
+        self.assertEqual(self.store.get_job("promo")["status"], "retry_wait")
 
     def test_expired_processing_retries_but_expired_sending_requires_confirmation(self):
         self._discover("processing-job", 1)

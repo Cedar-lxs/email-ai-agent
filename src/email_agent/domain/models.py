@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field
 from typing import Any
 
+from .mail_exclusion import exclusion_reason
+
 
 @dataclass
 class EmailMedia:
@@ -49,6 +51,12 @@ class ParsedEmail:
     attachments: list[EmailAttachment] = field(default_factory=list)  # 供人工查阅的普通文件
     reply_to: str = ""  # 原件指定的回复地址，可能为空
     address_error: str = ""  # 地址冲突或解析失败的原因，有值时转人工核对
+    bulk: bool = False  # 存在退订或群发邮件头，仅作为营销识别的辅助信号
+
+    @property
+    def excluded_from_support(self) -> bool:
+        """按当前发件地址及正文判定是否跳过建单、检索和回复。"""
+        return bool(exclusion_reason(self.sender, self.subject, self.body_text, bulk=self.bulk))
 
 
 @dataclass(frozen=True)
@@ -111,6 +119,7 @@ class IntentResult:
     keywords: list[str]  # 补充知识检索的关键词
     needs_human: bool  # 模型建议转人工，最终由业务规则决定
     source_language: str = "unknown"  # 识别出的来信语言，无法判断时为 unknown
+    product_app: str = ""  # 本轮设备对应的海外应用，独立于原有的业务意图和风险字段
 
 
 @dataclass(frozen=True)
@@ -123,6 +132,7 @@ class RetrievalQuery:
     intent: str = ""  # 辅助检索的意图类别
     keywords: tuple[str, ...] = ()  # 参与文本匹配的补充词
     identifiers: tuple[str, ...] = ()  # 单独进行精确匹配的型号或产品标识
+    product_app: str = ""  # 应用类来信选择知识时限定产品线，其他查询留空
 
     @property
     def combined_text(self) -> str:

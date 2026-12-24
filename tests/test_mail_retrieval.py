@@ -39,6 +39,33 @@ class MailRetrievalTests(unittest.TestCase):
             context,
         )
 
+    def test_registration_delivery_excludes_relogin_and_never_offers_external_account_advice(self):
+        """账号邮件未送达时排除验证码登录、设备绑定等词面相关但无关的片段。"""
+        email = ParsedEmail(
+            "x",
+            "Amitres 摄像头注册",
+            "sample@example.org",
+            "",
+            "收不到邮箱验证码，麻烦帮我手动激活账号。",
+            "",
+            "",
+        )
+        translated = {"subject": "注册", "body": "收不到验证码", "keywords": []}
+        related = KnowledgeHit(
+            "注册邮箱收不到验证码时，核对请求时间和投递状态。", "摄像头.md", "注册邮件", 0.85
+        )
+        wrong = KnowledgeHit("验证码登录后每次还要重新登录。", "摄像头.md", "登录", 0.98)
+        self.retriever.retrieve.return_value = [wrong]
+        result = self.service.retrieve(email, "故障排查", translated, None, [], "")
+        self.assertFalse(result.knowledge)
+        self.assertFalse(result.web_query.combined_text)
+        self.assertFalse(result.trace["hits"])
+        self.retriever.retrieve.return_value = [wrong, related]
+        result = self.service.retrieve(email, "故障排查", translated, None, [], "")
+        self.assertEqual(result.hit_count, 1)
+        self.assertIn("投递状态", result.knowledge)
+        self.assertNotIn("重新登录", result.knowledge)
+
     def test_threshold_applies_to_evidence_and_fallback_trace(self):
         evidence = self.retrieve()
         self.assertEqual(self.retriever.retrieve.call_args.args[1], 4)

@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ..domain.mail_jobs import JobLeaseLostError, current_job_lease
+from .mail_scope import init_mail_filters, register_mail_scope
 from .processing_time import repair_first_processed_at
 
 
@@ -25,6 +26,8 @@ class EmailDB:
         self.conn.execute("PRAGMA busy_timeout=15000")
         self.conn.row_factory = sqlite3.Row
         self._init_tables()
+        init_mail_filters(self.conn)
+        register_mail_scope(self.conn)
 
     def _init_tables(self):
         """初始化邮件、配置和会话表，并为旧记录补齐字段与可用的邮件标识。"""
@@ -297,7 +300,7 @@ class EmailDB:
         """将邮件标记为处理失败，使其能够再次进入处理流程。"""
         self.record_error(message_id, error)
 
-    def _mail_overview(self):
+    def _mail_overview(self, *, include_excluded: bool = False):
         """列表、统计和审核入口统一用投递状态覆盖尚未更新的业务状态。"""
         effective = "p.status"
         if self._has_delivery_ledger():
@@ -309,7 +312,14 @@ class EmailDB:
                   AND d.status IN ('prepared','sending','uncertain','accepted')
                 ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1
             ), p.status)"""
-        return f"(SELECT p.*, p.rowid AS sort_id, {effective} AS visible_status FROM processed_emails p) AS m"
+        # 在分页之前排除旧平台通知和广告。售后分析需要单独统计被排除的数量。
+        scope = (
+            ""
+            if include_excluded
+            else ("WHERE NOT mail_excluded(p.sender, p.subject, p.original_body, p.message_id)")
+        )
+        return f"""(SELECT p.*, p.rowid AS sort_id, {effective} AS visible_status
+                    FROM processed_emails p {scope}) AS m"""
 
     def get_pending_drafts(self):
         """按收件时间倒序列出仍可审核的草稿及其文件路径。"""
@@ -403,21 +413,21 @@ class EmailDB:
 
     def get_history_for_sender(self, sender_email: str, limit: int = 5):
         """兼容按客户浏览记录的旧调用，排除没有投递凭证的历史草稿。"""
-        if not self._has_delivery_ledger():
-            return self.conn.execute(
-                """SELECT * FROM conversation_history WHERE sender_email=? AND role='customer'
-                   ORDER BY created_at DESC, id DESC LIMIT ?""",
-                (sender_email, limit),
-            ).fetchall()
-        return self.conn.execute(
-            """
-            SELECT h.* FROM conversation_history h WHERE h.sender_email=? AND (
-                h.role='customer' OR (h.role='agent' AND EXISTS (
+        agent_replies = ""
+        if self._has_delivery_ledger():
+            agent_replies = """OR (h.role='agent' AND EXISTS (
                     SELECT 1 FROM outbound_deliveries d
                     WHERE d.business_message_id=h.message_id AND d.status='accepted'
                       AND d.recipient=h.sender_email AND d.body=h.content
-                ))
-            ) ORDER BY h.created_at DESC, h.id DESC LIMIT ?
+                ))"""
+        return self.conn.execute(
+            f"""
+            SELECT h.* FROM conversation_history h
+            LEFT JOIN processed_emails p ON p.message_id=h.message_id
+            WHERE h.sender_email=? AND (h.role='customer' {agent_replies})
+              AND NOT mail_excluded(h.sender_email, p.subject,
+                  COALESCE(p.original_body, CASE WHEN h.role='customer' THEN h.content END), h.message_id)
+            ORDER BY h.created_at DESC, h.id DESC LIMIT ?
             """,
             (sender_email, limit),
         ).fetchall()
@@ -434,7 +444,8 @@ class EmailDB:
         while parent and len(history) < limit:
             rows = self.conn.execute(
                 """
-                SELECT p.message_id, p.in_reply_to, p.subject, p.original_body, d.body
+                SELECT p.message_id, p.in_reply_to, p.subject, p.original_body, d.body,
+                       mail_excluded(p.sender, p.subject, p.original_body, p.message_id) AS excluded
                   FROM processed_emails p
                   LEFT JOIN outbound_deliveries d
                     ON d.business_message_id=p.message_id AND d.status='accepted'
@@ -449,7 +460,7 @@ class EmailDB:
                 (email.sender, parent, parent, f"<{parent}>", email.sender),
             ).fetchall()
             # 缺失、归属冲突、多个可能的父邮件或循环引用时停止，避免带入无关工单。
-            if len(rows) != 1 or rows[0]["message_id"] in visited:
+            if len(rows) != 1 or rows[0]["excluded"] or rows[0]["message_id"] in visited:
                 break
             row = rows[0]
             visited.add(row["message_id"])
@@ -464,7 +475,8 @@ class EmailDB:
     def count_customer_tickets(self, sender_email: str) -> int:
         """按发件地址统计历史工单总数，匹配时忽略地址大小写。"""
         return self.conn.execute(
-            "SELECT COUNT(*) FROM processed_emails WHERE lower(sender) = lower(?)",
+            """SELECT COUNT(*) FROM processed_emails WHERE lower(sender) = lower(?)
+               AND NOT mail_excluded(sender, subject, original_body, message_id)""",
             (sender_email.strip(),),
         ).fetchone()[0]
 
@@ -476,6 +488,7 @@ class EmailDB:
                    replied_at, notes, original_body, in_reply_to, last_error, retry_count
             FROM processed_emails
             WHERE lower(sender) = lower(?)
+              AND NOT mail_excluded(sender, subject, original_body, message_id)
             ORDER BY received_at DESC, rowid DESC
             LIMIT ?
         """,
@@ -502,10 +515,11 @@ class EmailDB:
                 WHERE j.message_id=m.message_id)"""
         return self.conn.execute(f"""
             SELECT m.received_at, m.first_processed_at, m.intent, m.decision_trace,
+                   mail_excluded(m.sender, m.subject, m.original_body, m.message_id) AS is_excluded,
                    {historical} AS historical, {state} AS status,
                    trim(COALESCE(m.sender,'')) <> ''
                        AND lower(trim(m.sender)) IN ({accounts}) AS is_self
-            FROM {self._mail_overview()}
+            FROM {self._mail_overview(include_excluded=True)}
         """)
 
     def get_today_ticket_stats(self):
@@ -516,6 +530,7 @@ class EmailDB:
             SELECT status, intent, COUNT(*) AS count
             FROM processed_emails
             WHERE substr(received_at, 1, 10) = ?
+              AND NOT mail_excluded(sender, subject, original_body, message_id)
             GROUP BY status, intent
         """,
             (today,),

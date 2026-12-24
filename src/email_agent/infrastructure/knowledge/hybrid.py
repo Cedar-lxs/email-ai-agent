@@ -5,8 +5,13 @@ import re
 from collections import Counter, defaultdict
 
 from email_agent.domain.models import IndexStats, KnowledgeHit, RetrievalQuery
+from email_agent.domain.product_apps import matches_app_source
 from email_agent.infrastructure.knowledge.loaders import KnowledgeBase
-from email_agent.infrastructure.knowledge.support_terms import expand_support_query, is_billing_request
+from email_agent.infrastructure.knowledge.reranker import DESCRIPTIONS, GUIDANCE, Reranker
+from email_agent.infrastructure.knowledge.support_terms import (
+    expand_support_query,
+    is_billing_request,
+)
 
 
 class HybridKnowledgeRetriever:
@@ -20,18 +25,24 @@ class HybridKnowledgeRetriever:
         self.vector_index = vector_index  # 存储和检索片段向量的索引
         self.chunk_size = int(config.get("chunk_size", 900))  # 知识正文分片的目标字符数
         self.chunk_overlap = int(config.get("chunk_overlap", 120))  # 相邻分片尽量保留的重叠字符数
-        self.lexical_candidates = int(config.get("lexical_candidates", 25))  # 参与融合的 BM25 候选数量上限
-        self.vector_candidates = int(config.get("vector_candidates", 25))  # 参与融合的向量候选数量上限
-        self.fusion_k = int(config.get("fusion_k", 60))  # 倒数排名融合的平滑常数，值越大，名次差异影响越小
-        self.min_confidence = float(config.get("min_confidence", 0.18))  # 允许作为回复证据的最低置信度
+        self.lexical_candidates = int(
+            config.get("lexical_candidates", 25)
+        )  # 参与融合的 BM25 候选数量上限
+        self.vector_candidates = int(
+            config.get("vector_candidates", 25)
+        )  # 参与融合的向量候选数量上限
+        self.fusion_k = int(
+            config.get("fusion_k", 60)
+        )  # 倒数排名融合的平滑常数，值越大，名次差异影响越小
+        self.min_confidence = float(
+            config.get("min_confidence", 0.18)
+        )  # 允许作为回复证据的最低置信度
         # 当前已加载的本地知识快照
         self.store = KnowledgeBase(str(knowledge_dir), self.chunk_size, self.chunk_overlap)
         # 最近一次检索的命中、候选分数和降级原因
         self.last_trace = {"mode": "hybrid", "degraded_reason": "", "hits": []}
         self.last_rebuild = {}  # 最近一次向量重建的统计或失败原因
-        # 配置中的本地重排开关，实际执行取决于重排器是否加载
-        self.local_rerank_enabled = bool(config.get("reranker", {}).get("enabled", True))
-        self._reranker = self._load_reranker(config.get("reranker", {}))  # 已加载的重排器，未启用时为 None
+        self.reranker = Reranker(config.get("reranker", {}))  # 仅对达到阈值的候选做二次排序
         self._build_bm25()
 
     @property
@@ -64,17 +75,75 @@ class HybridKnowledgeRetriever:
 
     def retrieve(self, query: RetrievalQuery, top_k: int = 5) -> list[KnowledgeHit]:
         """排除明确的计价需求后融合候选并记录筛选依据，向量不可用时保留关键词检索。"""
-        original_text = query.combined_text
         if is_billing_request(f"{query.subject}\n{query.text}"):
             self.last_trace = {
                 "mode": "business",
                 "query": "",
                 "hits": [],
                 "candidates": [],
+                "reranker": {**self.reranker.describe(), "status": "skipped"},
                 "degraded_reason": "",
             }
             return []
-        text = self._expand_query(original_text)
+        text, mode, candidates, degraded = self.recall(query)
+        baseline = self._prioritize_guidance(candidates, top_k, self.min_confidence)
+        scored_candidates, rerank_trace = self.reranker.rerank(
+            query.combined_text, baseline, self.min_confidence
+        )
+        if rerank_trace["status"] == "degraded":
+            reason = f"{rerank_trace['reason']}，已保留原始检索顺序"
+            degraded = f"{degraded}；{reason}" if degraded else reason
+        hits = []
+        for confidence, item, scores in scored_candidates:
+            if confidence < self.min_confidence:
+                continue
+            metadata = {
+                **item.get("metadata", {}),
+                "chunk_id": item["chunk_id"],
+                "identifiers": item.get("identifiers", []),
+                **scores,
+                "confidence": confidence,
+            }
+            hits.append(
+                KnowledgeHit(item["content"], item["source"], item["section"], confidence, metadata)
+            )
+            if len(hits) >= top_k:
+                break
+        self.last_trace = {
+            "mode": mode,
+            "query": text,
+            "degraded_reason": degraded,
+            "reranker": rerank_trace,
+            "threshold": self.min_confidence,
+            "hits": [
+                {
+                    "chunk_id": h.metadata.get("chunk_id"),
+                    "source": h.source,
+                    "section": h.section,
+                    "score": h.score,
+                    "rerank_score": h.metadata.get("rerank_score"),
+                }
+                for h in hits
+            ],
+            "candidates": [
+                {
+                    "chunk_id": item.get("chunk_id"),
+                    "source": item.get("source"),
+                    "section": item.get("section"),
+                    "score": confidence,
+                    "lexical_score": scores.get("lexical_score"),
+                    "vector_score": scores.get("vector_score"),
+                    "rerank_score": scores.get("rerank_score"),
+                    "accepted": confidence >= self.min_confidence,
+                }
+                for confidence, item, scores in scored_candidates[:10]
+            ],
+        }
+        return hits
+
+    def recall(self, query: RetrievalQuery):
+        """计算型号过滤后的原始得分，供在线检索和离线重排对比共用。"""
+        text = self._expand_query(query.combined_text)
         identifiers = set(query.identifiers or self.store._identifiers(text))
         # 先计算本地候选，向量服务不可用时仍按原置信度门槛筛选 BM25 结果。
         lexical = self._bm25(text, identifiers, self.lexical_candidates)
@@ -96,10 +165,17 @@ class HybridKnowledgeRetriever:
         else:
             reason = getattr(self.embedding_client, "disabled_reason", "")
             degraded = f"{reason or 'Embedding 未配置'}，已降级到 BM25"
-        candidates = self._filter_identifiers(self._rrf(lexical, vector), identifiers)
-        candidates, rerank_error = self._rerank(text, candidates)
-        if rerank_error:
-            degraded = "; ".join(value for value in (degraded, rerank_error) if value)
+        candidates = self._rrf(lexical, vector)
+        # 两款应用共享名称前缀。先排除另一产品线，再按型号和分数选取前几条。
+        if query.product_app:
+            candidates = [
+                row
+                for row in candidates
+                if matches_app_source(
+                    query.product_app, row[1]["source"], row[1]["section"], row[1]["content"]
+                )
+            ]
+        candidates = self._filter_identifiers(candidates, identifiers)
         scored_candidates = []
         for score, item, scores in candidates:
             exact_identifiers = identifiers & set(item.get("identifiers", []))
@@ -110,51 +186,7 @@ class HybridKnowledgeRetriever:
                 scores["identifier_matches"] = sorted(exact_identifiers)
             scored_candidates.append((confidence, item, scores))
         scored_candidates.sort(key=lambda row: row[0], reverse=True)
-        scored_candidates = self._prioritize_guidance(scored_candidates, top_k, self.min_confidence)
-        hits = []
-        for confidence, item, scores in scored_candidates:
-            if confidence < self.min_confidence:
-                continue
-            metadata = {
-                **item.get("metadata", {}),
-                "chunk_id": item["chunk_id"],
-                "identifiers": item.get("identifiers", []),
-                **scores,
-                "confidence": confidence,
-            }
-            hits.append(
-                KnowledgeHit(item["content"], item["source"], item["section"], confidence, metadata)
-            )
-            if len(hits) >= top_k:
-                break
-        self.last_trace = {
-            "mode": "hybrid" if vector else "bm25",
-            "query": text,
-            "degraded_reason": degraded,
-            "threshold": self.min_confidence,
-            "hits": [
-                {
-                    "chunk_id": h.metadata.get("chunk_id"),
-                    "source": h.source,
-                    "section": h.section,
-                    "score": h.score,
-                }
-                for h in hits
-            ],
-            "candidates": [
-                {
-                    "chunk_id": item.get("chunk_id"),
-                    "source": item.get("source"),
-                    "section": item.get("section"),
-                    "score": confidence,
-                    "lexical_score": scores.get("lexical_score"),
-                    "vector_score": scores.get("vector_score"),
-                    "accepted": confidence >= self.min_confidence,
-                }
-                for confidence, item, scores in scored_candidates[:10]
-            ],
-        }
-        return hits
+        return text, "hybrid" if vector else "bm25", scored_candidates, degraded
 
     @staticmethod
     def _prioritize_guidance(ranked, top_k, threshold):
@@ -166,7 +198,6 @@ class HybridKnowledgeRetriever:
         parent, sep, _ = best["section"].rpartition(" > ")
         if not sep:
             return ranked
-        guidance = {"已确认的可能原因", "通用解决方案", "标准英文回复参考"}
         duplicate = None
         keywords = None
         same_topic = 0
@@ -180,7 +211,7 @@ class HybridKnowledgeRetriever:
                 continue
             if pos < limit:
                 same_topic += 1
-            if label in guidance:
+            if label in GUIDANCE:
                 if duplicate is None and same_topic >= 2:
                     duplicate = keywords
                 if pos < limit or duplicate is None:
@@ -189,9 +220,7 @@ class HybridKnowledgeRetriever:
                 result = ranked.copy()
                 result[duplicate], result[pos] = result[pos], result[duplicate]
                 return result
-            if 0 < pos < limit and label in {
-                "检索关键词", "客户常见中文表达", "客户常见英文表达", "中文标准问题", "问题标题",
-            }:
+            if 0 < pos < limit and label in DESCRIPTIONS:
                 duplicate = pos
         return ranked
 
@@ -248,46 +277,11 @@ class HybridKnowledgeRetriever:
         matched = [row for row in candidates if identifiers & set(row[1].get("identifiers", []))]
         return matched or candidates
 
-    def _rerank(self, query: str, candidates):
-        """对前十二条候选执行本地重排，失败时保留融合结果并返回原因。"""
-        if not self._reranker or not candidates:
-            return candidates, ""
-        try:
-            documents = [row[1]["content"] for row in candidates[:12]]
-            for result in self._reranker.rerank(query, documents):
-                if isinstance(result, dict):
-                    index, score = int(result["index"]), float(result["score"])
-                else:
-                    index, score = int(result.index), float(result.score)
-                candidates[index][2]["rerank_score"] = score
-            return sorted(
-                candidates, key=lambda row: row[2].get("rerank_score", -1), reverse=True
-            ), ""
-        except Exception as exc:
-            return candidates, f"本地重排不可用，使用 RRF: {exc}"
-
-    @staticmethod
-    def _load_reranker(config):
-        """启用重排时优先加载交叉编码器，加载失败则改用本地词项覆盖率。"""
-        if not config.get("enabled", False):
-            return None
-        try:
-            from fastembed.rerank.cross_encoder import TextCrossEncoder
-
-            return TextCrossEncoder(model_name=config.get("model"))
-        except Exception:
-            from email_agent.infrastructure.knowledge.reranker import TokenOverlapReranker
-
-            return TokenOverlapReranker()
-
     @staticmethod
     def _confidence(_fusion_score, scores):
-        """按可用的关键词、向量和重排信号估算置信度，限制单路命中的最高分。"""
+        """按关键词与向量信号估算置信度，限制单路命中的最高分，独立于重排方式。"""
         lexical = 1.0 - math.exp(-scores.get("lexical_score", 0) / 18)
         vector = max(0.0, min(1.0, (scores.get("vector_score", 0) - 0.25) / 0.65))
-        rerank = max(0.0, min(1.0, scores.get("rerank_score", 0)))
-        if "rerank_score" in scores:
-            return 0.25 * lexical + 0.25 * vector + 0.5 * rerank
         if "vector_score" in scores and "lexical_score" in scores:
             confidence = 0.45 * lexical + 0.55 * vector
             # 取两路排名中较靠后的名次，只有两路都靠前时才能获得对应加分。
@@ -303,7 +297,9 @@ class HybridKnowledgeRetriever:
             return min(0.95, confidence)
         return min(0.70, lexical if "lexical_score" in scores else vector)
 
-    _expand_query = staticmethod(expand_support_query)  # 按售后术语表补充中英文检索词，保留原始描述。
+    _expand_query = staticmethod(
+        expand_support_query
+    )  # 按售后术语表补充中英文检索词，保留原始描述。
 
     @staticmethod
     def _tokens(text: str) -> list[str]:
@@ -358,6 +354,7 @@ class HybridKnowledgeRetriever:
         stats.update(
             {
                 "mode": "hybrid",
+                "reranker": self.reranker.describe(),
                 "last_rebuild": self.last_rebuild,
                 "vector": self.vector_index.status() if self.vector_index else {},
             }

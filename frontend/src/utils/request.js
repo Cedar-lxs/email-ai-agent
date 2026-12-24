@@ -44,6 +44,8 @@ request.interceptors.response.use(
     return response.data
   },
   (error) => {
+    // 离开详情页会主动停止进度查询，避免将主动取消提示为网络故障。
+    if (axios.isCancel(error)) return Promise.reject(error)
     if (error.response) {
       const { status, data } = error.response
 

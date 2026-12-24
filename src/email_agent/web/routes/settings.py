@@ -5,6 +5,7 @@ from pathlib import Path
 from flask import current_app, jsonify, request
 
 from email_agent.application.embedding_health import embedding_status
+from email_agent.infrastructure.web_search import TavilyWebSearchClient
 from email_agent.web.auth import token_required
 
 from .blueprint import bp
@@ -15,7 +16,9 @@ def _public_settings(agent):
     config = agent.config
     mail, ai = config.get("mail", {}), config.get("ai", {})
     rag, workflow = config.get("rag", {}), config.get("workflow", {})
+    search = config.get("web_search", {})
     health = embedding_status(getattr(agent, "retriever", None))
+    reranker = getattr(getattr(agent, "retriever", None), "reranker", None)
     return {
         # 工作台保存的模式优先于配置文件。尚未保存过设置时才使用部署时的默认值。
         "mode": agent.db.get_setting("workflow_mode", workflow.get("mode", "semi_auto")),
@@ -37,16 +40,21 @@ def _public_settings(agent):
             "min_confidence": rag.get("min_confidence"),
             "embedding_model": health["model"],
             "embedding_health": health,
+            "reranker": reranker.describe() if reranker else None,  # 检索器实际加载的重排方式和状态
         },
+        "reply_review_enabled": workflow.get("reply_review_enabled")
+        is True,  # 新草稿是否复用现有模型复核
+        "case_assistance_enabled": workflow.get("case_assistance_enabled")
+        is True,  # 是否允许引用好评案例
         "auto_reply_types": workflow.get("auto_reply_types", []),
         "web_search": {
-            "enabled": bool(config.get("web_search", {}).get("enabled", False)),
-            "provider": config.get("web_search", {}).get("provider", ""),
-            "api_key_env": config.get("web_search", {}).get("api_key_env", "BOCHA_API_KEY"),
-            "auto_send_low_risk": bool(
-                config.get("web_search", {}).get("auto_send_low_risk", False)
-            ),
-            "allowed_intents": config.get("web_search", {}).get("allowed_intents", []),
+            "enabled": bool(search.get("enabled", False)),
+            "provider": TavilyWebSearchClient.PROVIDER,
+            # 仅报告本机配置是否就绪，不调用收费接口，也不返回密钥。
+            "available": bool(getattr(getattr(agent, "web_search", None), "available", False)),
+            "api_key_env": TavilyWebSearchClient.KEY_ENV,
+            "auto_send_low_risk": bool(search.get("auto_send_low_risk", False)),
+            "allowed_intents": search.get("allowed_intents", []),
         },
         "config_file": Path("config.yaml").as_posix(),
     }

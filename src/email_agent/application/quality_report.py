@@ -6,6 +6,7 @@ from collections import Counter
 from datetime import date, timedelta
 
 from email_agent.application.decision_audit import BLOCKING_REASONS, DECISION_ACTIONS
+from email_agent.infrastructure.mail_scope import register_mail_scope
 
 
 def quality_report(
@@ -22,12 +23,14 @@ def quality_report(
     intents.update(config.get("web_search", {}).get("allowed_intents", []))
     actions, reasons, gaps = Counter(), Counter(), Counter()
     unknown_time = unclassified = web_search = 0
+    register_mail_scope(conn)
     rows = conn.execute(
         """
         SELECT date(first_processed_at) AS day, decision_trace
         FROM processed_emails
-        WHERE status <> 'skipped_self'
+        WHERE status NOT IN ('skipped_self', 'skipped_promotion')
           AND (date(first_processed_at) BETWEEN ? AND ? OR date(first_processed_at) IS NULL)
+          AND NOT mail_excluded(sender, subject, original_body, message_id)
         """,
         (start.isoformat(), today.isoformat()),
     )
@@ -40,7 +43,7 @@ def quality_report(
         except (TypeError, ValueError, RecursionError):
             trace = {}
         action = trace.get("action") if isinstance(trace, dict) else None
-        if action == "skipped_self":
+        if action in ("skipped_self", "skipped_promotion"):
             continue
         if not isinstance(action, str) or action not in DECISION_ACTIONS or action == "unknown":
             unclassified += 1

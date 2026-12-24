@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test tests/mailDisplay.test.js tests/tickets.test.js tests/cases.test.js tests/analytics.test.js",
+    "test": "node --test tests/mailDisplay.test.js tests/tickets.test.js tests/cases.test.js tests/analytics.test.js tests/feedback.test.js tests/mailFilters.test.js tests/faqCandidates.test.js tests/replyReview.test.js",
     "format": "prettier --write src tests index.html vite.config.js",
     "format:check": "prettier --check src tests index.html vite.config.js"
   },

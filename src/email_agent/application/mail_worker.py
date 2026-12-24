@@ -13,6 +13,8 @@ from email_agent.domain.mail_jobs import (
     JobStatus,
     current_job_lease,
 )
+from email_agent.domain.models import ParsedEmail
+from email_agent.infrastructure.mail_filter_store import filter_reason
 
 
 @dataclass(frozen=True)
@@ -146,7 +148,15 @@ class MailJobWorker:
             # INTERNALDATE 代表邮箱收到该邮件的时间，优先于发件人填写的 Date。
             if job["received_at"]:
                 message.received_at = job["received_at"]
-            if self._is_stale(message):
+            # 先应用当前邮箱的规则，避免过期策略给过滤件同步已读标记。
+            reason = (
+                filter_reason(self.store.db.conn, message)
+                if isinstance(message, ParsedEmail)
+                else ""
+            )
+            if reason:
+                target = JobStatus.SKIPPED_PROMOTION
+            elif self._is_stale(message):
                 target = JobStatus.SKIPPED_STALE
             else:
                 self.store.assert_processing_lease(job_id)
@@ -154,7 +164,13 @@ class MailJobWorker:
             # 投递阶段由投递账本负责，处理线程只结束仍归自己所有的 processing 任务。
             current = self.store.get_job(job_id)["status"]
             if current == JobStatus.PROCESSING.value:
-                current = self.store.complete_job(job_id, target, actor=self.worker_id)["status"]
+                current = self.store.complete_job(
+                    job_id,
+                    target,
+                    actor=self.worker_id,
+                    filtered_message=message if reason else None,
+                    filter_code=reason,
+                )["status"]
             return JobRunResult(job_id, JobStatus(current))
         except (JobLeaseLostError, DeliveryCancelledError):
             raise

@@ -1,6 +1,7 @@
 """兼容的关键词检索实现。"""
 
 from email_agent.domain.models import IndexStats, KnowledgeHit
+from email_agent.domain.product_apps import matches_app_source
 from email_agent.infrastructure.knowledge.loaders import KnowledgeBase
 
 
@@ -25,7 +26,9 @@ class LexicalKnowledgeRetriever:
         """提供知识文件加载失败的明细，供工作台展示。"""
         return self.store.load_errors
 
-    def search(self, query: str, intent: str = "", top_k: int = 3) -> list[KnowledgeHit]:
+    def search(
+        self, query: str, intent: str = "", top_k: int = 3, *, product_app: str = ""
+    ) -> list[KnowledgeHit]:
         """按匹配得分降序选取条目，查询为空或数量上限非正时返回空列表。"""
         if not query.strip() or top_k <= 0:
             return []
@@ -41,7 +44,9 @@ class LexicalKnowledgeRetriever:
             )
             if intent and intent.lower() in text:
                 score += 5
-            if score:
+            if score and matches_app_source(
+                product_app, entry["source"], entry["section"], entry["answer"]
+            ):
                 scored.append((score, entry))
         scored.sort(key=lambda item: item[0], reverse=True)
         return [
@@ -60,7 +65,7 @@ class LexicalKnowledgeRetriever:
 
     def retrieve(self, query, top_k: int = 3) -> list[KnowledgeHit]:
         """使用结构化查询的合并文本和意图执行关键词检索。"""
-        return self.search(query.combined_text, query.intent, top_k)
+        return self.search(query.combined_text, query.intent, top_k, product_app=query.product_app)
 
     def refresh_local(self) -> KnowledgeBase:
         """检查源文件变更，按需更新并返回本地知识快照。"""

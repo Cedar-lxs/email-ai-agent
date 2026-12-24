@@ -9,11 +9,16 @@ from email_agent.domain.models import IntentResult
 # ASCII 词边界让“需要refund”可以命中，同时避免把 recorder 当作订单。
 # return 和 order 也用于错误码、启动顺序等技术描述，需结合上下文判断。
 _BUSINESS = re.compile(
-    r"订单|下单|报价|询价|价格|多少钱|发票|物流|发货|退款|退换货|退货|换货|保修|质保|"
-    r"投诉|采购|购买|付款|赔偿|商务合作|商业合作|经销商|索赔|理赔|费用|收费|法律|起诉|诉讼|"
+    r"订单|下单|报价|询价|价格|多少钱|发票|开票|物流|发货|收货地址|(?:无法|尚未)收货|"
+    r"退款|退换货|退货|换货|保修|质保|"
+    r"投诉|采购|购买|订购|买了|想买|要买|再买|付款|赔偿|商务合作|商业合作|经销商|"
+    r"索赔|理赔|费用|收费|法律|起诉|诉讼|"
     r"\b(?:refunds?|reimbursements?|invoices?|shipping|shipments?|pricing|prices?|quotes?|"
     r"quotations?|warrant(?:y|ies)|complaints?|purchas(?:e[sd]?|ing)|payments?|compensation|"
-    r"rma|partnerships?|buy|money back|fees?|legal action|lawsuits?|legal disputes?|how much .{0,40}\bcost)\b|"
+    r"rma|partnerships?|buy(?:ing)?|bought|money back|fees?|legal action|lawsuits?|legal disputes?|"
+    r"how much .{0,40}\bcost|no delivery|delivery (?:status|date|time))\b|"
+    r"\b(?:send|order|need|want|get) (?:me |us )?(?:(?:one|\d+) )?(?:another|more|additional) "
+    r"(?:\d+ )?(?:units?|devices?|switch(?:es)?|pieces?|pcs)\b|"
     r"\bhow much (?:is|are) (?:the |a |this )?(?:switch|unit|device|[a-z]+-?\d\w*)\b|"
     r"\b(?:my|our|your|this|an|the|place|cancel|track|to) orders?\b(?! of\b)|"
     r"\border\b *(?:#|[a-z]{0,8}-?\d|status\b|number\b|tracking\b|confirmation\b|no\.)|"
@@ -65,14 +70,99 @@ _FIRMWARE_OPERATION = re.compile(
 )
 
 
+# 常见回复引导行。仅匹配完整的一行，避免正文里提及“历史邮件”时截断后续问题。
+_REPLY_BOUNDARY = re.compile(
+    r"(?:-{2,}\s*(?:original message|forwarded message|原始邮件|转发邮件)\s*-{2,}|"
+    r"on .{1,500} wrote[:：]|在.{1,500}写道[:：])",
+    re.IGNORECASE,
+)
+# Outlook 引用的起始行。还要核对下方的配套邮件头，防止误截网络配置中的 From:。
+_FROM_HEADER = re.compile(r"(?:from|发件人)\s*[:：]", re.IGNORECASE)
+# 引用原信的发送时间或主题，用于确认上方的发件人行是否为历史邮件边界。
+_DETAIL_HEADER = re.compile(r"(?:sent|date|subject|发送时间|日期|主题)\s*[:：]", re.IGNORECASE)
+
+# 仅在当前来信有配置、使用或具体故障线索时，才允许把已购经历当作背景。
+_TECHNICAL_REQUEST = re.compile(
+    r"配置|安装|设置|故障|掉线|断网|断连|离线|不通电|不供电|不亮|不工作|"
+    r"(?:无法|不能)(?:连接|启动|上网|登录|供电|访问|使用)|是否支持|端口镜像|"
+    r"如何使用|怎么使用|怎样使用|网络不通|丢包|卡顿|"
+    r"(?:如何|怎么|怎样)(?:进入|访问|登录)(?:交换机的?)?(?:管理|后台|网页)|"
+    r"\bhow (?:do i|can i|to) (?:access|log in|sign in)\b|"
+    r"\b(?:configur(?:e|ing|ation)|set ?up|install(?:ing|ation)?|how (?:do i|to) use|"
+    r"offline|disconnect(?:s|ed|ing)?|no (?:link|power|internet|connection)|"
+    r"port mirroring|does (?:it|this|the switch) support|can i use|"
+    r"(?:not|stopped) working|(?:cannot|can['’]t|doesn['’]t|does not|won['’]t|unable to) "
+    r"(?:work|connect|access|log in|power on|turn on)|packet loss|troubleshoot(?:ing)?)\b",
+    re.ASCII | re.IGNORECASE,
+)
+# 只消去已经完成的购买动作，后续同一句里的采购、退款、保修等诉求仍须逐项检查。
+_PAST_PURCHASE = re.compile(
+    r"(?:已(?:经)?|之前|此前|曾经|最近|刚刚|刚)(?:购买|采购|买)(?:了|的)?|"
+    r"(?:购买|采购|买)(?:了|的)|"
+    r"\b(?:i|we)(?:['’]ve)? (?:have |already |recently |just |had |previously )*"
+    r"(?:purchased|bought)\b",
+    re.ASCII | re.IGNORECASE,
+)
+# 假设购买或询问再次采购时，不按已购背景放行。
+_PURCHASE_CONDITION = re.compile(
+    r"(?:如果|假如|是否|能否|准备|计划|考虑|希望|想|打算)(?:我们?)?(?:购买|采购|买)|"
+    r"\b(?:if|suppose|assuming) (?:i|we) (?:had |already )*(?:purchased|bought)\b",
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def current_request_body(body: str) -> str:
+    """提取本次来信，保留逐行引用之间的回复；只剩引用时回退到原文避免丢失诉求。"""
+    lines = body.splitlines()  # 保留换行边界，用于识别独立引用行和邮件头。
+    current = []  # 客户本轮未被引用标记包裹的行。
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith(">"):
+            continue
+        if _REPLY_BOUNDARY.fullmatch(stripped):
+            # Gmail 等客户端使用 > 包围旧文时，下方仍可能有客户逐段填写的回答。
+            if any(tail.lstrip().startswith(">") for tail in lines[index + 1 : index + 3]):
+                continue
+            break
+        if _FROM_HEADER.match(stripped) and any(
+            _DETAIL_HEADER.match(tail.strip()) for tail in lines[index + 1 : index + 5]
+        ):
+            break
+        current.append(line)
+    return "\n".join(current).strip() or body
+
+
+def requires_direct_handoff(text: str) -> bool:
+    """决定是否在检索前转人工。已购背景或历史引用仅可放行起草，投递仍检查完整原件。"""
+    if not requires_manual_review(text):
+        return False
+    # 先分离本轮问题再合并空白；业务词或危险操作可能跨行，必须在去除背景后复查。
+    current = " ".join(unicodedata.normalize("NFKC", current_request_body(text)).split())
+    # 当本次没有风险词，且全文唯一信号是旧引文中的已购经历，交给本轮意图判断。
+    # 只说“此前购买过”而未描述问题、含报价或高风险操作的邮件仍需人工确认。
+    if not requires_manual_review(current):
+        original = " ".join(unicodedata.normalize("NFKC", text).split())
+        if not requires_manual_review(_PAST_PURCHASE.sub(" ", original)):
+            return False
+    if not _TECHNICAL_REQUEST.search(current) or _PURCHASE_CONDITION.search(current):
+        return True
+    return requires_manual_review(_PAST_PURCHASE.sub(" ", current))
+
+
 def requires_manual_review(text: str) -> bool:
     """检查完整主题和正文，兼容全角字符及换行分隔的操作描述。"""
+    return bool(reply_risk_types(text))
+
+
+def reply_risk_types(text: str) -> list[str]:
+    """区分商业承诺与危险操作，供审核页分别提示，沿用收件时的同一套规则。"""
     normalized = " ".join(unicodedata.normalize("NFKC", text).split())
-    return bool(
-        _BUSINESS.search(normalized)
-        or _RISKY_OPERATION.search(normalized)
-        or _FIRMWARE_OPERATION.search(normalized)
-    )
+    risks = []
+    if _BUSINESS.search(normalized):
+        risks.append("commercial")
+    if _RISKY_OPERATION.search(normalized) or _FIRMWARE_OPERATION.search(normalized):
+        risks.append("safety")
+    return risks
 
 
 def reply_requires_manual_review(

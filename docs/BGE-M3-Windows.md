@@ -16,7 +16,7 @@
 
 ## 1. 安装 Ollama 并把模型放到 D 盘
 
-本次检查未发现本机已安装 Ollama。打开普通 PowerShell，用当前 Windows 账号设置模型目录。已有其他 Ollama 模型的电脑请先核对原目录，这一步会影响同一账号下的全部 Ollama 模型。
+如果本机已经安装 Ollama 和 BGE-M3，直接从第 2 步验证。首次部署时打开普通 PowerShell，用当前 Windows 账号设置模型目录。已有其他 Ollama 模型的电脑请先核对原目录，这一步会影响同一账号下的全部 Ollama 模型。
 
 ```powershell
 $models = 'D:\AI\Ollama\models'
@@ -75,7 +75,7 @@ Write-Output $backup
 
 选择 `provider: "ollama"` 后，检索器只使用 YAML 中的本机地址和模型。已有的 `EMBEDDING_*` 环境变量会被忽略，无需修改系统变量或填写云端密钥。切回 `openai_compatible` 时才会重新读取它们。
 
-在 `config.yaml` 现有的 `rag` 段内，按下方层级更新对应字段。保留未列出的分块、候选数量、置信度和重排模型等字段。`api_base` 只写到 `/v1`，客户端会补上 `/embeddings`，对应 [Ollama 兼容接口](https://docs.ollama.com/api/openai-compatibility)。
+在 `config.yaml` 现有的 `rag` 段内，按下方层级更新对应字段。保留未列出的分块、候选数量和置信度等字段。`api_base` 只写到 `/v1`，客户端会补上 `/embeddings`，对应 [Ollama 兼容接口](https://docs.ollama.com/api/openai-compatibility)。
 
 ```yaml
 rag:
@@ -90,8 +90,12 @@ rag:
     timeout: 120
     retries: 1
   reranker:
-    enabled: false
+    enabled: true
+    provider: "local"
+    top_n: 12
 ```
+
+`local` 使用本地规则，无需下载重排模型。系统先完成型号筛选和置信度判断，再从达标候选中取前 12 条。对于同一来源、相同主题和相同型号匹配结果的片段，优先展示原因和处理方案，保留限制条件、规格和风险提示的原有位置。关闭重排只需将 `rag.reranker.enabled` 改为 `false` 并重启相关服务，无需重建向量库。
 
 在项目根目录验证本机连接、索引和中英文查询。
 
@@ -99,6 +103,8 @@ rag:
 .\.venv\Scripts\python.exe -X utf8 -B main.py rag-health
 .\.venv\Scripts\python.exe -X utf8 -B .\docs\examples\bge_m3_check.py verify
 ```
+
+`prepare` 仅在建库进程中关闭重排。`verify` 支持关闭重排或显式使用 `local`。每条查询的 `reranker=applied` 表示已执行重排，`skipped` 表示达标候选不足两条，`disabled` 表示已关闭。向量服务或重排发生降级时验证会失败。
 
 看到 `PASS verify` 后，再从通过验证的环境重启审核工作台和原来的轮询服务。若使用 Windows 计划任务，核对它的运行账号和环境，避免同时启动第二个轮询进程。`verify` 检查当前进程实际读取的配置，不能替代对已启动服务的验证。打开工作台的「系统设置 → 连接检测 → 检测向量服务」，核对实际模型、维度、匹配的片段数和耗时。重启电脑后，也要确认 Ollama 在轮询之前可用。
 

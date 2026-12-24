@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from email_agent.application.support_analytics import SupportAnalytics
 from email_agent.config import load_config
 from email_agent.infrastructure.database import EmailDB
+from email_agent.infrastructure.mail_scope import register_mail_scope
 from email_agent.paths import get_project_paths, resolve_from_root
 
 
@@ -25,6 +26,7 @@ class _ReportDB(EmailDB):
     def __init__(self, conn: sqlite3.Connection):
         """接收调用方的只读连接，避免导出时执行数据库初始化。"""
         self.conn = conn  # 导出期间使用的只读连接，生命周期由调用方管理
+        register_mail_scope(conn)
 
 
 def read_summary(source: Path) -> dict:

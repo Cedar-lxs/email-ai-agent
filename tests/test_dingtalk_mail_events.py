@@ -13,6 +13,7 @@ from email_agent.domain.monitoring import RuleEvaluation
 from email_agent.infrastructure.database import EmailDB
 from email_agent.infrastructure.mail_job_store import MailJobStore
 from email_agent.infrastructure.monitoring_store import MonitoringStore
+from email_agent.infrastructure.ticket_store import TicketStore
 
 
 class DingTalkMailEventsTests(unittest.TestCase):
@@ -82,6 +83,27 @@ class DingTalkMailEventsTests(unittest.TestCase):
         self.assertIsNone(monitor.collect_mail_notifications())
         monitor.disable_mail_notifications()
 
+    def test_promotions_and_facebook_do_not_emit_new_or_overdue_reminders(self):
+        self.store.enable_mail_notifications()
+        self.discover(1, "social", "draft_ready", sender="notify@facebookmail.com")
+        self.discover(2, "promo", "escalated")
+        self.discover(3, "bulk", "skipped_promotion")
+        self.discover(4, "customer", "escalated")
+        with self.db.conn as conn:
+            conn.execute(
+                "UPDATE processed_emails SET subject='展会邀请函，欢迎参观' WHERE message_id='promo'"
+            )
+            conn.execute("UPDATE processed_emails SET first_processed_at='2026-12-18 09:00:00'")
+        self.assert_counts(self.store.collect_mail_notifications(), 1, 0, 1)
+        self.now += timedelta(hours=25)
+        # 无论工作台是否已创建人工工单表，均不得将历史广告计为逾期。
+        for initialized in (False, True):
+            if initialized:
+                TicketStore(self.db)
+            with self.subTest(initialized=initialized):
+                overdue = TicketStore.overdue_since(self.db.conn, 0, self.now)
+                self.assertEqual([mail_id for mail_id, _ in overdue], ["customer"])
+
     def test_existing_subscription_upgrade_does_not_remind_for_reimported_legacy_mail(self):
         self.db.mark_processed("legacy", "old", "customer@example.org", status="escalated")
         self.store.enable_mail_notifications()
@@ -99,8 +121,6 @@ class DingTalkMailEventsTests(unittest.TestCase):
         self.assertIsNone(upgraded.collect_mail_notifications())
 
     def test_overdue_is_counted_once_per_follow_up_and_never_for_old_mail(self):
-        from email_agent.infrastructure.ticket_store import TicketStore
-
         tickets = TicketStore(self.db, clock=lambda: self.now)
         self.discover(1, "old", "escalated")
         self.store.enable_mail_notifications()
@@ -205,6 +225,9 @@ class DingTalkMailEventsTests(unittest.TestCase):
         self.job_status(3, "duplicate")
         self.discover(4, "expired", "escalated")
         self.job_status(4, "skipped_stale")
+        self.discover(5, "facebook", "escalated", sender="news@facebookmail.com")
+        self.discover(6, "ad", "pending")
+        self.job_status(6, "skipped_promotion")
         self.assertIsNone(self.store.collect_mail_notifications())
 
     def test_replied_rejected_or_delivering_mail_never_needs_review(self):

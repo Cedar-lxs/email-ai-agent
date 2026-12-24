@@ -9,6 +9,7 @@ from email_agent.domain.support_types import SUPPORT_TYPES, TECHNICAL_TYPES, nor
 _REASONS = {
     "recipient_unverified": "收件地址待核实",
     "business_or_high_risk": "业务或风险需核实",
+    "filter_restored": "从过滤箱恢复",
     "translation_failed": "翻译失败",
     "missing_knowledge": "知识不足",
     "reply_generation_failed": "回复生成失败",
@@ -64,7 +65,12 @@ class SupportAnalytics:
         counts = Counter()
         excluded = fallback_dates = unknown_dates = 0
         for row in self.db.support_overview():
-            if row["is_self"] or row["status"] in {"skipped_self", "duplicate", "skipped_stale"}:
+            if (
+                row["is_self"]
+                or row["is_excluded"]
+                or row["status"]
+                in {"skipped_self", "duplicate", "skipped_stale", "skipped_promotion"}
+            ):
                 excluded += 1
                 continue
             day = _date(row["received_at"])

@@ -109,6 +109,37 @@ class MailWorkerTests(unittest.IsolatedAsyncioTestCase):
             ["old-job"],
         )
 
+    async def test_old_facebook_mail_is_not_marked_seen_by_the_stale_mail_policy(self):
+        raw = RAW_EMAIL.replace(b"customer@example.com", b"notify@facebookmail.com")
+        raw = raw.replace(b"Tue, 22 Sep 2026", b"Sat, 22 Aug 2026")
+        self._discover_raw("old-social", raw)
+        handler = AsyncMock()
+
+        results = await self.worker.run_available(handler)
+
+        handler.assert_not_awaited()
+        self.assertEqual(results[0].status, JobStatus.SKIPPED_PROMOTION)
+        self.assertEqual(self.store.jobs_ready_to_mark_seen(), [])
+
+    async def test_custom_block_records_only_filter_summary_before_business_handling(self):
+        """黑名单跳过业务入口，过滤摘要和队列状态在同一次提交中生效。"""
+        from types import SimpleNamespace
+
+        from email_agent.infrastructure.mail_filter_store import MailFilterStore
+
+        filters = MailFilterStore(SimpleNamespace(db=self.db))
+        filters.add_rule("block", "customer@example.com", "admin")
+        self._discover_raw("filtered")
+        handler = AsyncMock(return_value=JobStatus.DRAFT_READY)
+        results = await self.worker.run_available(handler)
+        handler.assert_not_awaited()
+        self.assertEqual(results[0].status, JobStatus.SKIPPED_PROMOTION)
+        row = self.db.conn.execute(
+            "SELECT sender,subject,reason FROM mail_filter_records WHERE job_id='filtered'"
+        ).fetchone()
+        self.assertEqual(tuple(row), ("customer@example.com", "Port down", "blocked_sender"))
+        self.assertEqual(self.store.jobs_ready_to_mark_seen(), [])
+
     async def test_worker_processes_mail_exactly_on_lookback_boundary(self):
         boundary_raw = RAW_EMAIL.replace(
             b"Tue, 22 Sep 2026 10:00:00 +0800",
@@ -121,6 +152,20 @@ class MailWorkerTests(unittest.IsolatedAsyncioTestCase):
 
         handler.assert_awaited_once()
         self.assertEqual(results[0].status, JobStatus.DRAFT_READY)
+
+    async def test_filtered_mail_finishes_without_seen_sync_or_retry(self):
+        stored = self._discover_raw("promotion")
+        handler = AsyncMock(return_value=JobStatus.SKIPPED_PROMOTION)
+
+        results = await self.worker.run_available(handler)
+
+        self.assertEqual(results[0].status, "skipped_promotion")
+        self.assertEqual(self.store.jobs_ready_to_mark_seen(), [])
+        self.assertEqual(self.spool.read(stored.path), RAW_EMAIL)
+        self.clock.advance(days=1)
+        self.store.recover_expired()
+        self.assertEqual(await self.worker.run_available(handler), [])
+        handler.assert_awaited_once()
 
     async def test_worker_processes_mail_with_unparseable_date(self):
         malformed_raw = RAW_EMAIL.replace(

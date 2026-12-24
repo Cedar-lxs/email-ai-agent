@@ -7,6 +7,8 @@ from pathlib import Path
 
 from email_agent.domain.mail_routing import requires_manual_review
 from email_agent.domain.models import MultimodalObservation, ParsedEmail, RetrievalQuery
+from email_agent.domain.product_apps import SWITCH_APP, identify_app, matches_app_source
+from email_agent.domain.registration_delivery import concerns_registration_delivery
 from email_agent.domain.repositories import KnowledgeContextFormatter, KnowledgeRetriever
 from email_agent.domain.web_query import public_search_text
 from email_agent.infrastructure.attachment_storage import StoredAttachment
@@ -147,11 +149,17 @@ class MailRetrieval:
                     "degraded_reason": "邮件与图片中的型号不一致，已跳过检索，请核对设备型号和硬件版本。",
                 },
             )
-        # 原文和译文一起提取型号，避免翻译时遗漏或改写产品标识。
-        base_text = (
-            f"{email.subject}\n{email.body_text}\n{translated['subject']}\n"
-            f"{translated['body']}\n{' '.join(translated['keywords'])}"
+        # 译文有时会遗漏 IOT。产品线只能由本次原文决定，保留客户实际打开的应用。
+        app = identify_app(f"{email.subject}\n{email.body_text}")
+        # 注册验证邮件的问题只能参考同一主题，不能以摄像头配网、登录或产品规格替代。
+        registration = bool(app.mentioned) and concerns_registration_delivery(
+            f"{email.subject}\n{email.body_text}"
         )
+        target = app.target if app.relevant else ""
+        # 应用类问题仅按原文、设备标签和附件提取型号，避免错误译文引入另一产品的参数。
+        base_text = f"{email.subject}\n{email.body_text}"
+        if not app.relevant:
+            base_text += f"\n{translated['subject']}\n{translated['body']}\n{' '.join(translated['keywords'])}"
         visual_ids = _visual_ids(observation)
         local_ids = list(
             dict.fromkeys(
@@ -159,11 +167,25 @@ class MailRetrieval:
             )
         )
         records = self.product_index.find(local_ids) if self.product_index else []
-        product_context = format_product_context(records)
+        matched = [
+            record
+            for record in records
+            if matches_app_source(
+                target, record.source, record.section, f"{record.model} {record.family}"
+            )
+        ]
+        mismatched = len(matched) != len(records)
+        records = matched
+        product_context = "" if registration else format_product_context(records)
         # 图片识别与产品资料冲突时，保留检索依据并将冲突交给自动发送规则处理。
         conflicts = detect_product_conflicts(records, observation)
+        if app.needs_confirmation or mismatched:
+            conflicts.append("app_confirmation")
+        terms = app.keywords(translated["keywords"]) if app.relevant else translated["keywords"]
+        if target == SWITCH_APP:
+            terms = [*terms, "云网管交换机"]
         keywords = tuple(
-            translated["keywords"]
+            terms
             + _visual_terms(observation)
             + _attachment_terms(attachments)
             + _product_terms(records)
@@ -176,14 +198,31 @@ class MailRetrieval:
             intent=intent,
             keywords=keywords,
             identifiers=tuple(local_ids),
+            product_app=target,
         )
         results = self.retriever.retrieve(local_query, self.top_k)
         # 先按 top_k 召回候选，再按置信度筛选。后续是否联网只看通过筛选的片段数。
-        hits = [hit for hit in results if hit.score >= self.min_confidence]
+        hits = [
+            hit
+            for hit in results
+            if hit.score >= self.min_confidence
+            and matches_app_source(target, hit.source, hit.section, hit.content)
+            and (
+                not registration or concerns_registration_delivery(f"{hit.section}\n{hit.content}")
+            )
+        ]
+        # 仅名称归属或用错应用时可以依靠公司规则澄清，不把它当作另一个技术命中。
+        app_guidance = ""
+        if not registration and (app.asks_choice or (app.mentioned and app.needs_confirmation)):
+            app_guidance = app.instruction()
+            if not hits and "app_confirmation" not in conflicts:
+                conflicts.append("app_confirmation")
         # 外搜仅从邮件、译文及图片型号提取公开词，排除附件、OCR 和产品库补充的字段。
         public_text = ""
-        if not hits and not requires_manual_review(
-            f"{translated['subject']}\n{translated['body']}"
+        if (
+            not hits
+            and not app.relevant
+            and not requires_manual_review(f"{translated['subject']}\n{translated['body']}")
         ):
             public_text = public_search_text(
                 translated["subject"],
@@ -200,15 +239,43 @@ class MailRetrieval:
                 "mode": "lexical",
                 "query": local_query.combined_text,
                 "hits": [
-                    {"source": hit.source, "section": hit.section, "score": hit.score}
+                    {
+                        "source": hit.source,
+                        "section": hit.section,
+                        "score": hit.score,
+                        "chunk_id": hit.metadata.get("chunk_id"),
+                    }
                     for hit in hits
                 ],
             },
         )
+        if app.relevant:
+            # 过滤后的展示记录与送入模型的依据一致，保留原始片段编号和排序得分。
+            accepted = {(hit.source, hit.section, hit.metadata.get("chunk_id")) for hit in hits}
+            trace = {
+                **trace,
+                "hits": [
+                    entry
+                    for entry in trace.get("hits", [])
+                    if (entry.get("source"), entry.get("section"), entry.get("chunk_id"))
+                    in accepted
+                ],
+                "product_app": {
+                    "target": app.target,  # 本轮目标设备对应的应用
+                    "mentioned": list(app.mentioned),  # 客户原文涉及的应用
+                    "needs_confirmation": "app_confirmation" in conflicts,  # 设备或应用仍需核对
+                },
+            }
+            if registration:
+                trace["registration_delivery"] = (
+                    True  # 仅命中直接的注册验证码送达资料时才有技术依据
+                )
         # 产品资料可以补充回复依据，但不计入知识库片段的命中数。
         return MailEvidence(
             knowledge="\n\n".join(
-                filter(None, (KnowledgeContextFormatter.format(hits), product_context))
+                filter(
+                    None, (KnowledgeContextFormatter.format(hits), product_context, app_guidance)
+                )
             ),
             hit_count=len(hits),
             min_confidence=self.min_confidence,

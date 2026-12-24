@@ -87,4 +87,6 @@ def update_ticket():
         return jsonify({"error": "工单不存在或已退出人工处理流程"}), 404
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+    if payload["action"] == "resolve":
+        current_app.extensions["services"].capture_faq(message_id, request.current_auth.username)
     return jsonify(result)

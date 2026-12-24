@@ -235,14 +235,14 @@ class MailSenderTransportTests(unittest.TestCase):
     def test_build_reply_message_sets_persisted_id_and_normalizes_terms(self):
         message = self.sender.build_reply_message(
             "customer@example.com",
-            "Question",
+            "Switch GS108",
             "Use the WeChat Mini Program.",
             "inbound@example.com",
             "<fixed@example.com>",
         )
         self.assertEqual(message["Message-ID"], "<fixed@example.com>")
         body = message.get_payload(decode=True).decode(message.get_content_charset())
-        self.assertIn("Amitres APP", body)
+        self.assertIn("Amitres IOT APP", body)
 
     def test_connect_failure_is_safe_and_does_not_cross_send_boundary(self):
         boundary = Mock()

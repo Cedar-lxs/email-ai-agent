@@ -1,0 +1,68 @@
+<!-- email-ai-agent:structured-knowledge:v1 eyJxdWVzdGlvbl9pZCI6IlRST0JMRVNIT09USU5HLTAwMSIsInRpdGxlIjoi5Lqk5o2i5py6L-aRhOWDj-WktOazqOWGjOi0puWPt-aUtuS4jeWIsOmqjOivgeeggSIsImNhdGVnb3J5Ijoi5pWF6Zqc5o6S5p-lIiwicHJvZHVjdF90eXBlIjoi5LqR572R566h5Lqk5o2i5py6L1dJRknmkYTlg4_lpLQiLCJzdGFuZGFyZF9xdWVzdGlvbiI6IuaCqOWlve-8jOW-iOaKseatieS4uuaCqOW4puadpeW-l-S4jeS-v-OAglxuMS4g6aaW5YWI6K-35qOA5p-l5LiL5oKo55qE6YKu566x6YeM5b6X5Z6D5Zy-6YKu5Lu26YeM6Z2i5piv5ZCm5pyJ6aqM6K-B56CBXG4yLiDlhbbmrKHlpoLmnpzov5jmmK_msqHmlLbliLDvvIzor7flho3lsJ3or5XkuIDmrKHjgIJcbuWmguaenOi_mOaYr-S4jeihjO-8jOivt-aPkOS-m-S4i-aCqOeahOi0puWPt--8jOWvhueggeS4jemcgOimge-8jOivt-S_neeuoeWlveaCqOWlveaCqOW-l-WvhueggeOAguaIkeS7rOS8muWNj-WKqeS4uuaCqOazqOWGjO-8jOWcqOazqOWGjOWujOaIkOWQjuesrOS4gOaXtumXtOWPkemAgee7meaCqCIsImtleXdvcmRzIjoi5rOo5YaM77yM6aqM6K-B56CB77yM5pS25LiN5Yiw6aqM6K-B56CB77yM5peg5rOV5rOo5YaMIiwicmlzayI6IuWPqumcgOimgeazqOWGjOW-l-i0puWPt-S_oeaBr--8jOWuouaIt-ivt-WLv-WPkemAgeWvhueggSIsImVuZ2xpc2hfcmVwbHkiOiJIZWxsbywgd2UgYXJlIHNvcnJ5IGZvciB0aGUgaW5jb252ZW5pZW5jZSBjYXVzZWQuXG4xLiBGaXJzdCwgcGxlYXNlIGNoZWNrIHRoZSBzcGFtIGZvbGRlciBpbiB5b3VyIGVtYWlsIGZvciB0aGUgdmVyaWZpY2F0aW9uIGNvZGUuXG4yLiBJZiB5b3Ugc3RpbGwgY2Fubm90IHJlY2VpdmUgaXQsIHBsZWFzZSB0cnkgYWdhaW4uXG5JZiB0aGUgaXNzdWUgcGVyc2lzdHMsIHBsZWFzZSBwcm92aWRlIHlvdXIgYWNjb3VudC4gVGhlcmUgaXMgbm8gbmVlZCB0byBzaGFyZSB5b3VyIHBhc3N3b3JkOyBwbGVhc2Uga2VlcCB5b3VyIHBhc3N3b3JkIHNhZmUuIFdlIHdpbGwgYXNzaXN0IHlvdSB3aXRoIHRoZSByZWdpc3RyYXRpb24gYW5kIHNlbmQgeW91IHRoZSBpbmZvcm1hdGlvbiBpbW1lZGlhdGVseSBvbmNlIGl0IGlzIGNvbXBsZXRlZC4iLCJhcHBsaWNhYmxlX21vZGVscyI6WyLpgJrnlKgiXSwiZXhjbHVkZWRfbW9kZWxzIjpbXSwiZW5nbGlzaF9leHByZXNzaW9ucyI6WyJDYW5ub3QgcmVjZWl2ZSB0aGUgdmVyaWZpY2F0aW9uIGNvZGUgd2hlbiByZWdpc3RlcmluZyBhIG5ldyBhY2NvdW50IiwiSSBjYW4ndCBmaW5kIHRoZSB2ZXJpZmljYXRpb24gY29kZSBpbiBteSBlbWFpbC4iLCJVbmFibGUgdG8gcmVnaXN0ZXIgYW4gYWNjb3VudCJdLCJjaGluZXNlX2V4cHJlc3Npb25zIjpbIui0puWPt-azqOWGjOaUtuS4jeWIsOmqjOivgeeggSIsIumCrueusemHjOaJvuS4jeWIsOazqOWGjOmqjOivgeeggSIsIuS4jeiDveazqOWGjOi0puWPtyJdLCJjb25kaXRpb25zIjpbIuazqOWGjOi0puWPt-aUtuS4jeWIsOmqjOivgeeggSJdLCJjYXVzZXMiOltdLCJnZW5lcmFsX3N0ZXBzIjpbXSwicmVxdWlyZWRfaW5mb3JtYXRpb24iOltdLCJlc2NhbGF0aW9uX2NvbmRpdGlvbnMiOltdLCJyZXBseV9yZXN0cmljdGlvbnMiOltdLCJtb2RlbF9zb2x1dGlvbnMiOltdLCJzb3VyY2UiOnsibmFtZSI6IiIsInZlcnNpb24iOiIyMDI2LjEyLjI0IiwibWFpbnRhaW5lciI6IkNlZGFyIn19 -->
+
+# TROBLESHOOTING-001 交换机/摄像头注册账号收不到验证码
+
+## 问题编号
+
+TROBLESHOOTING-001
+
+## 问题标题
+
+交换机/摄像头注册账号收不到验证码
+
+## 问题分类
+
+故障排查
+
+## 适用产品类型
+
+云网管交换机/WIFI摄像头
+
+## 适用型号
+
+- 通用
+
+## 客户常见英文表达
+
+- Cannot receive the verification code when registering a new account
+- I can't find the verification code in my email.
+- Unable to register an account
+
+## 客户常见中文表达
+
+- 账号注册收不到验证码
+- 邮箱里找不到注册验证码
+- 不能注册账号
+
+## 中文标准问题
+
+您好，很抱歉为您带来得不便。
+1. 首先请检查下您的邮箱里得垃圾邮件里面是否有验证码
+2. 其次如果还是没收到，请再尝试一次。
+如果还是不行，请提供下您的账号，密码不需要，请保管好您好您得密码。我们会协助为您注册，在注册完成后第一时间发送给您
+
+## 检索关键词
+
+注册，验证码，收不到验证码，无法注册
+
+## 故障判断条件
+
+- 注册账号收不到验证码
+
+## 操作风险
+
+只需要注册得账号信息，客户请勿发送密码
+
+## 标准英文回复参考
+
+Hello, we are sorry for the inconvenience caused.
+1. First, please check the spam folder in your email for the verification code.
+2. If you still cannot receive it, please try again.
+If the issue persists, please provide your account. There is no need to share your password; please keep your password safe. We will assist you with the registration and send you the information immediately once it is completed.
+
+Technical Support
+
+## 知识来源
+
+- 版本或日期：2026.12.24
+- 维护人：Cedar

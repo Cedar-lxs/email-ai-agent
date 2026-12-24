@@ -2,10 +2,46 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   getDecisionSummary,
+  getProductAppSummary,
   formatMailTime,
   getStatusLabel,
   getStatusType
 } from '../src/utils/mailDisplay.js'
+
+test('只按完整应用名标注设备，旧邮件没有应用记录时隐藏该行', () => {
+  assert.equal(getProductAppSummary(undefined), null)
+  assert.equal(getProductAppSummary({}), null)
+  for (const [name, device] of [
+    ['Amitres IOT', '交换机'],
+    ['Amitres', '摄像头']
+  ]) {
+    const app = getProductAppSummary({ target: name, mentioned: [name], needs_confirmation: false })
+    assert.deepEqual(app, {
+      label: name + '（' + device + '）',
+      mentioned: '',
+      needsConfirmation: false
+    })
+  }
+})
+
+test('应用冲突时单列来信提及的名称，设备不明时保留确认提示', () => {
+  const conflict = getProductAppSummary({
+    target: 'Amitres IOT',
+    mentioned: ['Amitres'],
+    needs_confirmation: true
+  })
+  assert.equal(conflict.label, 'Amitres IOT（交换机）')
+  assert.equal(conflict.mentioned, 'Amitres')
+  assert.equal(conflict.needsConfirmation, true)
+  const unclear = getProductAppSummary({ target: '', mentioned: ['Amitres', 'Amitres IOT'] })
+  assert.equal(unclear.label, '')
+  assert.equal(unclear.mentioned, 'Amitres、Amitres IOT')
+  assert.equal(unclear.needsConfirmation, true)
+  assert.deepEqual(
+    getDecisionSummary({ blocking_reasons: ['app_confirmation'] }, 'draft_ready').reasons,
+    ['需核对设备与应用']
+  )
+})
 
 test('邮件列表和详情使用统一的审核状态', () => {
   assert.equal(getStatusLabel('prepared'), '准备发送')
@@ -15,6 +51,21 @@ test('邮件列表和详情使用统一的审核状态', () => {
   assert.equal(getStatusType('draft_ready'), 'warning')
   assert.equal(getStatusLabel('replied'), '已发送')
   assert.equal(getStatusType('replied'), 'success')
+})
+
+test('重新起草展示实际审核状态，保留首次转人工原因', () => {
+  const original = {
+    action: 'escalated',
+    blocking_reasons: ['filter_restored'],
+    manual_draft: { actor: 'admin' }
+  }
+  assert.deepEqual(getDecisionSummary(original, 'draft_ready'), {
+    action: 'draft_ready',
+    reasons: ['从过滤箱恢复']
+  })
+  assert.equal(getDecisionSummary(original, 'replied').action, 'replied')
+  assert.equal(getDecisionSummary(original, 'rejected').action, 'rejected')
+  assert.equal(original.action, 'escalated')
 })
 
 test('后端新增状态时保留原值', () => {

@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from email_agent.application.alert_engine import AlertEngine
@@ -22,10 +22,16 @@ from email_agent.application.mail_ingestion import MailIngestionService
 from email_agent.application.mail_retrieval import MailEvidence, MailRetrieval
 from email_agent.application.mail_worker import MailJobWorker
 from email_agent.application.monitoring_service import MonitoringService
+from email_agent.application.reply_review import DraftReview
 from email_agent.application.review_service import ReviewService
 from email_agent.config import load_config
 from email_agent.domain.mail_jobs import DeliveryCancelledError, JobStatus, current_job_lease
-from email_agent.domain.mail_routing import reply_requires_manual_review, requires_manual_review
+from email_agent.domain.mail_routing import (
+    current_request_body,
+    reply_requires_manual_review,
+    requires_direct_handoff,
+    requires_manual_review,
+)
 from email_agent.domain.models import RetrievalQuery
 from email_agent.domain.web_query import public_search_text
 from email_agent.infrastructure.attachment_storage import (
@@ -37,6 +43,7 @@ from email_agent.infrastructure.dingtalk import DingTalkNotifier
 from email_agent.infrastructure.knowledge.factory import create_retriever
 from email_agent.infrastructure.llm import AIProcessor
 from email_agent.infrastructure.mail_fetcher import MailFetcher
+from email_agent.infrastructure.mail_filter_store import filter_reason
 from email_agent.infrastructure.mail_job_store import MailJobStore
 from email_agent.infrastructure.mail_sender import MailSender, SmtpOutcome
 from email_agent.infrastructure.media_storage import MediaStorage
@@ -46,7 +53,7 @@ from email_agent.infrastructure.product_index import (
     ProductIndex,
 )
 from email_agent.infrastructure.raw_mail_spool import RawMailSpool
-from email_agent.infrastructure.web_search import BochaWebSearchClient
+from email_agent.infrastructure.web_search import TavilyWebSearchClient
 from email_agent.infrastructure.windows_tasks import WindowsTaskManager
 from email_agent.logger import get_logger, setup_logger
 from email_agent.paths import get_project_paths, resolve_from_root
@@ -105,7 +112,7 @@ class EmailAgent:
         # 待审核回复的本地文件目录。
         self.draft_dir = str(draft_path)
         # 本地知识不足时可用的公开技术资料搜索客户端。
-        self.web_search = BochaWebSearchClient(self.config.get("web_search", {}))
+        self.web_search = TavilyWebSearchClient(self.config.get("web_search", {}))
         # 允许外搜的意图及引用搜索结果后的自动发信限制。
         self.web_search_config = self.config.get("web_search", {})
         # 图片、视频及衍生关键帧的存放根目录。
@@ -326,6 +333,10 @@ class EmailAgent:
 
     async def process_job_email_async(self, email, job_id: str) -> JobStatus:
         """复用已完成的业务结果，或处理邮件并将落库状态映射为队列状态。"""
+        # 平台通知常带有与发件人不同的回复地址，须在建单和地址核对之前排除。
+        # 队列入口已在同次领取中判断过规则。直接调用此方法时仍需独立检查。
+        if current_job_lease.get() is None and filter_reason(self.db.conn, email):
+            return JobStatus.SKIPPED_PROMOTION
         # 进程可能在业务结果落库后、任务完成前退出。重跑时复用结果，避免重复回复。
         existing = self.db.get_email(email.message_id)
         if existing and existing["status"] in {
@@ -416,7 +427,9 @@ class EmailAgent:
     async def _process_email_async(self, email, job_id: str = "") -> bool:
         """异步完成分流、起草与投递决策，返回成功也可能表示已转人工或生成草稿。"""
         self._check_processing_lease(job_id)
-        if self._hold_ambiguous_address(email):
+        if (not job_id and filter_reason(self.db.conn, email)) or self._hold_ambiguous_address(
+            email
+        ):
             return True
         if email.sender.lower() == self.config["mail"]["account"].lower():
             self.db.mark_processed(
@@ -438,9 +451,10 @@ class EmailAgent:
             self.logger.info(f"邮件已处理过: {email.message_id}")
             return True
 
-        # 异步意图分析
+        # 本次诉求用于分类和检索，完整原文用于留档、分流与最终发送风险复核。
+        current_body = current_request_body(email.body_text)
         intent = await self._retry_async(
-            lambda: self.ai.analyze_intent_async(email.subject, email.body_text),
+            lambda: self.ai.analyze_intent_async(email.subject, current_body),
             "AI 意图分析",
             health_operation="intent",
         )
@@ -516,7 +530,7 @@ class EmailAgent:
         # 异步翻译
         try:
             translated = await self._retry_async(
-                lambda: self.ai.translate_for_retrieval_async(email.subject, email.body_text),
+                lambda: self.ai.translate_for_retrieval_async(email.subject, current_body),
                 "客户邮件中文翻译",
                 health_operation="translation",
             )
@@ -536,7 +550,7 @@ class EmailAgent:
             return True
 
         evidence = self._retrieve_evidence(
-            email,
+            replace(email, body_text=current_body),
             intent,
             translated,
             multimodal_observation,
@@ -550,6 +564,7 @@ class EmailAgent:
             web_context, web_trace = await self._search_web_context_async(evidence.web_query)
             if web_context:
                 knowledge = web_context
+                evidence = replace(evidence, knowledge=web_context, trace=web_trace)
                 used_web_search = True
                 self.db.save_retrieval_trace(email.message_id, web_trace)
         if not knowledge:
@@ -572,6 +587,7 @@ class EmailAgent:
             return True
 
         # 回复链只包含当前问题的历史往来，当前正文已作为独立参数传给模型。
+        review = DraftReview.prepare(self, email, intent, evidence, external=used_web_search)
         history = "\n".join(
             f"[{row['role']}]: {row['content'][:500]}" for row in self.db.get_reply_history(email)
         )
@@ -581,10 +597,10 @@ class EmailAgent:
             reply = await self._retry_async(
                 lambda: self.ai.generate_reply_async(
                     email.subject,
-                    email.body_text,
+                    current_body,
                     intent,
                     knowledge,
-                    history=history,
+                    history=review.with_hints(history),
                     multimodal_context="\n".join(
                         filter(None, (multimodal_context, evidence.product_context))
                     ),
@@ -612,9 +628,13 @@ class EmailAgent:
 
         self._check_processing_lease(job_id)
         # 意图白名单只做初筛。模式、证据来源和附件异常共同决定直接发送还是保存草稿。
+        evidence, review_blocks = await asyncio.to_thread(review.verify, self.ai, reply)
+        self._check_processing_lease(job_id)
+        self.db.save_retrieval_trace(email.message_id, evidence.trace)
         allowed = intent.intent in self.config["workflow"]["auto_reply_types"]
         review_required = reply_requires_manual_review(
             intent,
+            f"{email.subject}\n{email.body_text}",
             reply,
             translated["subject"],
             translated["body"],
@@ -630,6 +650,7 @@ class EmailAgent:
             attachment_errors,
             evidence.product_conflicts,
             review_required=review_required,
+            review_blocks=review_blocks,
         )
         if can_auto_send:
             delivery_id = self.delivery.prepare_reply(
@@ -676,7 +697,7 @@ class EmailAgent:
                 email.message_id,
                 "replied",
                 reply,
-                notes="使用博查行业通用参考自动发送" if used_web_search else "",
+                notes="使用 Tavily 行业通用参考自动发送" if used_web_search else "",
                 delivery_id=delivery_id,
             )
             # 投递确认事务已保存实际发出的正文，草稿及未确认投递不写客服历史。
@@ -706,6 +727,7 @@ class EmailAgent:
                 attachment_errors,
                 evidence.product_conflicts,
                 review_required=review_required,
+                review_blocks=review_blocks,
             ),
         )
         self.db.update_status(
@@ -713,7 +735,7 @@ class EmailAgent:
             "draft_ready",
             reply,
             path,
-            notes="使用博查行业通用参考生成草稿" if used_web_search else "",
+            notes="使用 Tavily 行业通用参考生成草稿" if used_web_search else "",
         )
         _safe_print(f"待审核草稿已保存: {path}")
         self.logger.info(f"邮件 {email.message_id} 草稿已生成: {path}")
@@ -722,7 +744,7 @@ class EmailAgent:
     def _process_email(self, email) -> bool:
         """兼容同步调用，按同一审核策略处理单封邮件并保存结果。"""
         self.logger.info(f"开始同步处理邮件: {email.message_id}")
-        if self._hold_ambiguous_address(email):
+        if filter_reason(self.db.conn, email) or self._hold_ambiguous_address(email):
             return True
         if email.sender.lower() == self.config["mail"]["account"].lower():
             self.db.mark_processed(
@@ -743,8 +765,10 @@ class EmailAgent:
             self.logger.info(f"邮件已处理过: {email.message_id}")
             return True
 
+        # 同步入口也只向模型传递本次提问，投递前再对整封邮件检查风险。
+        current_body = current_request_body(email.body_text)
         intent = self._retry(
-            lambda: self.ai.analyze_intent(email.subject, email.body_text),
+            lambda: self.ai.analyze_intent(email.subject, current_body),
             "AI 意图分析",
             health_operation="intent",
         )
@@ -805,7 +829,7 @@ class EmailAgent:
 
         try:
             translated = self._retry(
-                lambda: self.ai.translate_for_retrieval(email.subject, email.body_text),
+                lambda: self.ai.translate_for_retrieval(email.subject, current_body),
                 "客户邮件中文翻译",
                 health_operation="translation",
             )
@@ -825,7 +849,7 @@ class EmailAgent:
             return True
 
         evidence = self._retrieve_evidence(
-            email,
+            replace(email, body_text=current_body),
             intent,
             translated,
             multimodal_observation,
@@ -838,6 +862,7 @@ class EmailAgent:
             web_context, web_trace = self._search_web_context(evidence.web_query)
             if web_context:
                 knowledge = web_context
+                evidence = replace(evidence, knowledge=web_context, trace=web_trace)
                 used_web_search = True
                 self.db.save_retrieval_trace(email.message_id, web_trace)
         if not knowledge:
@@ -858,6 +883,7 @@ class EmailAgent:
             _safe_print("没有足够知识依据或通用参考，已转人工处理")
             self.logger.info(f"邮件 {email.message_id} 无足够知识依据，已转人工")
             return True
+        review = DraftReview.prepare(self, email, intent, evidence, external=used_web_search)
         history = "\n".join(
             f"[{row['role']}]: {row['content'][:500]}" for row in self.db.get_reply_history(email)
         )
@@ -865,10 +891,10 @@ class EmailAgent:
             reply = self._retry(
                 lambda: self.ai.generate_reply(
                     email.subject,
-                    email.body_text,
+                    current_body,
                     intent,
                     knowledge,
-                    history=history,
+                    history=review.with_hints(history),
                     multimodal_context="\n".join(
                         filter(None, (multimodal_context, evidence.product_context))
                     ),
@@ -894,9 +920,12 @@ class EmailAgent:
             self.logger.warning(f"邮件 {email.message_id} 回复生成失败，已转人工: {exc}")
             return True
 
+        evidence, review_blocks = review.verify(self.ai, reply)
+        self.db.save_retrieval_trace(email.message_id, evidence.trace)
         allowed = intent.intent in self.config["workflow"]["auto_reply_types"]
         review_required = reply_requires_manual_review(
             intent,
+            f"{email.subject}\n{email.body_text}",
             reply,
             translated["subject"],
             translated["body"],
@@ -912,6 +941,7 @@ class EmailAgent:
             attachment_errors,
             evidence.product_conflicts,
             review_required=review_required,
+            review_blocks=review_blocks,
         )
         if can_auto_send:
             # 同步入口没有队列任务 ID，仍需通过投递记录拦截同一来信的重复发送。
@@ -958,7 +988,7 @@ class EmailAgent:
                 email.message_id,
                 "replied",
                 reply,
-                notes="使用博查行业通用参考自动发送" if used_web_search else "",
+                notes="使用 Tavily 行业通用参考自动发送" if used_web_search else "",
                 delivery_id=delivery_id,
             )
             _safe_print(f"自动回复已发送，主题: {self.sender.build_reply_subject(email.subject)}")
@@ -987,6 +1017,7 @@ class EmailAgent:
                 attachment_errors,
                 evidence.product_conflicts,
                 review_required=review_required,
+                review_blocks=review_blocks,
             ),
         )
         self.db.update_status(
@@ -994,14 +1025,22 @@ class EmailAgent:
             "draft_ready",
             reply,
             path,
-            notes="使用博查行业通用参考生成草稿" if used_web_search else "",
+            notes="使用 Tavily 行业通用参考生成草稿" if used_web_search else "",
         )
         _safe_print(f"待审核草稿已保存: {path}")
         self.logger.info(f"邮件 {email.message_id} 草稿已生成: {path}")
         return True
 
     def _retrieve_evidence(
-        self, email, intent, translated, observation, attachments, attachment_context
+        self,
+        email,
+        intent,
+        translated,
+        observation,
+        attachments,
+        attachment_context,
+        *,
+        save_trace: bool = True,
     ) -> MailEvidence:
         """刷新本地知识和产品索引并保存检索记录，检索期间资料变化时要求重试。"""
         # Web 管理端与常驻收件进程各自持有检索器。产品记录必须跟随本轮本地索引。
@@ -1029,7 +1068,9 @@ class EmailAgent:
         if refresh and not current.is_current():
             raise RuntimeError("检索期间知识资料已更新，请重试以读取同一版本")
         self.logger.info(f"知识检索完成: 找到 {evidence.hit_count} 条符合阈值的知识")
-        self.db.save_retrieval_trace(email.message_id, evidence.trace)
+        # 人工起草先在内存中生成结果，审核版本复查通过后再与草稿一起落库。
+        if save_trace:
+            self.db.save_retrieval_trace(email.message_id, evidence.trace)
         return evidence
 
     def _record_failure(self, email, exc):
@@ -1121,6 +1162,7 @@ class EmailAgent:
         product_conflicts: list[str] | None = None,
         *,
         review_required: bool = False,
+        review_blocks: list[str] | None = None,  # 复核未通过、结果缺失或参考了历史案例
     ) -> list[str]:
         """汇总业务风险、检索来源、媒体附件和产品冲突导致的自动发信限制。"""
         # 发送决策与审核页共用同一组检查，避免页面遗漏实际阻断原因。
@@ -1139,6 +1181,8 @@ class EmailAgent:
             reasons.append("attachment_processing_error")
         if product_conflicts:
             reasons.extend(product_conflicts)
+        if review_blocks:
+            reasons.extend(review_blocks)
         return reasons
 
     def _health_success(self, component, operation, *, provider="", metadata=None):
@@ -1240,31 +1284,22 @@ class EmailAgent:
     def _search_web_context(self, query: RetrievalQuery) -> tuple[str, dict]:
         """筛选与问题相关的外部参考并返回检索记录，无可用结果时正文为空。"""
         search_query = self._web_search_query(query)
+        trace = {
+            "mode": "web_search_fallback",
+            "provider": TavilyWebSearchClient.PROVIDER,
+            "query": search_query,
+            "hits": [],
+        }
         if not search_query:
-            return "", {
-                "mode": "web_search_fallback",
-                "query": "",
-                "degraded_reason": "没有可公开检索的技术词，已跳过外部搜索",
-                "hits": [],
-            }
+            return "", {**trace, "degraded_reason": "没有可公开检索的技术词，已跳过外部搜索"}
         try:
             results = self.web_search.search(search_query)
         except Exception:
             # 第三方异常可能回显请求内容和凭据，不写入日志或邮件审计记录。
-            self.logger.warning("博查 Web Search 请求失败")
-            return "", {
-                "mode": "web_search_fallback",
-                "query": search_query,
-                "degraded_reason": "Web Search 请求失败",
-                "hits": [],
-            }
+            self.logger.warning("Tavily Web Search 请求失败")
+            return "", {**trace, "degraded_reason": "Tavily Web Search 请求失败"}
         if not results:
-            return "", {
-                "mode": "web_search_fallback",
-                "query": search_query,
-                "degraded_reason": "Web Search 未返回可用参考",
-                "hits": [],
-            }
+            return "", {**trace, "degraded_reason": "Tavily 未返回可用参考"}
         references = []
         hits = []
         for result in results:
@@ -1284,10 +1319,9 @@ class EmailAgent:
                 }
             )
         return "\n\n---\n\n".join(references), {
-            "mode": "web_search_fallback",
-            "query": search_query,
+            **trace,
             "degraded_reason": (
-                "本地知识不足，使用博查通用技术参考" if hits else "无相关且可用的外部技术参考"
+                "本地知识不足，使用 Tavily 通用技术参考" if hits else "无相关且可用的外部技术参考"
             ),
             "hits": hits,
         }
@@ -1481,6 +1515,7 @@ class EmailAgent:
         product_conflicts: list[str] | None = None,
         *,
         review_required: bool = False,
+        review_blocks: list[str] | None = None,  # 复核未通过、结果缺失或参考了历史案例
     ) -> bool:
         """重新读取工作台模式，仅在全自动且没有阻断原因时允许自动发送。"""
         # 模型生成可能耗时较长，每封邮件做决定时都要重新检查模式。
@@ -1493,6 +1528,7 @@ class EmailAgent:
             attachment_errors,
             product_conflicts,
             review_required=review_required,
+            review_blocks=review_blocks,
         )
 
     def _normalize_intent(self, intent, message_text: str):
@@ -1501,7 +1537,7 @@ class EmailAgent:
         if intent.intent != "其他" or not (intent.summary or intent.keywords):
             return intent
         low_risk_intents = set(self.web_search_config.get("allowed_intents", []))
-        if "其他技术问题" not in low_risk_intents or requires_manual_review(message_text):
+        if "其他技术问题" not in low_risk_intents or requires_direct_handoff(message_text):
             return intent
         intent.intent = "其他技术问题"
         return intent
@@ -1517,7 +1553,7 @@ class EmailAgent:
         if intent.sentiment == "angry" or intent.urgency == "high":
             return True
         # 即便模型只识别出技术诉求，也要拦截同一封邮件中的退款、升级等请求。
-        if requires_manual_review(message_text):
+        if requires_direct_handoff(message_text):
             return True
         # 允许继续检索并生成草稿。模型的人工审核标记在自动发送前仍然生效。
         if intent.intent in self.web_search_config.get("allowed_intents", []):

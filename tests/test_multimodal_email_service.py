@@ -1,9 +1,13 @@
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
+
+import httpx
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -21,6 +25,7 @@ from email_agent.infrastructure.attachment_storage import StoredAttachment
 from email_agent.infrastructure.database import EmailDB
 from email_agent.infrastructure.mail_sender import SmtpDeliveryResult, SmtpOutcome
 from email_agent.infrastructure.product_index import ProductIndex, ProductRecord
+from email_agent.infrastructure.web_search import TavilyWebSearchClient
 
 
 class DummyRetriever:
@@ -432,7 +437,40 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-    async def test_low_risk_unknown_kb_with_visual_model_uses_bocha_and_auto_sends(self):
+    async def test_tavily_fallback_with_project_policy_requires_review_even_in_full_auto(self):
+        agent = self.agent(MultimodalObservation(), mode="full_auto")
+        agent.kb = agent.retriever = EmptyRetriever()
+        config_file = Path(__file__).resolve().parents[1] / "config.yaml"
+        agent.web_search_config = yaml.safe_load(config_file.read_text("utf-8"))["web_search"]
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "test-key"}):
+            agent.web_search = TavilyWebSearchClient(agent.web_search_config)
+        with patch("email_agent.infrastructure.web_search.httpx.post") as post:
+            post.return_value = httpx.Response(
+                200,
+                request=httpx.Request("POST", "https://api.tavily.com/search"),
+                json={
+                    "results": [
+                        {
+                            "title": "GS105 offline",
+                            "content": "Check Ethernet links and cable.",
+                            "url": "https://example.org/guide?session=private",
+                        }
+                    ]
+                },
+            )
+            self.assertTrue(await agent._process_email_async(self.email()))
+        row = self.db.get_email("m1")
+        self.assertEqual(row["status"], "draft_ready")
+        self.assertTrue(self.db.parse_decision_trace(row)["used_web_search"])
+        trace = self.db.parse_retrieval_trace(row)
+        self.assertEqual(trace["provider"], "tavily")
+        self.assertEqual(trace["hits"][0]["source"], "https://example.org/guide")
+        self.assertNotIn("customer@example.com", str(post.call_args.kwargs["json"]))
+        agent.delivery.prepare_reply.assert_not_called()
+        agent.delivery.send_prepared.assert_not_called()
+        agent.sender.send_reply.assert_not_called()
+
+    async def test_low_risk_unknown_kb_with_visual_model_uses_tavily_and_auto_sends(self):
         observation = MultimodalObservation(
             summary="Label shows GS105 unmanaged switch.",
             product_identifiers=["GS105"],
@@ -465,7 +503,7 @@ class MultimodalEmailServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(completed)
         row = self.db.get_email("m1")
         self.assertEqual(row["status"], "replied")
-        self.assertIn("使用博查行业通用参考自动发送", row["notes"])
+        self.assertIn("使用 Tavily 行业通用参考自动发送", row["notes"])
         decision_trace = self.db.parse_decision_trace(row)
         self.assertEqual(decision_trace["action"], "auto_sent")
         self.assertTrue(decision_trace["used_web_search"])

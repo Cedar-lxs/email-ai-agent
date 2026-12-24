@@ -203,12 +203,17 @@
           <el-descriptions-item label="Embedding">
             {{ settings.rag?.embedding_model || '未配置' }}
           </el-descriptions-item>
+          <el-descriptions-item label="检索重排">
+            {{ rerankerLabel }}
+          </el-descriptions-item>
+          <el-descriptions-item label="回复复核">
+            {{ settings.reply_review_enabled ? '本地规则 + AI 逐项复核' : '仅本地规则' }}
+          </el-descriptions-item>
+          <el-descriptions-item label="好评案例辅助">
+            {{ settings.case_assistance_enabled ? '已启用，引用后须人工确认' : '未启用' }}
+          </el-descriptions-item>
           <el-descriptions-item label="Web Search">
-            {{
-              settings.web_search?.enabled
-                ? `${settings.web_search.provider || '已启用'}${settings.web_search.auto_send_low_risk ? ' · 低风险可自动发送' : ' · 仅生成草稿'}`
-                : '未启用'
-            }}
+            {{ webSearchSummary }}
           </el-descriptions-item>
           <el-descriptions-item v-if="settings.web_search?.enabled" label="允许场景">
             {{ (settings.web_search.allowed_intents || []).join('、') || '—' }}
@@ -258,6 +263,14 @@ const settings = ref({
   // 可进入自动回复判断的意图类型，实际投递还受模式和风险规则限制。
   auto_reply_types: []
 })
+// 这里展示服务配置状态，打开设置页不会发起计费搜索。
+const webSearchSummary = computed(() => {
+  const search = settings.value.web_search
+  if (!search?.enabled) return '未启用'
+  const name = search.provider === 'tavily' ? 'Tavily' : search.provider || '联网搜索'
+  if (search.available === false) return `${name} · 请检查密钥和服务配置`
+  return `${name} · ${search.auto_send_low_risk ? '低风险可自动发送' : '仅生成草稿'}`
+})
 // 读取配置和保存发送模式使用各自的忙碌标记。
 const loading = ref(false)
 const savingMode = ref(false)
@@ -267,6 +280,14 @@ const testingAi = ref(false)
 const testingEmbedding = ref(false)
 // 当前向量服务健康状态和本地索引覆盖数据。
 const embedding = computed(() => settings.value.rag?.embedding_health)
+
+// 使用检索服务报告的初始化状态，模型加载失败时明确提示回退。
+const rerankerLabel = computed(() => {
+  const ranker = settings.value.rag?.reranker
+  if (!ranker || ranker.status === 'disabled') return '未启用'
+  if (ranker.status !== 'ready') return '不可用，沿用原检索顺序'
+  return ranker.provider === 'local' ? '本地规则' : '本地交叉编码器'
+})
 // 改密表单实例和提交状态，独立于其他配置操作。
 const passwordFormRef = ref(null)
 const changingPassword = ref(false)

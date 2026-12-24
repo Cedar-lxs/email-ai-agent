@@ -1,0 +1,70 @@
+<!-- email-ai-agent:structured-knowledge:v1 eyJxdWVzdGlvbl9pZCI6IkNGRy0wMDEiLCJ0aXRsZSI6IueuoeeQhuS6pOaNouacuuezu-WIl1ZMQU7phY3nva7op4TliJkiLCJjYXRlZ29yeSI6IuWuieijhemFjee9riIsInByb2R1Y3RfdHlwZSI6IueuoeeQhuWei-S6pOaNouacuiIsInN0YW5kYXJkX3F1ZXN0aW9uIjoi5oKo5aW977yM5YWI55Sf44CC5b2T5YmN5oiR5Lus55qEODAyLjFRIFZMQU7nm67liY3pmaRWSUQgMeWklu-8jOacgOWkmuaUr-aMgeiuvue9rjE15LiqVklE44CCVFJVTkvnq6_lj6PnmoTorr7nva7lj6rmlK_mjIFWSUQgMS5cbuWFt-S9k-eahOW6lOeUqOinhOWImeWmguS4i--8mlxuMS4g6aaW5YWI77yM5oKo5bqU6K-l5Zyo6Lev55Sx5Zmo6YeM6Z2i6K6-572u5aW95a-55bqU55qEVkxBTiBJROWPiuWFtuWvueW6lOeahOe9keautVxuMi4g5YW25qyh77yM5bCG6K6-572u5aW955qE6Lev55Sx5Zmo55qE56uv5Y-j77yM6L-e5o6l5Yiw5Lqk5o2i5py66K6-572u5aW955qEVFJVTkvnq6_lj6NcbjMuIOeEtuWQjuagueaNruaCqOeahOmcgOaxgu-8jOWcqOWFtuS7luerr-WPo-iuvue9rkFDQ0VTU-err-WPo-WPiuWFtuWvueW6lOeahFZMQU4gSUQiLCJrZXl3b3JkcyI6IjgwMi4xUSBWTEFOLzgwMi4xUVZMQU7orr7nva7kuI3nrKblkIjpgL7mnJ8vVkxBTuiuvue9ri84MDIuMVFWTEFOIiwicmlzayI6IuWmguaenOWvuVZMQU7nn6Xor4bkuI3mmK_lvojmuIXmpZrvvIzlu7rorq7lnKjkuJPkuJrkurrlkZjlvpfpmarlkIzkuIvov5vooYzorr7nva7jgILlkKbliJnmnoHmmJPkvJrlr7zoh7TkuqTmjaLmnLrkupHlip_og73mjonnur_vvIzkuI3og73orr_pl67nrqHnkIbpobXpnaIiLCJlbmdsaXNoX3JlcGx5IjoiSGVsbG8sIHNpci4gRm9yIG91ciA4MDIuMVEgVkxBTiwgYSBtYXhpbXVtIG9mIDE1IFZJRHMgY2FuIGJlIGNvbmZpZ3VyZWQgaW4gYWRkaXRpb24gdG8gVklEIDEuIE9ubHkgVklEIDEgaXMgc3VwcG9ydGVkIGZvciBUUlVOSyBwb3J0IGNvbmZpZ3VyYXRpb24uXG5UaGUgc3BlY2lmaWMgYXBwbGljYXRpb24gcnVsZXMgYXJlIGFzIGZvbGxvd3M6XG4xLiBGaXJzdCwgY29uZmlndXJlIHRoZSBjb3JyZXNwb25kaW5nIFZMQU4gSURzIGFuZCB0aGVpciByZXNwZWN0aXZlIG5ldHdvcmsgc2VnbWVudHMgb24gdGhlIHJvdXRlci5cbjIuIE5leHQsIGNvbm5lY3QgdGhlIGNvbmZpZ3VyZWQgcm91dGVyIHBvcnQgdG8gdGhlIFRSVU5LIHBvcnQgc2V0IG9uIHRoZSBzd2l0Y2guXG4zLiBUaGVuIGNvbmZpZ3VyZSBBQ0NFU1MgcG9ydHMgYW5kIHRoZWlyIGNvcnJlc3BvbmRpbmcgVkxBTiBJRHMgb24gb3RoZXIgcG9ydHMgYWNjb3JkaW5nIHRvIHlvdXIgcmVxdWlyZW1lbnRzLiIsImFwcGxpY2FibGVfbW9kZWxzIjpbIueuoeeQhuWei-S6pOaNouacuiJdLCJleGNsdWRlZF9tb2RlbHMiOlsi6Z2e566h55CG5Z6L5Lqk5o2i5py6Il0sImVuZ2xpc2hfZXhwcmVzc2lvbnMiOlsiSG93IHRvIGNvbmZpZ3VyZSBhIFZMQU4iLCJXaGF0IGFyZSB0aGUgcnVsZXMgZm9yIFZMQU4gY29uZmlndXJhdGlvbj8iLCJUaGUgc3dpdGNoIHN1cHBvcnRzIHRoZSA4MDIuMXEgcHJvdG9jb2wsIGJ1dCBpdHMgYWN0dWFsIG9wZXJhdGluZyBwZXJmb3JtYW5jZSBmYWlscyB0byBtZWV0IGV4cGVjdGF0aW9ucy4iXSwiY2hpbmVzZV9leHByZXNzaW9ucyI6WyLlpoLkvZXphY3nva44MDIuMVEgVkxBTiIsIjgwMi4xUSBWTEFO6K-l5aaC5L2V6YWN572uIiwi5bqU5pSv5oyBIDgwMi4xcSDljY_orq7vvIzkvYblrp7pmYXov5DooYzmlYjmnpzkuI3nrKblkIjpooTmnJ8iXSwiY29uZGl0aW9ucyI6W10sImNhdXNlcyI6W10sImdlbmVyYWxfc3RlcHMiOltdLCJyZXF1aXJlZF9pbmZvcm1hdGlvbiI6W10sImVzY2FsYXRpb25fY29uZGl0aW9ucyI6W10sInJlcGx5X3Jlc3RyaWN0aW9ucyI6W10sIm1vZGVsX3NvbHV0aW9ucyI6W10sInNvdXJjZSI6eyJuYW1lIjoiIiwidmVyc2lvbiI6IjIwMjYuMTIuMjQiLCJtYWludGFpbmVyIjoiQ2VkYXIifX0= -->
+
+# CFG-001 管理交换机系列VLAN配置规则
+
+## 问题编号
+
+CFG-001
+
+## 问题标题
+
+管理交换机系列VLAN配置规则
+
+## 问题分类
+
+安装配置
+
+## 适用产品类型
+
+管理型交换机
+
+## 适用型号
+
+- 管理型交换机
+
+## 不适用型号
+
+- 非管理型交换机
+
+## 客户常见英文表达
+
+- How to configure a VLAN
+- What are the rules for VLAN configuration?
+- The switch supports the 802.1q protocol, but its actual operating performance fails to meet expectations.
+
+## 客户常见中文表达
+
+- 如何配置802.1Q VLAN
+- 802.1Q VLAN该如何配置
+- 应支持 802.1q 协议，但实际运行效果不符合预期
+
+## 中文标准问题
+
+您好，先生。当前我们的802.1Q VLAN目前除VID 1外，最多支持设置15个VID。TRUNK端口的设置只支持VID 1.
+具体的应用规则如下：
+1. 首先，您应该在路由器里面设置好对应的VLAN ID及其对应的网段
+2. 其次，将设置好的路由器的端口，连接到交换机设置好的TRUNK端口
+3. 然后根据您的需求，在其他端口设置ACCESS端口及其对应的VLAN ID
+
+## 检索关键词
+
+802.1Q VLAN/802.1QVLAN设置不符合逾期/VLAN设置/802.1QVLAN
+
+## 操作风险
+
+如果对VLAN知识不是很清楚，建议在专业人员得陪同下进行设置。否则极易会导致交换机云功能掉线，不能访问管理页面
+
+## 标准英文回复参考
+
+Hello, sir. For our 802.1Q VLAN, a maximum of 15 VIDs can be configured in addition to VID 1. Only VID 1 is supported for TRUNK port configuration.
+The specific application rules are as follows:
+1. First, configure the corresponding VLAN IDs and their respective network segments on the router.
+2. Next, connect the configured router port to the TRUNK port set on the switch.
+3. Then configure ACCESS ports and their corresponding VLAN IDs on other ports according to your requirements.
+
+Technical Support
+
+## 知识来源
+
+- 版本或日期：2026.12.24
+- 维护人：Cedar

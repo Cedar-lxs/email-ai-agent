@@ -75,6 +75,12 @@
         确认结果。核实前请勿重复发送。
       </el-alert>
 
+      <ReplyReview
+        v-if="draftBody || loadedBody"
+        :report="retrieval.reply_review"
+        :assistance="retrieval.case_assistance"
+        :edited="draftBody !== loadedBody"
+      />
       <!-- 并排对比视图 -->
       <el-row :gutter="20" class="comparison-row">
         <el-col :xs="24" :lg="12">
@@ -116,6 +122,16 @@
               placeholder="编辑回复内容..."
               class="draft-editor"
             />
+            <ManualDraft
+              v-else-if="mailStatus === 'escalated' && redraftVersion && !addressWarning"
+              :key="redraftVersion"
+              :message-id="mail.message_id"
+              :version="redraftVersion"
+              :categories="redraftCategories"
+              :disabled="busy"
+              @saved="loadDetail"
+              @stale="stale = true"
+            />
             <div v-else class="mail-body readonly">{{ draftBody || '（无回复内容）' }}</div>
 
             <div v-if="mailStatus === 'draft_ready'" class="editor-actions">
@@ -127,6 +143,24 @@
           </el-card>
         </el-col>
       </el-row>
+
+      <MailFeedback
+        v-if="
+          mail.message_id &&
+          ['draft_ready', 'replied', 'rejected', 'escalated'].includes(mailStatus)
+        "
+        :key="[mail.message_id, mailStatus].join(':')"
+        :message-id="mail.message_id"
+        :status="mailStatus"
+        @saved="faqCapture?.refresh()"
+      />
+      <FaqCapture
+        v-if="mail.message_id && ['replied', 'escalated'].includes(mailStatus)"
+        ref="faqCapture"
+        :key="mail.message_id"
+        :message-id="mail.message_id"
+        :status="mailStatus"
+      />
 
       <SimilarCases
         v-if="mail.message_id"
@@ -144,22 +178,44 @@
           </div>
         </template>
         <el-descriptions :column="2" border size="small" class="decision-details">
-          <el-descriptions-item label="最终动作">
+          <el-descriptions-item v-if="decision.manual_draft" label="人工起草" :span="2">
+            {{ decision.manual_draft.actor }} · {{ decision.manual_draft.created_at }} · 原分类
+            {{ decision.manual_draft.original_intent || '未分类' }}，重新识别为
+            {{ decision.manual_draft.detected_intent }}，采用 {{ decision.manual_draft.intent }}
+          </el-descriptions-item>
+          <el-descriptions-item v-if="productApp" label="应用识别" :span="2">
+            <div class="tag-list">
+              <strong v-if="productApp.label">{{ productApp.label }}</strong>
+              <span v-if="productApp.mentioned">客户提及 {{ productApp.mentioned }}</span>
+              <el-tag v-if="productApp.needsConfirmation" type="warning" size="small">
+                请确认设备与应用
+              </el-tag>
+            </div>
+          </el-descriptions-item>
+          <el-descriptions-item label="当前状态">
             <el-tag :type="getStatusType(summary.action)" size="small">
               {{ getStatusLabel(summary.action) }}
             </el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="本地知识">
-            {{ Number(decision.local_knowledge_hits || 0) }} 条
+            {{
+              Number(
+                decision.manual_draft?.local_knowledge_hits ?? decision.local_knowledge_hits ?? 0
+              )
+            }}
+            条
           </el-descriptions-item>
-          <el-descriptions-item label="博查检索">
-            {{ decision.used_web_search ? '已使用' : '未使用' }}
+          <el-descriptions-item label="联网检索">
+            {{ webSearchUsage }}
           </el-descriptions-item>
           <el-descriptions-item label="媒体 / 附件">
             {{ Number(decision.media_count ?? media.length) }} /
             {{ Number(decision.attachment_count ?? attachments.length) }}
           </el-descriptions-item>
-          <el-descriptions-item label="阻断原因" :span="2">
+          <el-descriptions-item
+            :label="decision.manual_draft ? '初次转人工原因' : '阻断原因'"
+            :span="2"
+          >
             <div class="tag-list">
               <el-tag v-for="reason in summary.reasons" :key="reason" type="warning" size="small">
                 {{ reason }}
@@ -289,8 +345,13 @@
                   {{
                     retrieval.mode === 'web_search_fallback'
                       ? '本地知识不足时采用的外部通用参考'
-                      : '本地知识置信度阈值 ≥ 65%'
+                      : '本地知识检索'
                   }}
+                  <span v-if="retrieval.reranker?.status === 'applied'">
+                    · 已应用{{
+                      retrieval.reranker.provider === 'local' ? '本地规则' : '交叉编码器'
+                    }}重排
+                  </span>
                 </small>
               </div>
             </template>
@@ -375,7 +436,7 @@
                 style="width: 100%"
               >
                 <el-icon><Close /></el-icon>
-                拒绝
+                {{ decision.manual_draft ? '拒绝并退回人工' : '拒绝' }}
               </el-button>
 
               <el-divider />
@@ -409,9 +470,14 @@ import {
   VideoCamera
 } from '@element-plus/icons-vue'
 import { mailApi } from '@/api/mail'
+import MailFeedback from '@/components/MailFeedback.vue'
+import FaqCapture from '@/components/FaqCapture.vue'
+import ReplyReview from '@/components/ReplyReview.vue'
+import ManualDraft from '@/components/ManualDraft.vue'
 import SimilarCases from '@/components/SimilarCases.vue'
 import {
   getDecisionSummary,
+  getProductAppSummary,
   getStatusLabel,
   getStatusType,
   formatMailTime
@@ -430,6 +496,9 @@ const deleting = ref(false)
 const stale = ref(false)
 // 后端返回的草稿版本，所有写操作都携带该版本供并发校验。
 const draftVersion = ref(null)
+// 转人工邮件的版本与可选技术分类，只用于生成新草稿，不具备批准权限。
+const redraftVersion = ref('')
+const redraftCategories = ref([])
 // recipient 为实际投递目标，replyTo 保留原件声明的回复地址供核对。
 const recipient = ref('')
 const replyTo = ref('')
@@ -455,15 +524,25 @@ const canApprove = computed(
 // 当前来信与可编辑的回复正文分开保存。
 const mail = ref(null)
 const draftBody = ref('')
+const loadedBody = ref('') // 加载时的原文，保存编辑后仍要提示复核已失效
+const faqCapture = ref(null) // 评价保存后刷新本封邮件的候选知识状态
 // 拒绝当前草稿时必须提交的审核意见。
 const rejectReason = ref('')
 // 生成回复时采用的检索记录，供审核人核对引用依据。
 const retrieval = ref({})
+// 仅使用这封邮件起草时记录的应用信息，历史邮件不按当前规则重新推断。
+const productApp = computed(() => getProductAppSummary(retrieval.value.product_app))
 // 媒体文件清单和模型从中识别的设备信息、故障与风险。
 const media = ref([])
 const multimodal = ref({})
 // AI 初始决策及其阻断原因，与后续实际投递状态分别记录。
 const decision = ref({})
+// 历史邮件可能没有记录搜索服务，避免用当前服务名称回填旧记录。
+const webSearchUsage = computed(() => {
+  if (decision.value.manual_draft || !decision.value.used_web_search) return '未使用'
+  return retrieval.value.provider === 'tavily' ? '已使用 Tavily' : '已使用'
+})
+// 投递账本中的最新状态优先于历史分流结果。
 const deliveryStatus = ref('')
 // 优先展示投递状态，尚无投递时使用来信处理状态。
 const mailStatus = computed(() => deliveryStatus.value || mail.value?.status)
@@ -546,7 +625,10 @@ const loadDetail = async () => {
     mail.value = data.mail
     // 草稿使用独立的编辑状态，审核时可随时对照未改动的客户原文。
     draftBody.value = data.draft_body || ''
+    loadedBody.value = draftBody.value
     draftVersion.value = data.draft_version
+    redraftVersion.value = data.redraft_version || ''
+    redraftCategories.value = data.redraft_categories || []
     recipient.value = data.resolved_recipient || ''
     replyTo.value = data.reply_to || ''
     addressWarning.value = data.address_warning || ''
@@ -634,7 +716,17 @@ const handleReject = async () => {
 
   rejecting.value = true
   try {
-    await mailApi.reject(mail.value.message_id, rejectReason.value, draftVersion.value)
+    const result = await mailApi.reject(
+      mail.value.message_id,
+      rejectReason.value,
+      draftVersion.value
+    )
+    if (result.status === 'escalated') {
+      ElMessage.success('已退回原人工工单，保留负责人和跟进记录')
+      rejectReason.value = ''
+      await loadDetail()
+      return
+    }
     ElMessage.success('草稿已拒绝')
     router.push('/mails')
   } catch (error) {

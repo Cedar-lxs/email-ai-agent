@@ -21,6 +21,7 @@ export const getStatusType = (status) => statusMap[status]?.type ?? ''
 // 将决策记录中的阻断原因转换为审核人可核对的说明。
 const reasonLabels = {
   recipient_unverified: '收件地址需人工核对',
+  filter_restored: '从过滤箱恢复',
   smtp_uncertain: 'SMTP 发送结果待核实',
   business_or_high_risk: '业务诉求或风险待审核',
   visual_risk: '图片存在风险信号',
@@ -34,15 +35,40 @@ const reasonLabels = {
   web_search_auto_send_disabled: '联网参考需人工审核',
   attachment_processing_error: '附件处理异常',
   product_conflict: '产品信息存在冲突',
+  app_confirmation: '需核对设备与应用',
+  reply_review_flagged: '回复复核发现风险',
+  reply_review_unavailable: '模型复核未完成',
+  case_assisted: '已参考历史案例，需人工确认',
   self_message: '来自本邮箱',
   unknown: '原因未记录'
+}
+
+// 按完整名称匹配产品线，避免将 Amitres IOT 识别为摄像头应用。
+const appDevices = new Map([
+  ['Amitres IOT', '交换机'],
+  ['Amitres', '摄像头']
+])
+
+// 展示起草时的应用判断，仅在名称不一致或设备未明确时额外列出来信提及的应用。
+export function getProductAppSummary(record) {
+  if (typeof record?.target !== 'string') return null
+  const device = appDevices.get(record.target)
+  const names = Array.isArray(record.mentioned)
+    ? record.mentioned.filter((name) => appDevices.has(name))
+    : []
+  const mismatch = names.some((name) => name !== record.target)
+  return {
+    label: device ? record.target + '（' + device + '）' : '', // 根据应用判断显示产品线，不推断型号兼容性
+    mentioned: mismatch ? names.join('、') : '', // 保留客户原先提及的应用名
+    needsConfirmation: !device || mismatch || record.needs_confirmation === true // 判断不明或有冲突时提示审核员
+  }
 }
 
 // 合并初始决策和最新投递状态，避免已处理的待确认记录继续提示发送风险。
 export function getDecisionSummary(decision, status) {
   if (['prepared', 'sending'].includes(status)) return { action: status, reasons: [] }
   // 投递账本同时覆盖人工发送和中断恢复。旧记录中缺失的决策不能据此推断为发送失败。
-  const action = decision.action
+  const action = decision.manual_draft ? status : decision.action
   if (status === 'awaiting_confirmation') {
     return { action: status, reasons: [reasonLabels.smtp_uncertain] }
   }

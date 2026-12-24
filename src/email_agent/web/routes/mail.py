@@ -7,7 +7,9 @@ from flask import current_app, jsonify, request, send_file
 
 from email_agent.application.delivery_service import DeliveryUncertainError
 from email_agent.application.recipient_guard import recipient_details, verified_original
+from email_agent.application.reply_review import matches_review
 from email_agent.application.review_service import PendingDeliveryError
+from email_agent.domain.support_types import TECHNICAL_TYPES
 from email_agent.web.auth import token_required
 
 from .blueprint import bp
@@ -65,11 +67,19 @@ def get_mail_detail(message_id):
     delivery_status, draft_body, draft_version = review.review_snapshot(mail)
     # 详情页展示处理当时保存的证据和决策。即使知识库已经更新，也不重新生成这封邮件的依据。
     retrieval = agent.db.parse_retrieval_trace(mail)
+    if isinstance(retrieval.get("reply_review"), dict):
+        report = retrieval["reply_review"]
+        report["is_current"] = matches_review(report, draft_body)  # 复核是否仍对应当前正文
+        report.pop("body_hash", None)
     media = agent.db.parse_media_manifest(mail)
     multimodal = agent.db.parse_multimodal_trace(mail)
     decision = agent.db.parse_decision_trace(mail)
     attachments = agent.db.parse_attachment_manifest(mail)
     reply_subject = agent.sender.build_reply_subject(mail["subject"])
+    # 只为可处理的人工工单签发并发校验版本，已完成或投递中的邮件不展示操作。
+    redraft_version = ""
+    if delivery_status == "escalated":
+        redraft_version = current_app.extensions["services"].manual_draft.version(message_id)
 
     return jsonify(
         {
@@ -77,6 +87,10 @@ def get_mail_detail(message_id):
             "delivery_status": delivery_status,
             "draft_body": draft_body,
             "draft_version": draft_version,
+            "redraft_version": redraft_version,  # 工单、关联任务和原文的快照版本
+            "redraft_categories": TECHNICAL_TYPES
+            if redraft_version
+            else [],  # 允许人工纠正的技术类别
             "retrieval": retrieval,
             "media": media,
             "multimodal": multimodal,
@@ -171,6 +185,49 @@ def _review_payload():
     return data
 
 
+@bp.post("/mails/<path:message_id>/redraft")
+@token_required
+def redraft_mail(message_id):
+    """只接受版本和可选技术分类，操作人取自登录会话，禁止该入口指定收件人或发信。"""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or payload.keys() - {"version", "intent"}:
+        return jsonify({"error": "请提交工单版本和可选分类"}), 400
+    version = payload.get("version")
+    category = payload.get("intent", "")
+    if not isinstance(version, str) or len(version) != 64 or category not in ("", *TECHNICAL_TYPES):
+        return jsonify({"error": "工单版本或技术分类无效"}), 400
+    try:
+        task = current_app.extensions["services"].manual_draft.submit(
+            message_id, version, category, request.current_auth.username
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 409
+    return _redraft_progress(task, wait=request.headers.get("Prefer") != "respond-async")
+
+
+@bp.get("/redrafts/<task>")
+@token_required
+def redraft_progress(task):
+    """工作台短轮询后台起草任务，正文只能通过再次读取邮件详情获取。"""
+    return _redraft_progress(task, wait=False)
+
+
+def _redraft_progress(task, *, wait):
+    """按任务结果返回处理状态或安全错误信息，不缓存未完成的响应。"""
+    try:
+        result = current_app.extensions["services"].manual_draft.result(
+            task, request.current_auth.username, wait=wait
+        )
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    if result is None:
+        return jsonify({"task": task, "status": "running"}), 202, {"Cache-Control": "no-store"}
+    if result.status != "draft_ready":
+        code = {"conflict": 409, "unsupported": 422}.get(result.status, 502)
+        return jsonify({"error": result.message}), code
+    return jsonify({"status": result.status})
+
+
 @bp.post("/mails/<path:message_id>/save")
 @token_required
 def save_draft(message_id):
@@ -238,7 +295,14 @@ def reject_mail(message_id):
         return jsonify({"error": "请填写拒绝原因"}), 400
 
     try:
-        review.reject(message_id, reason.strip(), version=data.get("draft_version"))
+        status = review.reject(
+            message_id,
+            reason.strip(),
+            version=data.get("draft_version"),
+            actor=request.current_auth.username,
+        )
+        if status == "escalated":
+            return jsonify({"message": "草稿已退回原人工工单", "status": status})
         return jsonify({"message": "草稿已拒绝"})
     except (DeliveryUncertainError, PendingDeliveryError):
         return _pending_confirmation()

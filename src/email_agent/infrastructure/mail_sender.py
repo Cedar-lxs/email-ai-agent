@@ -14,6 +14,7 @@ from enum import Enum
 from pathlib import Path
 
 from email_agent.domain.mail_jobs import DeliveryCancelledError
+from email_agent.domain.product_apps import AppContext, identify_app
 
 
 class SmtpOutcome(str, Enum):
@@ -37,17 +38,19 @@ class SmtpDeliveryResult:
     detail: str = ""
 
 
-def normalize_customer_terms(text: str) -> str:
-    """将仅适用于国内版的管理端术语转换为海外客户用语。"""
+def normalize_customer_terms(text: str, *, app: AppContext | None = None) -> str:
+    """只转换国内端称谓，保留审核人的明确应用名，设备不明时使用中性称呼。"""
     normalized = str(text or "")
+    context = app or identify_app(normalized)
+    overseas = f"{context.target} APP" if context.target else "management app"
     patterns = (
         r"微信小程序\s*[\"'“‘]?云网管[\"'”’]?",
         r"微信\s*[\"'“‘]?云网管[\"'”’]?\s*小程序",
         r"微信小程序",
-        r"WeChat\s+(?:Mini[\s-]+Program|Mini[\s-]+App|applet)",
+        r"WeChat\s+(?:Mini[\s-]+Program|Mini[\s-]+App|applet)(?:[ ]+[\"'“‘]Cloud Management[\"'”’])?",
     )
     for pattern in patterns:
-        normalized = re.sub(pattern, "Amitres APP", normalized, flags=re.IGNORECASE)
+        normalized = re.sub(pattern, overseas, normalized, flags=re.IGNORECASE)
     return normalized
 
 
@@ -104,7 +107,7 @@ class MailSender:
     ):
         """构造带有会话关联信息的回复，HTML 邮件同时附带纯文本版本。"""
         reply_subject = self.build_reply_subject(subject)
-        body = normalize_customer_terms(body)
+        body = normalize_customer_terms(body, app=identify_app(f"{subject}\n{body}"))
         if format_type == "html":
             msg = MIMEMultipart("alternative")
             msg.attach(MIMEText(self._strip_html(body), "plain", "utf-8"))
@@ -172,7 +175,7 @@ class MailSender:
             target = Path(draft_dir) / f"{timestamp}_{safe_address[:100]}_{uuid.uuid4().hex}.txt"
 
         reply_subject = self.build_reply_subject(subject)
-        body = normalize_customer_terms(body)
+        body = normalize_customer_terms(body, app=identify_app(f"{subject}\n{body}"))
         content = f"""Message-ID: {message_id}
 收件人: {to_address}
 主题: {reply_subject}

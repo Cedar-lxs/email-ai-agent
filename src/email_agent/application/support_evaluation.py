@@ -55,8 +55,8 @@ def _metrics(rows: list[dict]) -> dict:
     positive = [row for row in active if row["answerable"]]
     negative = [row for row in active if not row["answerable"]]
 
-    def rate(samples, field):
-        """计算指定布尔标记在当前样本组中的占比。"""
+    def mean(samples, field):
+        """对有效样本的命中标记或排名倒数取平均值。"""
         # 当前分组没有对应样本时，零命中率和未测量的含义不同。
         return sum(row[field] for row in samples) / len(samples) if samples else None
 
@@ -65,11 +65,14 @@ def _metrics(rows: list[dict]) -> dict:
         "evaluated": len(active),
         "answerable": len(positive),
         "negative": len(negative),
-        "hit_at_1": rate(positive, "top_one"),
-        "hit_at_3": rate(positive, "top_three"),
-        # 仅前三项中含有标注的有效回答依据时才计入命中。
-        "evidence_hit_at_3": rate(positive, "evidence"),
-        "false_positive_rate": rate(negative, "false_positive"),
+        "hit_at_1": mean(positive, "top_one"),
+        "hit_at_3": mean(positive, "top_three"),
+        # 主题关键词命中不代表可以作答，单独衡量有效依据能否排在首位或前三。
+        "evidence_hit_at_1": mean(positive, "first_evidence"),
+        "evidence_hit_at_3": mean(positive, "evidence"),
+        # 首条有效依据越靠前，平均倒数排名越高。前三条未命中的正例按零分计算。
+        "evidence_mrr_at_3": mean(positive, "reciprocal_rank"),
+        "false_positive_rate": mean(negative, "false_positive"),
         "degraded": sum(row["degraded"] for row in active),
         "stale_ids": [row["id"] for row in rows if row["stale"]],
         "degraded_ids": [row["id"] for row in active if row["degraded"]],
@@ -109,11 +112,14 @@ def evaluate_support_cases(retriever, path: str | Path) -> dict:
                 continue
             hits = retriever.retrieve(RetrievalQuery(pair[lang]), top_k=3)
             ids = [hit.metadata.get("chunk_id") for hit in hits[:3]]
+            rank = next((i for i, key in enumerate(ids, 1) if key in evidence), None)
             trace = getattr(retriever, "last_trace", {}) or {}
             row.update(
                 top_one=bool(ids and ids[0] in topic),
                 top_three=bool(topic.intersection(ids)),
-                evidence=bool(evidence.intersection(ids)),
+                first_evidence=rank == 1,
+                evidence=rank is not None,
+                reciprocal_rank=1.0 / rank if rank else 0.0,
                 false_positive=not pair["answerable"] and bool(ids),
                 degraded=bool(trace.get("degraded_reason") or trace.get("mode") == "bm25"),
             )

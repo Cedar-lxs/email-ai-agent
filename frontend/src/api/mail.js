@@ -14,6 +14,22 @@ export const mailApi = {
     return request.get(`/mails/${messagePath(messageId)}`)
   },
 
+  // 重新识别技术问题并检索本地依据。version 防止覆盖其他客服刚刚处理的工单。
+  async redraft(messageId, version, intent, signal) {
+    let result = await request.post(
+      `/mails/${messagePath(messageId)}/redraft`,
+      { version, intent }, // intent 为空时采用本轮 AI 分类，否则使用客服选择的技术分类。
+      { headers: { Prefer: 'respond-async' }, signal } // 后台生成，不长时间占用工作台请求。
+    )
+    // 页面离开时停止轮询，后台任务仍会独立完成。查询进度不重复提交原始请求。
+    while (result.status === 'running' && !signal.aborted) {
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      if (signal.aborted) break
+      result = await request.get(`/redrafts/${encodeURIComponent(result.task)}`, { signal })
+    }
+    return result
+  },
+
   // 生成邮件原件的下载地址，由浏览器直接请求文件。
   originalUrl(messageId) {
     return `/api/mails/${messagePath(messageId)}/original`

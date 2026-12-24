@@ -1,5 +1,6 @@
 <template>
   <div class="analytics-workspace">
+    <FeedbackSummary v-if="report" :key="report.generated_at" />
     <el-alert v-if="loadError" type="error" :closable="false" :title="loadError" show-icon>
       <el-button :loading="busy" link @click="refresh">重试</el-button>
     </el-alert>
@@ -11,6 +12,7 @@
 <script setup>
 import { onMounted, ref, shallowRef } from 'vue'
 import request from '@/utils/request'
+import FeedbackSummary from '../components/FeedbackSummary.vue'
 import SupportDashboard from '../components/SupportDashboard.vue'
 
 // 保留最近一次成功加载的整份统计快照，刷新时整体替换。

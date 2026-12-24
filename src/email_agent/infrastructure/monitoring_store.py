@@ -14,6 +14,7 @@ from email_agent.domain.monitoring import (
     PendingNotification,
     RuleEvaluation,
 )
+from email_agent.infrastructure.mail_scope import register_mail_scope
 from email_agent.infrastructure.ticket_store import TicketStore
 
 
@@ -729,6 +730,7 @@ class MonitoringStore:
             if not subscription or not self._has_mail_sources(conn):
                 return None
 
+            register_mail_scope(conn)
             # 同一 Message-ID 只认最早的收件任务，防止 UID 重置或重收历史原件。
             # 已有投递记录时沿用审核入口的判断，不能把旧草稿当作仍需审核的邮件。
             rows = conn.execute(
@@ -746,14 +748,15 @@ class MonitoringStore:
                 JOIN processed_emails p ON p.message_id=j.message_id
                 LEFT JOIN mail_message_receipts r ON r.message_id=j.message_id
                 WHERE j.rowid>? AND j.folder='INBOX' AND j.imap_uid>0 AND j.message_id<>''
-                  AND j.status NOT IN ('duplicate','skipped_stale')
-                  AND p.status NOT IN ('skipped_self','duplicate','skipped_stale')
+                  AND j.status NOT IN ('duplicate','skipped_stale','skipped_promotion')
+                  AND p.status NOT IN ('skipped_self','duplicate','skipped_stale','skipped_promotion')
                   AND lower(trim(p.sender))<>lower(trim(j.account))
                   AND NOT EXISTS (SELECT 1 FROM mail_jobs earlier
                                   WHERE earlier.message_id=j.message_id AND earlier.rowid<j.rowid)
                   AND (r.message_id IS NULL
                        OR (j.status='draft_ready' AND r.draft_counted=0)
                        OR (j.status='escalated' AND r.escalation_counted=0))
+                  AND NOT mail_excluded(p.sender, p.subject, p.original_body, p.message_id)
                 """,
                 (subscription["job_floor"],),
             )

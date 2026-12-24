@@ -15,13 +15,15 @@ from email_agent.infrastructure.knowledge.embeddings import OpenAICompatibleEmbe
 from email_agent.infrastructure.knowledge.factory import create_retriever
 from email_agent.paths import get_project_paths, resolve_from_root
 
-MODEL = "bge-m3"
-URL = "http://127.0.0.1:11434/v1"
-INDEX = "data/vector_store/bge-m3.sqlite"
+MODEL = "bge-m3"  # 本机向量模型名
+URL = "http://127.0.0.1:11434/v1"  # 只允许指南约定的本机 Ollama 地址
+INDEX = "data/vector_store/bge-m3.sqlite"  # 独立索引相对于运行数据目录的位置
+# 使用固定中英文问题验证同一类设备故障的向量查询。
 QUESTIONS = ("交换机重启后端口无法恢复连接", "Switch port link stays down after reboot")
 
 
 def probe():
+    """提交固定查询，检查向量非零、数值有效并记录响应耗时。"""
     client = OpenAICompatibleEmbeddingClient("ollama", URL, MODEL, timeout=120, retries=1)
     for number, question in enumerate(QUESTIONS, 1):
         start = perf_counter()
@@ -32,6 +34,7 @@ def probe():
 
 
 def check_paths(index):
+    """确认索引为独立文件，且不含其他模型或维度的向量。"""
     original = index.with_name("index.sqlite")
     if index.is_symlink() or (index.exists() and original.exists() and index.samefile(original)):
         raise ValueError("请为 BGE-M3 使用独立的普通文件")
@@ -47,6 +50,7 @@ def check_paths(index):
 
 
 def check_index(prepare):
+    """准备独立向量库或核验现有配置，重排不能掩盖向量服务的降级。"""
     config = load_config()
     paths = get_project_paths()
     rag = config["rag"]
@@ -55,12 +59,20 @@ def check_index(prepare):
         # 只覆盖本次运行的内存配置，原有服务继续使用原配置。
         rag.update(mode="hybrid", reranker={"enabled": False})
         rag["embedding"].update(
-            provider="ollama", api_base=URL, model=MODEL, dimensions=1024,
-            batch_size=1, timeout=120, retries=1,
+            provider="ollama",
+            api_base=URL,
+            model=MODEL,
+            dimensions=1024,
+            batch_size=1,
+            timeout=120,
+            retries=1,
         )
     else:
-        if rag.get("mode") != "hybrid" or rag.get("reranker", {}).get("enabled"):
-            raise ValueError("请检查 hybrid 模式并按指南关闭重排")
+        if rag.get("mode") != "hybrid":
+            raise ValueError("请将 rag.mode 设置为 hybrid")
+        reranker = rag.get("reranker", {})
+        if reranker.get("enabled") and reranker.get("provider") != "local":
+            raise ValueError("指南验证仅支持 local 规则重排或关闭重排")
         target = resolve_from_root(rag.get("index_path", ""), paths.runtime_root)
         if target.resolve() != index.resolve() or not index.is_file():
             raise ValueError("请检查 rag.index_path 和独立索引，首次使用请先执行 prepare")
@@ -96,15 +108,19 @@ def check_index(prepare):
             start = perf_counter()
             hits = retriever.search(question)
             trace = retriever.last_trace
+            rank = trace["reranker"]
             print(
                 f"query {number}  mode={trace['mode']}  degraded={bool(trace['degraded_reason'])}  "
-                f"hits={len(hits)}  seconds={perf_counter() - start:.2f}"
+                f"hits={len(hits)}  reranker={rank['status']}  seconds={perf_counter() - start:.2f}"
             )
+            if rank["status"] == "degraded":
+                raise ValueError("检索未通过，请检查本地重排配置")
             if trace["mode"] != "hybrid" or trace["degraded_reason"]:
                 raise ValueError("检索未通过，请检查 Ollama 和向量索引")
 
 
 def main():
+    """从命令行选择探测、独立建库或核验，成功后再打印放行标记。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("step", choices=("probe", "prepare", "verify"))
     args = parser.parse_args()

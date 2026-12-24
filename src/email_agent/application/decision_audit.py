@@ -34,6 +34,7 @@ _SENTIMENTS = {"neutral", "positive", "angry", "negative", "unknown"}
 _URGENCIES = {"low", "medium", "high", "unknown"}
 # 阻止自动回复的原因代码，同一封邮件可同时命中多项。
 BLOCKING_REASONS = {
+    "filter_restored",
     "recipient_unverified",
     "self_message",
     "business_or_high_risk",
@@ -41,6 +42,10 @@ BLOCKING_REASONS = {
     "translation_failed",
     "missing_knowledge",
     "reply_generation_failed",
+    "reply_review_flagged",  # 规则或复核模型指出了具体风险
+    "reply_review_unavailable",  # 无法取得完整的模型复核结果
+    "case_assisted",  # 起草时曾参考历史案例，必须人工确认
+    "app_confirmation",  # 设备与应用不一致、目标不明或仅有应用名称依据
     "processing_failure",
     "smtp_uncertain",
     "semi_auto_mode",

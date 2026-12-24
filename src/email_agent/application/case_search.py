@@ -1,4 +1,4 @@
-"""在已回复或已结案的本地案例中检索。只供工作台参考，不接入起草及投递流程。"""
+"""工作台的人工案例检索及起草辅助共用的本地候选、会话和技术主题规则。"""
 
 import html
 import re
@@ -8,7 +8,9 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
+from email_agent.domain.product_identifiers import MODEL_TOKEN, product_models
 from email_agent.domain.support_types import SUPPORT_TYPES, normalize_intent
+from email_agent.infrastructure.mail_scope import register_mail_scope
 
 # 问候、签名、转发和引用部分不参与匹配。遇到口令字段舍弃该行后续内容，
 # 避免在预览和索引词中留下值。自由文本姓名无法仅凭格式可靠识别。
@@ -40,12 +42,7 @@ _CONTACT = re.compile(
     r"\+?\d(?:[() .-]*\d){6,}|[a-z0-9_=-]{32,}",
     re.IGNORECASE | re.ASCII,
 )
-# 仅识别支持的型号前缀及数字格式，降低普通数字误匹配的概率。
-_MODEL = re.compile(
-    r"(?<![a-z0-9-])(?:e-|hy-)?(?:g?ps|ips|gfs?|gs|g?poe|p|sg|tl-sg|dgs|sw-spd|cam-conn|sw|x)"
-    r"-?\d{2,4}[a-z]{0,2}(?![a-z0-9-])",
-    re.IGNORECASE | re.ASCII,
-)
+
 
 # 只把固定的技术主题名写入匹配原因，客户原文、姓名等不作为标签返回。
 _TOPICS = {
@@ -84,7 +81,17 @@ question questions regarding kindly inquiry sincerely regards assistance hello d
 _STOP = frozenset(_STOP_WORDS.split())
 
 
-def _clean(raw):
+def case_topics(raw: str) -> list[str]:
+    """只返回预设技术主题，按名称排序，不返回命中的客户原词。"""
+    return sorted(label for label, pattern in _TOPICS.items() if pattern.search(raw))
+
+
+def has_sensitive_content(text: str) -> bool:
+    """标识可识别的联系方式、凭证字段和设备标识，不能替代人工隐私复核。"""
+    return bool(_SECRET.search(text) or _CONTACT.search(text))
+
+
+def clean_case_text(raw: str) -> str:
     """规范化邮件文本，剔除引用、签名及可识别的联系方式和敏感字段。"""
     text = unicodedata.normalize("NFKC", html.unescape(raw or ""))
     text = re.split(r"<blockquote\b", text, maxsplit=1, flags=re.IGNORECASE)[0]
@@ -113,11 +120,6 @@ def _short(text, limit):
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def _models(text):
-    """提取型号，忽略大小写和连字符差异。"""
-    return {m.replace("-", "").lower() for m in _MODEL.findall(text)}
-
-
 @dataclass
 class _Features:
     """用于比较两封来信的型号、技术主题和词项集合。"""
@@ -132,12 +134,12 @@ class _Features:
     @classmethod
     def parse(cls, text):
         """将问题文本拆成三组独立特征，避免同一型号重复贡献词项分数。"""
-        value = _MODEL.sub(" ", text.lower())
+        value = MODEL_TOKEN.sub(" ", text.lower())
         terms = set(re.findall(r"[a-z]{3,}", value))
         for seq in re.findall(r"[\u4e00-\u9fff]{2,}", value):
             terms.update(seq[i : i + 2] for i in range(len(seq) - 1))
-        topics = {label for label, pattern in _TOPICS.items() if pattern.search(value)}
-        return cls(_models(text), topics, terms - _STOP)
+        topics = set(case_topics(value))
+        return cls(product_models(text), topics, terms - _STOP)
 
     def match(self, other, *, explicit):
         """返回匹配分和理由，显式搜索时强制匹配查询指定的型号。"""
@@ -193,8 +195,10 @@ def _threads(conn, ledger):
     return group
 
 
-def _candidates(conn, tables):
-    """合并已回复邮件和人工结案记录，排除本方邮箱发出的邮件。"""
+def _candidates(conn, tables, *, approved_only=False):
+    """合并案例。起草时仅取有投递凭证且发出后经人工明确好评的回复。"""
+    if approved_only and not {"mail_feedback", "outbound_deliveries"} <= tables:
+        return ()
     # 旧会话可能含有尚未发送的草稿。只有明确回复时间、同一客户且正文唯一时，
     # 才可在没有投递记录时采用。已有失败或待确认记录时不能使用旧会话。
     base = "SELECT p.message_id,p.subject,p.original_body,p.intent,"
@@ -215,8 +219,9 @@ def _candidates(conn, tables):
         """
         )
         legacy += " AND NOT EXISTS (SELECT 1 FROM outbound_deliveries d WHERE d.business_message_id=p.message_id)"
-    queries.append(base + legacy + " GROUP BY p.message_id HAVING COUNT(DISTINCT h.content)=1")
-    if {"manual_tickets", "manual_ticket_history"} <= tables:
+    if not approved_only:
+        queries.append(base + legacy + " GROUP BY p.message_id HAVING COUNT(DISTINCT h.content)=1")
+    if not approved_only and {"manual_tickets", "manual_ticket_history"} <= tables:
         queries.append(
             base
             + """
@@ -231,6 +236,27 @@ def _candidates(conn, tables):
     accounts = "SELECT lower(trim(value)) FROM app_settings WHERE key='mailbox_owner'"
     if "mail_jobs" in tables:
         accounts += " UNION SELECT lower(trim(account)) FROM mail_jobs"
+    # 同一封信后续可能被改评。先选最新版本再看标签，不让已撤销的好评继续生效。
+    review_filter = ""
+    scope_filter = "mail_excluded(p.sender, p.subject, p.original_body, p.message_id)"
+    if approved_only:
+        # 人工放行仅用于处理原件，不自动允许将广告或社交通知作为新回复的案例。
+        scope_filter = "mail_excluded(p.sender, p.subject, p.original_body)"
+        # 评价关联的是来信而非具体投递。重复投递时无法确认评价对象，保守排除。
+        # 反馈以秒记录而投递精确到微秒，比较时两者统一到秒。
+        review_filter = """
+            AND EXISTS (
+                SELECT 1 FROM mail_feedback f WHERE f.message_id=a.message_id
+                  AND f.version=(SELECT max(x.version) FROM mail_feedback x WHERE x.message_id=f.message_id)
+                  AND f.status='replied' AND f.code='correct' AND trim(f.actor)<>''
+                  AND datetime(f.created_at)>=datetime(a.closed_at)
+            )
+            AND (SELECT count(*) FROM outbound_deliveries d
+                 WHERE d.business_message_id=a.message_id
+                   AND d.status IN ('accepted','prepared','sending','uncertain'))=1
+            AND length(a.problem) <= 16000 AND length(a.solution) <= 16000
+            AND length(a.subject) <= 1000
+        """
     # SQL 片段均来自上方固定模板。用户搜索内容不拼接进查询。
     sql = " UNION ALL ".join(queries)
     return conn.execute(
@@ -238,7 +264,10 @@ def _candidates(conn, tables):
         WITH available(message_id,subject,problem,intent,source,closed_at,solution) AS ({sql})
         SELECT a.* FROM available a JOIN processed_emails p ON p.message_id=a.message_id
         WHERE trim(p.sender)<>'' AND lower(trim(p.sender)) NOT IN ({accounts})
+          {review_filter}
+          AND NOT {scope_filter}
         ORDER BY a.closed_at DESC,a.message_id
+        {"LIMIT 200" if approved_only else ""}
         """
     )
 
@@ -267,15 +296,24 @@ class CaseSearch:
         with closing(
             sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=10)
         ) as conn:
+            register_mail_scope(conn)
             conn.execute("BEGIN")
             current = None
             if message_id:
-                current = conn.execute(
-                    "SELECT subject,original_body,intent FROM processed_emails WHERE message_id=?",
+                row = conn.execute(
+                    """
+                    SELECT subject, original_body, intent,
+                           status='skipped_promotion' OR mail_excluded(sender, subject, original_body, message_id)
+                    FROM processed_emails WHERE message_id=?
+                    """,
                     (message_id,),
                 ).fetchone()
-                if current is None:
+                if row is None:
                     raise LookupError("找不到原邮件")
+                subject, body, label, excluded = row
+                if excluded:
+                    return {"cases": [], "total": 0, "pool_size": 0}
+                current = (subject, body, label)
             tables = {
                 r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
@@ -295,9 +333,9 @@ class CaseSearch:
     def _rank(candidates, group, message_id, current, query, intent, limit):
         """排除同一会话及型号冲突，按相关性排序去重后返回案例及候选数量。"""
         subject, body, label = current or ("", "", "")
-        source_text = _clean(subject) + " " + _clean(body)
+        source_text = clean_case_text(subject) + " " + clean_case_text(body)
         source = _Features.parse(source_text)
-        extra = _Features.parse(_clean(query))
+        extra = _Features.parse(clean_case_text(query))
         requested = source.models | extra.models
         conflicting_query = bool(source.models and extra.models - source.models)
         source_group = group(message_id)
@@ -308,7 +346,11 @@ class CaseSearch:
             thread = group(key)
             if thread == source_group or (intent and kind != intent):
                 continue
-            title, problem, solution = _clean(title), _clean(raw), _clean(answer)
+            title, problem, solution = (
+                clean_case_text(title),
+                clean_case_text(raw),
+                clean_case_text(answer),
+            )
             text = title + " " + problem
             if (
                 not solution
@@ -321,7 +363,7 @@ class CaseSearch:
                 continue
             case = _Features.parse(text)
             # 回复正文只用于复核型号冲突，不因解决方案中的常见术语而扩大命中。
-            answer_models = _models(solution)
+            answer_models = product_models(solution)
             if case.models and answer_models - case.models:
                 continue
             if requested and (case.models | answer_models) - requested:

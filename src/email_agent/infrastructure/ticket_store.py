@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 
 from email_agent.domain.tickets import STATES, TicketAction, TicketConflict, clean_text
+from email_agent.infrastructure.mail_scope import register_mail_scope
 
 __all__ = ["TicketConflict", "TicketStore"]
 
@@ -22,9 +23,11 @@ _UNASSIGNED = f"""
     WITH tickets AS (
         SELECT p.message_id, p.sender, {_FIRST_PROCESSED} AS followup_since
         FROM processed_emails p WHERE p.status='escalated'
+          AND NOT mail_excluded(p.sender, p.subject, p.original_body, p.message_id)
     )
 """
 # 合并邮件和人工操作记录，按当前状态选择跟进计时起点。
+# 已有人跟进的工单保留在队列中，避免规则变更打断处理或丢失历史操作入口。
 _TICKETS = f"""
     WITH source AS (
         SELECT p.message_id, p.subject, p.sender,
@@ -36,6 +39,7 @@ _TICKETS = f"""
         FROM processed_emails p
         LEFT JOIN manual_tickets t ON t.message_id=p.message_id
         WHERE p.status='escalated'
+          AND (t.message_id IS NOT NULL OR NOT mail_excluded(p.sender, p.subject, p.original_body, p.message_id))
     ), tickets AS (
         SELECT message_id, subject, sender, status, assignee, version, created_at, resolved_at,
                COALESCE(last_action_at, created_at) AS updated_at,
@@ -77,6 +81,7 @@ class TicketStore:
         """按读写模式开启工单事务，退出时自动提交或回滚并关闭连接。"""
         # 列表统计和分页读取同一快照。修改时先获取写锁，再判断版本及来源状态。
         with closing(sqlite3.connect(self.db.db_path, timeout=15)) as conn, conn:
+            register_mail_scope(conn)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
@@ -274,6 +279,7 @@ class TicketStore:
         if not {"mail_jobs", "processed_emails", "outbound_deliveries"} <= tables:
             return []
         # 监控进程有可能先于工作台启动。尚无操作记录时，转人工邮件都处于待认领状态。
+        register_mail_scope(conn)
         source = _TICKETS if "manual_tickets" in tables else _UNASSIGNED
         rows = conn.execute(
             source

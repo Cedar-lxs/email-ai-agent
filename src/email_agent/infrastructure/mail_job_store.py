@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from email_agent.domain.mail_jobs import (
     DELIVERY_TRANSITIONS,
     JOB_TRANSITIONS,
+    TERMINAL_JOB_STATUSES,
     DeliveryCancelledError,
     DeliveryStatus,
     JobLease,
@@ -19,6 +20,9 @@ from email_agent.domain.mail_jobs import (
     current_job_lease,
     require_transition,
 )
+from email_agent.domain.models import ParsedEmail
+from email_agent.infrastructure.mail_filter_store import record_filtered
+from email_agent.infrastructure.mail_scope import register_mail_scope
 from email_agent.infrastructure.mail_sender import MailSender
 
 
@@ -735,15 +739,52 @@ class MailJobStore:
             # 返回本次提交的版本，避免提交后再查询时误取另一窗口的新版本。
             return self.review_version(dict(row, draft_text=body, draft_path=path), body)
 
-    def reject_review(self, message_id: str, reason: str, version: str | None):
-        """校验审核资格后将草稿标记为拒绝，并保留审核意见。"""
+    def reject_review(self, message_id: str, reason: str, version: str | None, actor: str = "cli"):
+        """驳回人工重新起草的回复时退回原工单，其他草稿按原有拒绝流程处理。"""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            self._require_review(conn, message_id, version)
+            row = self._require_review(conn, message_id, version)
+            decision = self.db.parse_decision_trace(row)
+            draft = decision.get("manual_draft")
+            if isinstance(draft, dict):
+                now = self._now()
+                draft["returned_at"] = now  # 驳回时刻也用于使上一轮起草版本失效。
+                draft["returned_by"] = actor  # 驳回人来自当前审核会话。
+                # 不删除原人工工单，重新显示原来的负责人、处理进度及历史备注。
+                conn.execute(
+                    """UPDATE processed_emails SET status='escalated',notes=?,decision_trace=?,
+                       draft_text=NULL,draft_path=NULL WHERE message_id=?""",
+                    (
+                        f"草稿退回人工：{reason}",
+                        json.dumps(decision, ensure_ascii=False),
+                        message_id,
+                    ),
+                )
+                jobs = conn.execute(
+                    "SELECT id FROM mail_jobs WHERE message_id=? AND status='draft_ready'",
+                    (message_id,),
+                ).fetchall()
+                for job in jobs:
+                    require_transition("draft_ready", "escalated", JOB_TRANSITIONS)
+                    conn.execute(
+                        "UPDATE mail_jobs SET status='escalated',updated_at=? WHERE id=?",
+                        (now, job["id"]),
+                    )
+                    self._append_event(
+                        conn,
+                        job["id"],
+                        "operator_draft_returned",
+                        "draft_ready",
+                        "escalated",
+                        actor,
+                        reason,
+                    )
+                return "escalated"
             conn.execute(
                 "UPDATE processed_emails SET status='rejected', notes=? WHERE message_id=?",
                 (reason, message_id),
             )
+            return "rejected"
 
     def delete_reviews(self, message_ids, version, *, draft_only):
         """批量删除先整批校验，任何一封正在投递则保留整批。投递账本始终保留。"""
@@ -864,6 +905,7 @@ class MailJobStore:
     def jobs_ready_to_mark_seen(self, *, account=None, folder="INBOX", limit=20):
         """筛选处理已结束且允许同步已读的任务，跳过尚未到重试时间的记录。"""
         # 未解决的死信仍在人工处置队列，不能从收件箱的未读列表中隐去。
+        # 跳过的平台通知和广告也不写回已读标记，收件游标和任务唯一键负责去重。
         with self._connect() as conn:
             return conn.execute(
                 """
@@ -921,7 +963,7 @@ class MailJobStore:
             return conn.execute(
                 """
                 SELECT j.* FROM mail_jobs j
-                WHERE (j.status IN ('sent','skipped_stale','duplicate') OR (
+                WHERE (j.status IN ('sent','skipped_stale','skipped_promotion','duplicate') OR (
                     j.status IN ('draft_ready','escalated') AND EXISTS (
                         SELECT 1 FROM processed_emails p
                         WHERE p.message_id=j.message_id AND p.status IN ('replied','rejected','skipped_self')
@@ -1101,8 +1143,176 @@ class MailJobStore:
         if job["lease_expires_at"] and job["lease_expires_at"] <= now:
             raise JobLeaseLostError("任务租约已到期")
 
-    def complete_job(self, job_id: str, target, actor: str = ""):
-        """校验领取权和目标状态后结束本轮处理，已回复的重复件按重复任务记账。"""
+    def redraft_version(self, message_id: str) -> str:
+        """读取人工工单、原文和队列的联合版本，无权重新起草时返回空串。"""
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            return self._redraft_snapshot(conn, message_id)[0]
+
+    def _redraft_snapshot(self, conn, message_id: str) -> tuple[str, str]:
+        """拒绝已结案、过滤中、跨邮箱或已登记投递的来信，返回版本及关联任务编号。"""
+        register_mail_scope(conn)
+        row = conn.execute(
+            """SELECT p.sender,p.subject,p.original_body,p.in_reply_to,p.intent,p.first_processed_at,
+                      p.attachment_manifest,p.media_manifest,p.multimodal_trace,p.decision_trace,
+                      COALESCE(t.version,0),COALESCE(t.status,'unassigned')
+               FROM processed_emails p LEFT JOIN manual_tickets t ON t.message_id=p.message_id
+               WHERE p.message_id=? AND p.status='escalated'
+                 AND COALESCE(t.status,'')<>'resolved'
+                 AND NOT mail_excluded(p.sender,p.subject,p.original_body,p.message_id)
+                 AND NOT EXISTS (SELECT 1 FROM outbound_deliveries d
+                     WHERE d.business_message_id=p.message_id
+                       AND d.status IN ('prepared','sending','uncertain','accepted'))""",
+            (message_id,),
+        ).fetchone()
+        if not row:
+            return "", ""
+        # 多次发现的原件可能共用编号，不允许和仍在处理的任务同时起草。
+        jobs = conn.execute(
+            """SELECT id,account,status,raw_sha256,raw_path FROM mail_jobs
+               WHERE message_id=? ORDER BY created_at DESC,id DESC""",
+            (message_id,),
+        ).fetchall()
+        if any(
+            (self.account and job["account"] != self.account)
+            or job["status"] not in ("escalated", "duplicate", "skipped_stale")
+            for job in jobs
+        ):
+            return "", ""
+        job_id = next((j["id"] for j in jobs if j["status"] == "escalated"), "")
+        if jobs and not job_id:
+            return "", ""
+        # 旧版邮件可以没有队列记录，后续批准时由 ensure_review_job 补建。
+        payload = [message_id, list(row), [list(job) for job in jobs]]
+        version = hashlib.sha256(json.dumps(payload, default=str).encode("utf-8")).hexdigest()
+        return version, job_id
+
+    def save_operator_draft(
+        self,
+        message_id: str,
+        version: str,
+        *,
+        body: str,
+        path: str,
+        actor: str,
+        category: str,
+        detected: str,
+        trace: dict,
+        hit_count: int,
+    ) -> None:
+        """原子提交人工起草的分类、依据、审核正文及操作记录，不创建任何投递。"""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current, job_id = self._redraft_snapshot(conn, message_id)
+            if not current or current != version:
+                raise ValueError("工单、原件或投递状态已变化，请刷新后重新核对")
+            now = self._now()
+            row = conn.execute(
+                "SELECT intent,decision_trace FROM processed_emails WHERE message_id=?",
+                (message_id,),
+            ).fetchone()
+            # 保留收件初判，避免手动纠错改变灰度样本的初始分流数据。
+            decision = self.db.parse_decision_trace(row)
+            decision["manual_draft"] = {
+                "actor": actor,  # 发起本次重新起草的登录用户
+                "created_at": now,  # 待审核草稿保存时间
+                "original_intent": row["intent"],  # 原始邮件的分流类别
+                "detected_intent": detected,  # 本次模型重新识别的类别
+                "intent": category,  # 人工更正或接受模型判断后的最终类别
+                "local_knowledge_hits": hit_count,  # 达到阈值的本地检索片段数
+            }
+            conn.execute(
+                """UPDATE processed_emails SET status='draft_ready',intent=?,draft_text=?,
+                   draft_path=?,retrieval_trace=?,decision_trace=? WHERE message_id=?""",
+                (
+                    category,
+                    body,
+                    path,
+                    json.dumps(trace, ensure_ascii=False),
+                    json.dumps(decision, ensure_ascii=False),
+                    message_id,
+                ),
+            )
+            if job_id:
+                require_transition("escalated", "draft_ready", JOB_TRANSITIONS)
+                conn.execute(
+                    "UPDATE mail_jobs SET status='draft_ready',updated_at=?,finished_at=? WHERE id=?",
+                    (now, now, job_id),
+                )
+                self._append_event(
+                    conn,
+                    job_id,
+                    "operator_draft",
+                    "escalated",
+                    "draft_ready",
+                    actor,
+                    "人工重新起草，等待审核",
+                    metadata=decision["manual_draft"],
+                )
+
+    def restore_filtered_job(
+        self, conn: sqlite3.Connection, job_id: str, email: ParsedEmail, actor: str
+    ) -> None:
+        """在过滤箱的写事务内恢复已校验原件，保留邮箱标记并禁止自动投递。"""
+        job = conn.execute("SELECT * FROM mail_jobs WHERE id=?", (job_id,)).fetchone()
+        if (
+            not job
+            or job["status"] != JobStatus.SKIPPED_PROMOTION.value
+            or job["account"] != self.account
+            or job["folder"] != "INBOX"
+            or not job["raw_path"]
+            or job["message_id"] != email.message_id
+        ):
+            raise ValueError("原件或任务状态已更改，请刷新过滤箱")
+        if conn.execute(
+            """SELECT 1 FROM processed_emails WHERE message_id=?
+               UNION ALL SELECT 1 FROM outbound_deliveries WHERE business_message_id=?
+               UNION ALL SELECT 1 FROM mail_jobs WHERE message_id=? AND id<>?
+                   AND status NOT IN ('skipped_promotion','duplicate','skipped_stale')""",
+            (email.message_id, email.message_id, email.message_id, job_id),
+        ).fetchone():
+            raise ValueError("已存在同编号的邮件或投递记录，请在原邮箱核对")
+        now = self._now()  # 以恢复时间作为人工跟进起点，保留原始收到时间。
+        require_transition(job["status"], JobStatus.ESCALATED.value, JOB_TRANSITIONS)
+        conn.execute(
+            """INSERT INTO processed_emails
+                (message_id,subject,sender,received_at,first_processed_at,status,original_body,
+                 in_reply_to,notes,decision_trace)
+               VALUES (?,?,?,?,?,'escalated',?,?,?,?)""",
+            (
+                email.message_id,
+                email.subject,
+                email.sender,
+                email.received_at or now,
+                now,
+                email.body_text,
+                email.in_reply_to,
+                "从过滤箱恢复，请人工核实原件及附件",
+                json.dumps({"action": "escalated", "blocking_reasons": ["filter_restored"]}),
+            ),
+        )
+        conn.execute(
+            """UPDATE mail_jobs SET status='escalated', seen_hold=1, finished_at=?, updated_at=?
+               WHERE id=?""",
+            (now, now, job_id),
+        )
+        self._append_event(
+            conn, job_id, "filter_restored", job["status"], "escalated", actor, "从过滤箱恢复"
+        )
+
+    def complete_job(
+        self,
+        job_id: str,
+        target,
+        actor: str = "",
+        *,
+        filtered_message: ParsedEmail | None = None,
+        filter_code: str = "",
+    ):
+        """校验领取权后结束任务，已回复的重复件按重复任务记账。
+
+        filtered_message 仅用于提取过滤件信头，filter_code 记录本次命中的规则类型。
+        """
         target_value = target.value if isinstance(target, JobStatus) else str(target)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1121,20 +1331,11 @@ class MailJobStore:
                     raise ValueError("非法状态转换，缺少已回复的原件，不能跳过投递")
                 target_value = JobStatus.DUPLICATE.value
             require_transition(row["status"], target_value, JOB_TRANSITIONS)
+            # 过滤摘要和任务终态一起提交，任一步失败均可安全重试。
+            if filtered_message is not None and target_value == JobStatus.SKIPPED_PROMOTION.value:
+                record_filtered(conn, job_id, filtered_message, filter_code)
             # 这里记录自动处理结束的时间。生成草稿后仍可通过人工审核进入投递流程。
-            finished_at = (
-                now
-                if target_value
-                in {
-                    JobStatus.DRAFT_READY.value,
-                    JobStatus.ESCALATED.value,
-                    JobStatus.SENT.value,
-                    JobStatus.DEAD_LETTER.value,
-                    JobStatus.SKIPPED_STALE.value,
-                    JobStatus.DUPLICATE.value,
-                }
-                else None
-            )
+            finished_at = now if JobStatus(target_value) in TERMINAL_JOB_STATUSES else None
             conn.execute(
                 """
                 UPDATE mail_jobs SET status=?, lease_owner=NULL, lease_expires_at=NULL,

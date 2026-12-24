@@ -47,6 +47,8 @@
       :closable="false"
     />
 
+    <FaqReview @published="loadOverview" />
+
     <el-card shadow="never" class="files-card">
       <template #header>
         <div class="card-header">
@@ -143,6 +145,7 @@ import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Document, EditPen, FolderOpened, Refresh, Upload } from '@element-plus/icons-vue'
 import { knowledgeApi } from '@/api/knowledge'
+import FaqReview from '@/components/FaqReview.vue'
 
 // 知识文件全量清单和检索索引概况，按同一次请求的结果同步。
 const files = ref([])

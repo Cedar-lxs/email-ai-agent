@@ -20,9 +20,11 @@ class ReplyPolicyTests(unittest.TestCase):
             "Open the WeChat mini-program to add the device.",
             "请使用微信小程序‘云网管’添加设备。",
         )
-        for text in variants:
+        for text, expected in zip(
+            variants, ("management app", "management app", "Amitres IOT APP"), strict=True
+        ):
             normalized = normalize_customer_terms(text)
-            self.assertIn("Amitres APP", normalized)
+            self.assertIn(expected, normalized)
             self.assertNotRegex(normalized, r"(?i)wechat|微信|小程序")
 
     def test_generated_reply_uses_amitres_app(self):
@@ -30,7 +32,7 @@ class ReplyPolicyTests(unittest.TestCase):
         intent = IntentResult("使用指导", "neutral", "low", "绑定设备", [], False, "en")
         generated = "Please add the device in the WeChat Mini Program.\n\nTechnical Support"
         with patch.object(processor, "_call_llm", return_value=generated):
-            reply = processor.generate_reply("Add device", "How do I add it?", intent, "依据")
+            reply = processor.generate_reply("Add camera", "How do I add it?", intent, "依据")
         self.assertIn("Amitres APP", reply)
         self.assertNotIn("WeChat", reply)
 
@@ -38,7 +40,7 @@ class ReplyPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             sender = MailSender("smtp.example.com", 465, "agent@example.com", "secret")
             path = sender.save_draft(
-                "user@example.com", "Add device", "Use the WeChat Mini App.", root
+                "user@example.com", "Add camera", "Use the WeChat Mini App.", root
             )
             self.assertIn("Amitres APP", Path(path).read_text(encoding="utf-8"))
 
@@ -47,7 +49,7 @@ class ReplyPolicyTests(unittest.TestCase):
         with patch("email_agent.infrastructure.mail_sender.smtplib.SMTP_SSL") as smtp_class:
             smtp = smtp_class.return_value
             self.assertTrue(
-                sender.send_reply("user@example.com", "Add device", "Use the WeChat Mini Program.")
+                sender.send_reply("user@example.com", "Add camera", "Use the WeChat Mini Program.")
             )
         message = smtp.send_message.call_args.args[0]
         body = message.get_payload(decode=True).decode(message.get_content_charset())

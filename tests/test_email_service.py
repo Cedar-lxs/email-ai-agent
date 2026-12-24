@@ -212,6 +212,24 @@ class AsyncEmailServiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(can_send)
 
+    async def test_unread_scan_omits_platform_and_bulk_marketing_without_marking_seen(self):
+        fetcher = MailFetcher("imap.example.com", 993, "agent@example.com", "secret")
+        fetcher._conn = Mock()
+        fetcher._conn.search.return_value = ("OK", [b"1 2 3"])
+        fetcher._conn.fetch.side_effect = [
+            ("OK", [(b"BODY[]", raw)])
+            for raw in (
+                b"From: notify@facebookmail.com\r\nSubject: Notification\r\n\r\nHello",
+                b"From: sales@example.org\r\nPrecedence: bulk\r\nSubject: Product newsletter\r\n\r\nNews",
+                b"From: user@example.org\r\nSubject: Trade show\r\n\r\nMy switch has no power.",
+            )
+        ]
+
+        messages = await fetcher.fetch_unread_async()
+
+        self.assertEqual([message.imap_uid for message in messages], ["3"])
+        fetcher._conn.store.assert_not_called()
+
     async def test_mail_fetcher_async_methods_delegate_blocking_imap_calls(self):
         fetcher = MailFetcher("imap.example.com", 993, "agent@example.com", "secret")
         fetcher.connect = Mock()
